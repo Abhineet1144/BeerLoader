@@ -3,6 +3,7 @@
  * creation methods. The immediate/deferred context lives in bd11_ctx.c. */
 
 #include "bd11.h"
+#include "bd11_context_state.h"
 #include "../beer_fake_caps.h"
 
 #include <stdio.h>
@@ -98,6 +99,23 @@ B11HR b11_query_interface(B11Obj *obj, const uint8_t *riid, void **out)
         ok = obj->kind == B11_RASTER && obj->vtable == vt_raster1;
     if (!memcmp(riid, k_srv1.b, 16))
         ok = obj->kind == B11_SRV && obj->vtable == vt_srv1;
+    if (b11_probe_extended()) {
+        static const Guid k_ext[6] = {
+            GUID(0xa04bfb29u, 0x08ef, 0x43d6, 0xa4, 0x9c, 0xa9, 0xbd, 0xbd, 0xcb, 0xe6, 0x86),   /* ID3D11Device1 */
+            GUID(0x9d06dffau, 0xd1e5, 0x4d07, 0x83, 0xa8, 0x1b, 0xb1, 0x23, 0xf2, 0xf8, 0x41),   /* ID3D11Device2 */
+            GUID(0xa05c8c37u, 0xd2c6, 0x4732, 0xb3, 0xa0, 0x9c, 0xe0, 0xb0, 0xdc, 0x9a, 0xe6),   /* ID3D11Device3 */
+            GUID(0xbb2c6faau, 0xb5fb, 0x4082, 0x8e, 0x6b, 0x38, 0x8b, 0x8c, 0xfa, 0x90, 0xe1),   /* ID3D11DeviceContext1 */
+            GUID(0x420d5b32u, 0xb90c, 0x4da4, 0xbe, 0xf0, 0x35, 0x9f, 0x6a, 0x24, 0xa8, 0x3a),   /* ID3D11DeviceContext2 */
+            GUID(0xb4e3c01du, 0xe79e, 0x4637, 0x91, 0xb2, 0x51, 0x0e, 0x9f, 0x4c, 0x9b, 0x8f),   /* ID3D11DeviceContext3 */
+        };
+        for (int i = 0; i < 6 && !ok; ++i)
+            if (!memcmp(riid, k_ext[i].b, 16)) {
+                ok = i < 3 ? obj->kind == B11_DEVICE && obj->vtable == g_b11_device_probe_vtable
+                           : obj->kind == B11_CONTEXT;
+                if (ok) fprintf(stderr, "[BD11 PROBE] QueryInterface %s%d -> probe table\n",
+                                i < 3 ? "ID3D11Device" : "ID3D11DeviceContext", i % 3 + 1);
+            }
+    }
     for (size_t i = 0; !ok && i < sizeof(g_iids) / sizeof(*g_iids); ++i)
         if (memcmp(riid, g_iids[i].guid.b, 16) == 0 && (g_iids[i].kinds & K(obj->kind)))
             ok = 1;
@@ -1339,13 +1357,51 @@ static B11HR B11_MS dev_create_query(B11Device *d, const uint32_t *desc, void **
 /* Device ----------------------------------------------------------------------------------- */
 
 void *g_b11_device_vtable[43];
+void *g_b11_device_probe_vtable[65];
+
+int b11_probe_extended(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("BEER_BD11_PROBE_EXTENDED"); on = v && v[0] == '1'; }
+    return on;
+}
+static void probe_log(const char *iface, int slot)
+{
+    static _Atomic(unsigned) logged;
+    if (atomic_fetch_add(&logged, 1) < 400) fprintf(stderr, "[BD11 PROBE] %s slot %d called (not implemented)\n", iface, slot);
+}
+static B11HR B11_MS probe_dev_43(void) { probe_log("ID3D11Device3", 43); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_dev_44(void) { probe_log("ID3D11Device3", 44); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_dev_45(void) { probe_log("ID3D11Device3", 45); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_dev_46(void) { probe_log("ID3D11Device3", 46); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_dev_47(void) { probe_log("ID3D11Device3", 47); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_dev_48(void) { probe_log("ID3D11Device3", 48); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_dev_49(void) { probe_log("ID3D11Device3", 49); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_dev_50(void) { probe_log("ID3D11Device3", 50); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_dev_51(void) { probe_log("ID3D11Device3", 51); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_dev_52(void) { probe_log("ID3D11Device3", 52); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_dev_53(void) { probe_log("ID3D11Device3", 53); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_dev_54(void) { probe_log("ID3D11Device3", 54); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_dev_55(void) { probe_log("ID3D11Device3", 55); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_dev_56(void) { probe_log("ID3D11Device3", 56); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_dev_57(void) { probe_log("ID3D11Device3", 57); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_dev_58(void) { probe_log("ID3D11Device3", 58); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_dev_59(void) { probe_log("ID3D11Device3", 59); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_dev_60(void) { probe_log("ID3D11Device3", 60); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_dev_61(void) { probe_log("ID3D11Device3", 61); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_dev_62(void) { probe_log("ID3D11Device3", 62); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_dev_63(void) { probe_log("ID3D11Device3", 63); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_dev_64(void) { probe_log("ID3D11Device3", 64); return B11_E_NOTIMPL; }
 
 B11HR b11_dxgi_device_query(B11Device *dev, void **out);
 static B11HR B11_MS dev_qi(B11Obj *self, const uint8_t *riid, void **out)
 {
     static const Guid k_dxgi_device = GUID(0x54ec77fau, 0x1377, 0x44e6, 0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c);
     static const Guid k_dxgi_device1 = GUID(0x77db970fu, 0x6276, 0x48ba, 0xba, 0x28, 0x07, 0x01, 0x43, 0xb4, 0x39, 0x2c);
-    if (out && riid && (!memcmp(riid, k_dxgi_device.b, 16) || !memcmp(riid, k_dxgi_device1.b, 16)))
+    static const Guid k_dxgi_device2 = GUID(0x05008617u, 0xfbfd, 0x4051, 0xa7, 0x90, 0x14, 0x48, 0x84, 0xb4, 0xf6, 0xa9);
+    static const Guid k_dxgi_device3 = GUID(0x6007896cu, 0x3244, 0x4afd, 0xbf, 0x18, 0xa6, 0xd3, 0xbe, 0xda, 0x50, 0x23);
+    if (out && riid && (!memcmp(riid, k_dxgi_device.b, 16) || !memcmp(riid, k_dxgi_device1.b, 16) ||
+                        !memcmp(riid, k_dxgi_device2.b, 16) || !memcmp(riid, k_dxgi_device3.b, 16)))
         return b11_dxgi_device_query((B11Device *)self, out);
     return b11_query_interface(self, riid, out);
 }
@@ -1500,6 +1556,17 @@ static void init_vtables_once(void)
     d[39] = (void *)dev_get_removed_reason; d[40] = (void *)dev_get_immediate;
     d[41] = (void *)dev_set_exception_mode; d[42] = (void *)dev_get_exception_mode;
     b11_context_init_vtable();
+    void **p = g_b11_device_probe_vtable;
+    memcpy(p, d, 43 * sizeof(*p));
+#define PROBE_SLOT(n) p[n] = (void *)probe_dev_##n;
+    PROBE_SLOT(43) PROBE_SLOT(44) PROBE_SLOT(45) PROBE_SLOT(46) PROBE_SLOT(47) PROBE_SLOT(48) PROBE_SLOT(49)
+    PROBE_SLOT(50) PROBE_SLOT(51) PROBE_SLOT(52) PROBE_SLOT(53) PROBE_SLOT(54) PROBE_SLOT(55) PROBE_SLOT(56)
+    PROBE_SLOT(57) PROBE_SLOT(58) PROBE_SLOT(59) PROBE_SLOT(60) PROBE_SLOT(61) PROBE_SLOT(62) PROBE_SLOT(63)
+    PROBE_SLOT(64)
+#undef PROBE_SLOT
+    /* GetImmediateContext1/2/3: the immediate context, whose table is Context3's in probe mode. */
+    p[43] = p[50] = p[61] = (void *)dev_get_immediate;
+    p[47] = (void *)b11_dev_create_device_context_state;
 }
 
 void b11_init_vtables(void)

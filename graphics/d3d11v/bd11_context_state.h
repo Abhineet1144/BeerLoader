@@ -34,4 +34,8 @@ void b11_context_state_release(B11ContextState *state);
  * Uses the existing recursive context protection guard. */
 B11HR b11_context_state_swap(B11Context *ctx, B11ContextState *state, B11ContextState **previous);
 
+/* COM entry points (Device1 slot 47, Context1 slot 131), see bd11_context_state.c. */
+B11HR B11_MS b11_dev_create_device_context_state(B11Device *dev, uint32_t flags, const uint32_t *levels, uint32_t count,
+                                                 uint32_t sdk, const uint8_t *emulated, uint32_t *chosen, void **out);
+void B11_MS b11_ctx_swap_device_context_state(B11Context *ctx, void *state, void **previous);
 #endif

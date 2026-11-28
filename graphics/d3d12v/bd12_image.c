@@ -190,6 +190,16 @@ static BD12Image *image_create(BD12Device *device, BD12Heap *heap,
     image->device = device;
     image->desc = *desc;
     image->initial_state = initial_state;
+    if (desc->type == VK_IMAGE_TYPE_3D && getenv("BEER_BD12_3D_LOG") && device->get_format_properties) {
+        /* Volumes are often sampled with linear filtering, which needs FILTER_LINEAR support for the format (else
+         * texels come back point-sampled): GoT's volumetric fog is sampled tricubically through bilinear taps. */
+        VkFormatProperties props;
+        device->get_format_properties(device->physical_device, desc->format, &props);
+        fprintf(stderr, "[BD12 3D] %ux%ux%u mips=%u fmt=%d typeless=%d uav=%d linear-filter=%d storage=%d\n",
+                desc->width, desc->height, desc->depth_or_layers, desc->mip_levels, (int)desc->format, desc->typeless,
+                desc->allow_uav, (props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0,
+                (props.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0);
+    }
     image->aspect = format_aspect(desc->format);
     image->usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                    VK_IMAGE_USAGE_TRANSFER_DST_BIT;

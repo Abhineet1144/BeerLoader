@@ -417,6 +417,11 @@ VkDescriptorSet b11_resolve_hook(BD12CmdList *list, void *user, const BD12Shader
 BD12Buffer *b11_buffer_current(B11Buffer *b);
 BD12Buffer *b11_buffer_write_backing(B11Buffer *b, int discard);
 extern void *g_b11_device_vtable[43];
+/* BEER_BD11_PROBE_EXTENDED=1 (diagnostic only): devices and contexts get Device3 (65-slot) / Context3 (147-slot)
+ * tables whose new slots log their number and fail, and QueryInterface hands them out for Device1-3 / Context1-3,
+ * to find which extended methods a caller (Direct2D) actually uses. Off by default: the interfaces stay refused. */
+int b11_probe_extended(void);
+extern void *g_b11_device_probe_vtable[65];
 B11HR b11_device_create_for_loader(void **device, void **context);
 B11HR b11_device_create_for_loader_config(uint32_t flags, uint32_t level,
                                          void **device, void **context);

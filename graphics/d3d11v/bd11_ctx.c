@@ -1476,6 +1476,45 @@ static void cmdlist_destroy(B11Obj *o)
 /* ---- ID3D11DeviceContext methods ------------------------------------------------------------ */
 
 static void *g_ctx_vtable[115];
+static void *g_ctx_probe_vtable[147];   /* BEER_BD11_PROBE_EXTENDED: Context3's slots (bd11.h) */
+static void ctx_probe_log(int slot)
+{
+    static _Atomic(unsigned) logged;
+    if (atomic_fetch_add(&logged, 1) < 400)
+        fprintf(stderr, "[BD11 PROBE] ID3D11DeviceContext3 slot %d called (not implemented)\n", slot);
+}
+static B11HR B11_MS probe_ctx_115(void) { ctx_probe_log(115); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_ctx_116(void) { ctx_probe_log(116); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_ctx_117(void) { ctx_probe_log(117); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_ctx_118(void) { ctx_probe_log(118); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_ctx_119(void) { ctx_probe_log(119); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_ctx_120(void) { ctx_probe_log(120); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_ctx_121(void) { ctx_probe_log(121); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_ctx_122(void) { ctx_probe_log(122); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_ctx_123(void) { ctx_probe_log(123); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_ctx_124(void) { ctx_probe_log(124); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_ctx_125(void) { ctx_probe_log(125); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_ctx_126(void) { ctx_probe_log(126); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_ctx_127(void) { ctx_probe_log(127); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_ctx_128(void) { ctx_probe_log(128); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_ctx_129(void) { ctx_probe_log(129); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_ctx_130(void) { ctx_probe_log(130); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_ctx_131(void) { ctx_probe_log(131); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_ctx_132(void) { ctx_probe_log(132); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_ctx_133(void) { ctx_probe_log(133); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_ctx_134(void) { ctx_probe_log(134); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_ctx_135(void) { ctx_probe_log(135); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_ctx_136(void) { ctx_probe_log(136); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_ctx_137(void) { ctx_probe_log(137); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_ctx_138(void) { ctx_probe_log(138); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_ctx_139(void) { ctx_probe_log(139); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_ctx_140(void) { ctx_probe_log(140); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_ctx_141(void) { ctx_probe_log(141); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_ctx_142(void) { ctx_probe_log(142); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_ctx_143(void) { ctx_probe_log(143); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_ctx_144(void) { ctx_probe_log(144); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_ctx_145(void) { ctx_probe_log(145); return B11_E_NOTIMPL; }
+static B11HR B11_MS probe_ctx_146(void) { ctx_probe_log(146); return B11_E_NOTIMPL; }
 static void *vt_cmdlist[8];
 
 static B11HR B11_MS ctx_qi(B11Obj *self, const uint8_t *riid, void **out) { return b11_query_interface(self, riid, out); }
@@ -2271,7 +2310,8 @@ B11Context *b11_context_create(B11Device *dev, uint32_t type, uint32_t flags)
 {
     if (!dev || type > 1) return NULL;
     b11_init_vtables();
-    B11Context *c = b11_obj_new(dev, B11_CONTEXT, sizeof(*c), g_ctx_vtable, ctx_destroy);
+    B11Context *c = b11_obj_new(dev, B11_CONTEXT, sizeof(*c), b11_probe_extended() ? g_ctx_probe_vtable : g_ctx_vtable,
+                                ctx_destroy);
     if (!c) return NULL;
     c->type = type;
     c->flags = flags;
@@ -2329,4 +2369,40 @@ void b11_context_init_vtable(void)
     vt_cmdlist[3] = (void *)cmdlist_get_device; vt_cmdlist[4] = (void *)b11_get_private_data;
     vt_cmdlist[5] = (void *)b11_set_private_data; vt_cmdlist[6] = (void *)b11_set_private_data_interface;
     vt_cmdlist[7] = (void *)cmdlist_get_flags;
+    memcpy(g_ctx_probe_vtable, g_ctx_vtable, sizeof(g_ctx_vtable));
+#define PROBE_SLOT(n) g_ctx_probe_vtable[n] = (void *)probe_ctx_##n;
+    PROBE_SLOT(115)
+    PROBE_SLOT(116)
+    PROBE_SLOT(117)
+    PROBE_SLOT(118)
+    PROBE_SLOT(119)
+    PROBE_SLOT(120)
+    PROBE_SLOT(121)
+    PROBE_SLOT(122)
+    PROBE_SLOT(123)
+    PROBE_SLOT(124)
+    PROBE_SLOT(125)
+    PROBE_SLOT(126)
+    PROBE_SLOT(127)
+    PROBE_SLOT(128)
+    PROBE_SLOT(129)
+    PROBE_SLOT(130)
+    PROBE_SLOT(131)
+    PROBE_SLOT(132)
+    PROBE_SLOT(133)
+    PROBE_SLOT(134)
+    PROBE_SLOT(135)
+    PROBE_SLOT(136)
+    PROBE_SLOT(137)
+    PROBE_SLOT(138)
+    PROBE_SLOT(139)
+    PROBE_SLOT(140)
+    PROBE_SLOT(141)
+    PROBE_SLOT(142)
+    PROBE_SLOT(143)
+    PROBE_SLOT(144)
+    PROBE_SLOT(145)
+    PROBE_SLOT(146)
+#undef PROBE_SLOT
+    g_ctx_probe_vtable[131] = (void *)b11_ctx_swap_device_context_state;
 }

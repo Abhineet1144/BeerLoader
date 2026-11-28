@@ -1,4 +1,7 @@
 #define _GNU_SOURCE
+#include <stdatomic.h>
+#include <time.h>
+#include <unistd.h>
 #include "bd12.h"
 
 #include <stdio.h>
@@ -869,6 +872,20 @@ void bd12_srv_dump_draw(BD12CmdList *list, uint64_t pso, const BD12BindState *st
     int match = 0;
     for (int i = 0; i < n; ++i) match |= want[i] == pso;
     if (!match || !state->root_signature || !list->heaps[0]) return;
+    {   /* Armed only once "<dir>/arm" exists (checked at most every 100 ms), so the frame is the one the user is at. */
+        static _Atomic int armed;
+        static _Atomic long long last_check_ms;
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        const long long now = (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+        if (!atomic_load(&armed) && now - atomic_load(&last_check_ms) >= 100) {
+            atomic_store(&last_check_ms, now);
+            char arm[600];
+            snprintf(arm, sizeof(arm), "%s/arm", srv_dump_dir(NULL, NULL));
+            if (access(arm, F_OK) == 0) { atomic_store(&armed, 1); fprintf(stderr, "[SRVDUMP] armed\n"); }
+        }
+        if (!atomic_load(&armed)) return;
+    }
     const BD12RootSignature *rs = state->root_signature;
     const BD12DescriptorHeap *heap = list->heaps[0];
     for (uint32_t p = 0; p < rs->parameter_count; ++p) {

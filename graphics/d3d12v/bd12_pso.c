@@ -576,6 +576,21 @@ static BD12GraphicsPipeline *create_graphics(BD12Device *device, const BD12PsoDe
     fixed_state(&desc, pso);
     {
         BD12GraphicsPipeline *created = bd12_graphics_pipeline_create(device, &desc);
+        const char *dump = getenv("BEER_BD12_PSO_DUMP");
+        const ComRootSig *crs = pso->root_signature;
+        if (created && dump && crs && crs->rs) {   /* the static samplers of dumped pipelines (BEER_BD12_PSO_DUMP) */
+            int want = !strchr(dump, ',');
+            for (const char *h = strchr(dump, ','); h && !want; h = strchr(h + 1, ','))
+                want = strtoull(h + 1, NULL, 16) == created->shader_hash;
+            for (uint32_t k = 0; want && k < crs->rs->static_count; ++k) {
+                const VkSamplerCreateInfo *si = &crs->rs->statics[k].info;
+                fprintf(stderr, "[PSODUMP] %016llx static sampler s%u space%u: mag=%d min=%d mip=%d address=%d/%d/%d "
+                        "aniso=%d compare=%d reduction=%s\n", (unsigned long long)created->shader_hash,
+                        crs->rs->statics[k].reg, crs->rs->statics[k].space, (int)si->magFilter, (int)si->minFilter,
+                        (int)si->mipmapMode, (int)si->addressModeU, (int)si->addressModeV, (int)si->addressModeW,
+                        (int)si->anisotropyEnable, (int)si->compareEnable, si->pNext ? "min/max" : "none");
+            }
+        }
         if (created && getenv("BEER_BD12_PSO_LOG"))
             fprintf(stderr, "[PSOSHADERS] %016llx vs=%016llx ps=%016llx hs=%016llx ds=%016llx gs=%016llx\n",
                     (unsigned long long)created->shader_hash,

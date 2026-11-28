@@ -44,7 +44,7 @@ B11Device *b11_device_create_configured(uint32_t flags, uint32_t level)
         fprintf(stderr, "[BD11] device creation failed\n");
         goto fail;
     }
-    dev->obj.vtable = g_b11_device_vtable;
+    dev->obj.vtable = b11_probe_extended() ? g_b11_device_probe_vtable : g_b11_device_vtable;
     atomic_init(&dev->obj.refs, 1);
     dev->obj.kind = B11_DEVICE;
     dev->obj.dev = dev;

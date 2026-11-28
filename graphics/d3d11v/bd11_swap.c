@@ -52,12 +52,17 @@ static int iid_in(const uint8_t *riid, const uint8_t (*list)[16], size_t n)
 
 /* ---- IDXGIDevice ------------------------------------------------------------------------- */
 
-static void *vt_dxgi_device[14];
+static void *vt_dxgi_device[18];   /* IDXGIDevice3 */
 static B11HR B11_MS dd_qi(B11DxgiDevice *self, const uint8_t *riid, void **out)
 {
     if (!out) return B11_E_INVALIDARG;
-    static const uint8_t dxgi_dev[16] = GUIDB(0x54ec77fau, 0x1377, 0x44e6, 0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c);
-    if (riid && !memcmp(riid, dxgi_dev, 16)) {
+    static const uint8_t dxgi_dev[4][16] = {
+        GUIDB(0x54ec77fau, 0x1377, 0x44e6, 0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c),   /* IDXGIDevice */
+        GUIDB(0x77db970fu, 0x6276, 0x48ba, 0xba, 0x28, 0x07, 0x01, 0x43, 0xb4, 0x39, 0x2c),   /* IDXGIDevice1 */
+        GUIDB(0x05008617u, 0xfbfd, 0x4051, 0xa7, 0x90, 0x14, 0x48, 0x84, 0xb4, 0xf6, 0xa9),   /* IDXGIDevice2 */
+        GUIDB(0x6007896cu, 0x3244, 0x4afd, 0xbf, 0x18, 0xa6, 0xd3, 0xbe, 0xda, 0x50, 0x23),   /* IDXGIDevice3 */
+    };
+    if (riid && iid_in(riid, dxgi_dev, 4)) {
         atomic_fetch_add(&self->refs, 1);
         *out = self;
         return B11_S_OK;
@@ -80,6 +85,34 @@ static B11HR B11_MS dd_get_adapter(B11DxgiDevice *self, void **out)
 static B11HR B11_MS dd_noop(void) { return B11_S_OK; }
 static B11HR B11_MS dd_get_gpu_priority(B11DxgiDevice *self, int *p) { (void)self; if (p) *p = 0; return B11_S_OK; }
 static B11HR B11_MS dd_get_latency(B11DxgiDevice *self, uint32_t *n) { (void)self; if (n) *n = 3; return B11_S_OK; }
+/* IDXGIDevice2/3 (Direct2D asks for them). Offering is a hint the system may act on: nothing is discarded, so
+ * ReclaimResources reports every resource intact. EnqueueSetEvent sets the event once all work queued so far has
+ * finished (here by waiting for it). Trim is a hint too. */
+static B11HR B11_MS dd_offer(B11DxgiDevice *self, uint32_t count, void *const *resources, uint32_t priority)
+{
+    (void)self;
+    if ((count && !resources) || priority < 1 || priority > 3) return B11_E_INVALIDARG;
+    return B11_S_OK;
+}
+static B11HR B11_MS dd_reclaim(B11DxgiDevice *self, uint32_t count, void *const *resources, int32_t *discarded)
+{
+    (void)self;
+    if (count && !resources) return B11_E_INVALIDARG;
+    for (uint32_t i = 0; discarded && i < count; ++i) discarded[i] = 0;
+    return B11_S_OK;
+}
+typedef void (*B11SignalEventFn)(uint64_t);
+B11SignalEventFn beer_d3d12_get_event_signaler(void);
+static B11HR B11_MS dd_enqueue_set_event(B11DxgiDevice *self, uint64_t event)
+{
+    if (!event) return B11_E_INVALIDARG;
+    B11SignalEventFn signal = beer_d3d12_get_event_signaler();
+    if (!signal) return B11_E_FAIL;
+    b11_flush(self->dev, 1);
+    signal(event);
+    return B11_S_OK;
+}
+static void B11_MS dd_trim(B11DxgiDevice *self) { (void)self; }
 
 B11HR b11_dxgi_device_query(B11Device *dev, void **out)
 {
@@ -91,6 +124,8 @@ B11HR b11_dxgi_device_query(B11Device *dev, void **out)
         vt_dxgi_device[8] = (void *)dd_noop; vt_dxgi_device[9] = (void *)dd_noop; vt_dxgi_device[10] = (void *)dd_noop;
         vt_dxgi_device[11] = (void *)dd_get_gpu_priority; vt_dxgi_device[12] = (void *)dd_noop;
         vt_dxgi_device[13] = (void *)dd_get_latency;
+        vt_dxgi_device[14] = (void *)dd_offer; vt_dxgi_device[15] = (void *)dd_reclaim;
+        vt_dxgi_device[16] = (void *)dd_enqueue_set_event; vt_dxgi_device[17] = (void *)dd_trim;
         device.vtable = vt_dxgi_device;
         atomic_init(&device.refs, 1);
     }
@@ -415,7 +450,7 @@ static B11Device *device_from_object(const void *object)
 {
     if (!object) return NULL;
     void *const *vtable = *(void *const *const *)object;
-    if (vtable == g_b11_device_vtable) return (B11Device *)object;
+    if (vtable == g_b11_device_vtable || vtable == g_b11_device_probe_vtable) return (B11Device *)object;
     if (vtable == vt_dxgi_device) return ((const B11DxgiDevice *)object)->dev;
     return NULL;
 }
