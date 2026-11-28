@@ -98,8 +98,26 @@ static inline uint32_t beer_win32_key_message_character(uint32_t message,
         int uppercase = !!shift ^ !!caps_lock;
         return uppercase ? virtual_key : virtual_key + ('a' - 'A');
     }
-    if (virtual_key >= '0' && virtual_key <= '9' && !shift)
-        return virtual_key;
+    if (virtual_key >= '0' && virtual_key <= '9')
+        return shift ? (uint32_t)")!@#$%^&*("[virtual_key - '0'] : virtual_key;
+    /* VK_OEM_* punctuation keys, US layout (the layout x11_keysym_to_vk assumes): unshifted and shifted. */
+    static const struct { uint8_t vk; char plain, shifted; } oem[] = {
+        { 0xba, ';', ':' }, { 0xbb, '=', '+' }, { 0xbc, ',', '<' }, { 0xbd, '-', '_' }, { 0xbe, '.', '>' },
+        { 0xbf, '/', '?' }, { 0xc0, '`', '~' }, { 0xdb, '[', '{' }, { 0xdc, '\\', '|' }, { 0xdd, ']', '}' },
+        { 0xde, '\'', '"' },
+    };
+    for (unsigned i = 0; i < sizeof(oem) / sizeof(oem[0]); ++i)
+        if (oem[i].vk == virtual_key) return (uint32_t)(uint8_t)(shift ? oem[i].shifted : oem[i].plain);
+    /* Numeric keypad digits and operators. */
+    if (virtual_key >= 0x60u && virtual_key <= 0x69u) return '0' + (virtual_key - 0x60u);
+    switch (virtual_key) {
+    case 0x6au: return '*';
+    case 0x6bu: return '+';
+    case 0x6du: return '-';
+    case 0x6eu: return '.';
+    case 0x6fu: return '/';
+    default: break;
+    }
     return 0;
 }
 

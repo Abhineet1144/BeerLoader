@@ -16,6 +16,27 @@ or a 580 driver. New diagnostics (env-gated): BEER_BD12_PSO_DUMP=<dir>[,hash] (s
 pipeline), BEER_BD12_NAN_SCAN=<hash,...> (root/table CBVs + CPU SRV buffers at draw), BEER_BD12_SRV_DUMP=<dir>,<hash>
 (sampled images copied at list end, written on kill -USR1). Logs /mnt/hdd2/beer-trace/sifu-*-20261126.log.
 
+## GoT volumetric-fog edge blocks (2026-11-28) — OPEN, Windows is clean
+
+Light/dark ~10-16 px blocks along silhouettes against distant fog/sky; only with Volumetric Fog below Ultra.
+- Composite pass rt0096, pipeline ca26020e9c0e5706: samples the fog volume TRICUBICALLY (B-spline weights, 8 bilinear
+  taps of a Texture3D through a descriptor table: index from Beer's table-offsets SSBO, set 0 binding 0).
+- Ruled out: depth buffer, wave ops, blend/depth state, the min/max depth pyramid (cs a707a9727c860214, 160x96 /
+  80x48 / 40x24 = 16 px tiles: R = max, G = min, correct), sampler translation. The 3D lookup uses set 2 binding 2 =
+  static sampler s12 (trilinear, clamp): the translator numbers static samplers in root-signature order, same as
+  bd12_heapdb's set-2 layout. All 3D volumes support linear filtering (BEER_BD12_3D_LOG): fog volumes 256x144x64
+  R11G11B10 (fmt 122) / RG16F (83), plus 64x32x64, 32x128x32 (RGBA16F 97), 64^3 RGBA8 (9).
+- False lead: pipelines only present in the low-fog capture (18959bfcc021fb58, bfb3b37bfd8dd829, 9f7785dde57d1147)
+  are material/terrain shaders (no 3D/pyramid reads).
+- So the blocks are most likely already in the fog volume (built by compute passes writing heap-indexed SM6.6 UAVs,
+  invisible to the frame capture) - or a Linux-driver issue (Proton not tested).
+- Next: capture the volume. BEER_BD12_SRV_DUMP=<dir>,ca26020e9c0e5706 (now armed by creating <dir>/arm, written on
+  kill -USR1 to the --cmdline child) captured NOTHING: its scan only covers the first 32 entries of unbounded tables;
+  it must use the shader's actual heap indices (or dump every live 3D image of 256x144x64 at that draw). Then find the
+  compute pass writing it (BEER_BD12_PSO_DUMP works for graphics; compute equivalent needed).
+- New diagnostics: BEER_BD12_3D_LOG=1 (3D image size/format/linear-filter support), BEER_BD12_PSO_DUMP also prints the
+  root signature's static samplers. Logs: /mnt/hdd2/beer-trace/got-fog*-20261128*, got-frame3-20261128/{cap,ultra}.
+
 ## Ghost of Tsushima reaches gameplay: split raw/typed descriptors (2026-11-25)
 
 User confirmed: GoT plays (New Game -> cutscene -> gameplay). Two GPU hangs (Xid 109) were both descriptor-type
@@ -1470,6 +1491,52 @@ Proton, DLSS, DLSS FG + Reflex (XMM6 fix), RE9 DX12U mesh path (barycentrics). U
      (/tmp/beer-private-main-*.log). No loader, VM or BD12 source edits by this task.
      Genuine D2D probe still refuses Device3 at6335e with flags21/levelb000 and returns
      HRESULT8899000b (/tmp/beer-d2d-private.log); this is not a rendering fix.
+
+   - 2026-11-28 (later) DIRECT2D ROOT CAUSE: JavaFX 8u281 DWGlyph.getPixelData draws every GRAYSCALE glyph through
+     getD2DMask (Direct2D WIC render target); only LCD glyphs use DirectWrite's ClearType alpha texture alone (plain
+     Labels rendered: probe TextProbe, 917 dark px). WebKit text is grayscale -> always Direct2D. Genuine d2d1.dll's
+     device setup (d2d1+0x57b45..) QIs the D3D11 device for IDXGIDevice2 and then the PRIVATE, undocumented
+     26c5dc23-e49c-4b0a-8f79-e7b1ac804d32 (defined only in d3d11.dll; dcomp uses it too; RenderDoc blocks it as
+     "internal unsupported"), and fails hard without it. So genuine Direct2D cannot run on BD11.
+     Probe tooling (scratchpad fxprobe: TextProbe/WebProbe + run.sh, bundled 8u281 + genuine DWrite/D2D via
+     BEER_DLL_PATH): BEER_BD11_PROBE_EXTENDED=1 gives devices/contexts Device3 (65) / Context3 (147) tables, new slots
+     log "[BD11 PROBE] ... slot N" and fail; QI hands out Device1-3/Context1-3 only in that mode.
+     Implemented on the way (probe mode only for the Device1/Context1 slots): ID3DDeviceContextState COM object over
+     the existing banks, Device1::CreateDeviceContextState (slot 47: exact device level, D3D11 emulated interfaces
+     only) and Context1::SwapDeviceContextState (slot 131) - bd11_context_state.c. IDXGIDevice2/3 (Offer/Reclaim/
+     EnqueueSetEvent/Trim, bd11_swap.c) are exposed by default.
+     NEXT (proposed): Beer's own minimal d2d1 for what JavaFX's DirectWrite glyph code uses: D2D1CreateFactory,
+     ID2D1Factory::CreateWicBitmapRenderTarget over Beer's WIC bitmap, render target BeginDraw/Clear/SetTransform/
+     SetTextAntialiasMode/CreateSolidColorBrush/DrawGlyphRun (grayscale coverage from the guest DWrite glyph-run
+     analysis)/EndDraw. Genuine d2d1.dll must then not be preferred over it.
+   - 2026-11-28 (evening) TLAUNCHER WORKS (user: "works now!", "now great"). Beer's own d2d1
+     (platform/win32_d2d1.inc) draws WebKit text. Launch used: capped scope + `BEER_DLL_PATH=<fxprobe>/dlls` (only
+     DWrite.dll), log /mnt/hdd2/beer-trace/tlauncher-host10-20261128.log. Fixes, in the order hit:
+     1. WebKit abort(): VirtualFree(MEM_DECOMMIT) on C-heap pages Beer never VirtualAlloc'd -> EINVAL. Now private,
+        writable, non-image host memory decommits as MADV_DONTNEED; commit-only VirtualAlloc there returns the address
+        (host_owned_writable_range, win32_virtual_memory.c).
+     2. Black AWT/Swing windows:
+        - GetDCEx was a stub returning 0, and GetUpdateRgn/ValidateRgn/GetRegionData were stubs, so AWT's WmPaint
+          dropped every paint. Implemented.
+        - The missing-exports table is the FIRST include in g_impls and shadowed real impls (memory
+          stub-table-shadows-impls). It also hid 16 real GDI functions: origins, clip rects, MoveToEx/LineTo.
+          Repointed.
+        - SelectClipRgn and ScrollDC (Java2D copyArea) implemented.
+        - GetDC/GetDCEx reset the reused DC (origins, clip): Java offsets each DC by the frame insets.
+     3. Java2D keeps DCs without ReleaseDC: per-DC "drawn" flag (beer_gdi_dc_take_drawn). PeekMessage, GetMessage and
+        WaitMessage (4 ms wakes) present drawn "other" windows and flush the native window (was ~5 fps).
+        Dialogs owned by AWT's hidden frame stay surfaceless "other" windows. An owned+WS_CAPTION native-window
+        experiment was reverted.
+     4. WM_MOUSEWHEEL/HWHEEL lParam on the native window is now SCREEN coordinates (AWT ScreenToClient; scroll was
+        ignored).
+     5. TranslateMessage WM_CHAR: added US-layout OEM punctuation, Shift+digit symbols and the numpad (no "_" before).
+        Layout-aware chars (XLookupString) are not done.
+     Copied from the Windows .minecraft into the prefix (user asked: only the Iris version): versions/
+     iris-fabric-loader-0.18.2-1.21.11 (standalone json, asset index 29, java-runtime-delta), its 83 libraries,
+     index-29 assets, assets/log_configs, runtime/ (3 JREs) and shaderpacks/. The Windows mods/ folder is empty.
+     NEXT (user, "next opengl support"): Minecraft itself needs OpenGL (opengl32.dll/WGL via LWJGL) under Beer. Not
+     started; the game launch has not been tried yet. Still open: the TLauncher NPE in TlauncherUtil.isAdmin (harmless
+     so far) and BEER_PAINT_DIAGNOSTICS (GetDCEx/GetUpdateRgn logs, left in).
 
 Others not to forget:
 - RE9: run ended with ExitProcess(-1) at re9.exe+0x9ea20ce (ask whether user-initiated); exit crash after

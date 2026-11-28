@@ -46,6 +46,7 @@ typedef struct {
     int mesh_shader_ext;          /* VK_EXT_mesh_shader requested (BEER_BD12_MESH=1) */
     int raw_access_chains_ext;    /* VK_NV_raw_access_chains requested (opt-in: BEER_VK_RAW_ACCESS_CHAINS=1) */
     int image_int64_ext;          /* VK_EXT_shader_image_atomic_int64 requested (D3D12 sampler feedback maps) */
+    int depth_clip_control_ext;   /* VK_EXT_depth_clip_control requested (Beer OpenGL: GL's [-1, 1] clip depth) */
     int barycentric_ext;          /* VK_KHR_fragment_shader_barycentric requested (D3D12 SV_Barycentrics) */
     int low_latency_ext, present_id_ext; /* VK_NV_low_latency2 + VK_KHR_present_id (NVIDIA Reflex) */
     int nvx_cuda;                 /* VK_NVX_binary_import + VK_NVX_image_view_handle: NVAPI CUDA kernels (DLSS) */
@@ -436,7 +437,7 @@ int beer_vulkan_context_initialize(void)
     };
     /* VK_KHR_maintenance1 permits negative viewport heights, which graphics
      * execution uses to preserve D3D's upward-Y clip space. */
-    const char *device_extensions[24] = { "VK_KHR_swapchain" };
+    const char *device_extensions[32] = { "VK_KHR_swapchain" };
     int rt_ext_as = 0, rt_ext_rtp = 0, rt_ext_rq = 0, rt_ext_dho = 0, nvx_binary = 0, nvx_view = 0;
     uint32_t device_extension_count = 1;
     /* D3D12 descriptor heaps as Vulkan descriptor buffers (graphics/d3d12v/bd12_heapdb.c), the base of root-signature
@@ -527,6 +528,10 @@ int beer_vulkan_context_initialize(void)
                        strcmp(available[i].extensionName, VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME) == 0) {
                 device_extensions[device_extension_count++] = VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME;
                 g_context.barycentric_ext = 1;
+            } else if (!g_context.depth_clip_control_ext &&
+                       strcmp(available[i].extensionName, VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME) == 0) {
+                device_extensions[device_extension_count++] = VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME;
+                g_context.depth_clip_control_ext = 1;
             } else if (!g_context.image_int64_ext &&
                        strcmp(available[i].extensionName, VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME) == 0) {
                 device_extensions[device_extension_count++] = VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME;
@@ -631,6 +636,9 @@ int beer_vulkan_context_initialize(void)
     VkPhysicalDevicePresentIdFeaturesKHR present_id = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR
     };
+    VkPhysicalDeviceDepthClipControlFeaturesEXT depth_clip_control = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT
+    };
     VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT image_int64 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT
     };
@@ -729,6 +737,10 @@ int beer_vulkan_context_initialize(void)
         raw_chains.pNext = feature_chain;
         feature_chain = &raw_chains;
     }
+    if (g_context.depth_clip_control_ext) {
+        depth_clip_control.pNext = feature_chain;
+        feature_chain = &depth_clip_control;
+    }
     if (g_context.image_int64_ext) {
         image_int64.pNext = feature_chain;
         feature_chain = &image_int64;
@@ -766,6 +778,8 @@ int beer_vulkan_context_initialize(void)
     /* The extension stays enabled (it is in the list) but shaders use it only if the feature is on. */
     g_context.modern.raw_access_chains = g_context.raw_access_chains_ext && raw_chains.shaderRawAccessChains;
     raw_chains.shaderRawAccessChains = g_context.modern.raw_access_chains ? VK_TRUE : VK_FALSE;
+    g_context.modern.depth_clip_control = g_context.depth_clip_control_ext && depth_clip_control.depthClipControl;
+    depth_clip_control.depthClipControl = g_context.modern.depth_clip_control ? VK_TRUE : VK_FALSE;
     g_context.modern.image_int64_atomics = g_context.image_int64_ext && image_int64.shaderImageInt64Atomics;
     image_int64.shaderImageInt64Atomics = g_context.modern.image_int64_atomics ? VK_TRUE : VK_FALSE;
     image_int64.sparseImageInt64Atomics = VK_FALSE;

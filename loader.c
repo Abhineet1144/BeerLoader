@@ -39,6 +39,7 @@
 #include <sys/personality.h>
 #include <sys/ioctl.h>
 #include <poll.h>
+#include <sys/inotify.h>
 #include <netinet/tcp.h>
 #include <spawn.h>
 #include <fnmatch.h>
@@ -83,6 +84,7 @@
 #include "win32_bcrypt.h"
 #include "win32_version.h"
 #include "win32_gdi.h"
+#include "graphics/opengl/bgl.h"
 #include "win32_gdiplus.h"
 #include "win32_resource.h"
 #include "win32_string_ordinal.h"
@@ -2067,6 +2069,7 @@ static CsBackend *_Atomic g_cs_backends[CS_BUCKETS];
 static CsBackend *g_cs_backend_free;
 static pthread_mutex_t g_cs_backend_lock = PTHREAD_MUTEX_INITIALIZER;
 static WIN_CS g_loader_critical_section;
+static int g_loader_critical_section_ready;   /* initialised with the PEB; DLLs loaded before run unlocked */
 
 static CsBackend g_fallback_cs;             /* shared by sections at impossible addresses */
 static pthread_once_t g_fallback_cs_once = PTHREAD_ONCE_INIT;
@@ -2552,9 +2555,10 @@ static int g_guest_argc = 1;
 /* Guest command line (GetCommandLineA/W, PEB, CommandLineToArgvW): `"<exe>" arg1 arg2 ...` with
  * Windows quoting. The executable is quoted even without arguments, as Explorer and Steam start it;
  * launchers split their own command line at the first unquoted space. */
-static char g_cmdline_a[8192];
-static u16 g_cmdline_w[8192];
-static u16 g_guest_arg_storage_w[8192];
+/* 32767 characters is Windows' command-line limit (UNICODE_STRING length); Minecraft's java line is ~14 KB. */
+static char g_cmdline_a[32768];
+static u16 g_cmdline_w[32768];
+static u16 g_guest_arg_storage_w[32768];
 
 static void beer_set_guest_arguments(int count, char **args)
 {
@@ -4745,6 +4749,9 @@ static u64 __attribute__((ms_abi))
 impl_VirtualFree(void *addr, u64 size, u32 type)
 {
     const u64 result = beer_virtual_free(addr, (size_t)size, type);
+    if (getenv("BEER_VM_LOG"))
+        fprintf(stderr, "[VM] VirtualFree(addr=%p size=0x%lx type=0x%x) -> %llu\n", addr, (unsigned long)size, type,
+                (unsigned long long)result);
     if (!result && getenv("BEER_VM_FREE_DIAGNOSTICS")) {
         const int native_error = errno;
         BeerMemoryBasicInformation info;
@@ -5973,6 +5980,246 @@ impl_GetIpAddrTable(u8 *table, u32 *size, u32 order)
 
 /* GetFriendlyIfIndex: interface indexes are already stable here. */
 static u64 __attribute__((ms_abi)) impl_GetFriendlyIfIndex(u32 index) { return index; }
+
+/* One /sys/class/net/<if>/statistics counter (0 when unavailable). */
+static u64 beer_if_counter(const char *name, const char *counter)
+{
+    char path[160];
+    snprintf(path, sizeof(path), "/sys/class/net/%s/statistics/%s", name, counter);
+    FILE *f = fopen(path, "r");
+    unsigned long long value = 0;
+    if (f) { if (fscanf(f, "%llu", &value) != 1) value = 0; fclose(f); }
+    return (u64)value;
+}
+
+/* NET_LUID for a host interface: IfType in the top 16 bits, the interface index as NetLuidIndex (bits 24..47). */
+static u64 beer_if_luid(u32 index, int loopback)
+{
+    return ((u64)(loopback ? 24u : 6u) << 48) | ((u64)(index & 0xffffffu) << 24);
+}
+static u32 beer_if_luid_index(u64 luid) { return (u32)((luid >> 24) & 0xffffffu); }
+
+/* One 1352-byte MIB_IF_ROW2 for the host interface `name`/`index`: LUID, alias, MAC, MTU, type, states, link speed
+ * and the /sys traffic counters. */
+static void beer_if_row2_fill(u8 *row, const char *name, u32 index, int sock)
+{
+    struct ifreq request;
+    memset(&request, 0, sizeof(request));
+    snprintf(request.ifr_name, sizeof(request.ifr_name), "%s", name);
+    u32 flags = 0, mtu = 1500, mac_length = 0;
+    u8 mac[8] = { 0 };
+    if (sock >= 0) {
+        if (ioctl(sock, SIOCGIFFLAGS, &request) == 0) flags = (u32)(u16)request.ifr_flags;
+        if (ioctl(sock, SIOCGIFMTU, &request) == 0 && request.ifr_mtu > 0) mtu = (u32)request.ifr_mtu;
+        if (ioctl(sock, SIOCGIFHWADDR, &request) == 0 && !(flags & IFF_LOOPBACK)) {
+            memcpy(mac, request.ifr_hwaddr.sa_data, 6);
+            mac_length = 6;
+        }
+    }
+    const int loopback = (flags & IFF_LOOPBACK) != 0;
+    const u32 type = loopback ? 24u : 6u;                            /* IF_TYPE_SOFTWARE_LOOPBACK / ETHERNET_CSMACD */
+    const u64 luid = beer_if_luid(index, loopback);
+    const u32 oper = (flags & IFF_RUNNING) ? 1u : 2u;               /* IfOperStatusUp / Down */
+    const u32 admin = (flags & IFF_UP) ? 1u : 2u;
+    const u32 connect = (flags & IFF_RUNNING) ? 1u : 2u;            /* MediaConnectStateConnected / Disconnected */
+    const u64 speed = loopback ? 1073741824ull : 1000000000ull;
+    const u32 one = 1;
+    memset(row, 0, 1352);
+    memcpy(row + 0, &luid, 8);
+    memcpy(row + 8, &index, 4);
+    u16 *alias = (u16 *)(row + 28), *description = (u16 *)(row + 542);
+    for (int c = 0; c < 256 && name[c]; ++c) alias[c] = description[c] = (u8)name[c];
+    memcpy(row + 1056, &mac_length, 4);
+    memcpy(row + 1060, mac, 8);
+    memcpy(row + 1092, mac, 8);                                      /* PermanentPhysicalAddress */
+    memcpy(row + 1124, &mtu, 4);
+    memcpy(row + 1128, &type, 4);
+    /* TunnelType (1132) TUNNEL_TYPE_NONE, MediaType (1136), PhysicalMediumType (1140), DirectionType (1148) stay 0 */
+    memcpy(row + 1144, &one, 4);                                     /* AccessType: NET_IF_ACCESS_BROADCAST */
+    row[1152] = loopback ? 0 : 1;                                    /* HardwareInterface flag */
+    memcpy(row + 1156, &oper, 4);
+    memcpy(row + 1160, &admin, 4);
+    memcpy(row + 1164, &connect, 4);
+    memcpy(row + 1184, &one, 4);                                     /* ConnectionType: DEDICATED */
+    memcpy(row + 1192, &speed, 8);
+    memcpy(row + 1200, &speed, 8);
+    static const struct { u32 offset; const char *counter; } counters[] = {
+        { 1208, "rx_bytes" }, { 1216, "rx_packets" }, { 1224, "multicast" }, { 1232, "rx_dropped" },
+        { 1240, "rx_errors" }, { 1280, "tx_bytes" }, { 1288, "tx_packets" }, { 1304, "tx_dropped" },
+        { 1312, "tx_errors" },
+    };
+    for (size_t c = 0; c < sizeof(counters) / sizeof(counters[0]); ++c) {
+        const u64 value = beer_if_counter(name, counters[c].counter);
+        memcpy(row + counters[c].offset, &value, 8);
+    }
+    memcpy(row + 1256, row + 1208, 8);                               /* InUcastOctets ~ InOctets */
+    memcpy(row + 1320, row + 1280, 8);                               /* OutUcastOctets ~ OutOctets */
+}
+
+/* GetIfTable2 / GetIfTable2Ex(level, table): a MIB_IF_TABLE2 (NumEntries, then MIB_IF_ROW2s at offset 8) allocated
+ * here and released with FreeMibTable. Java 21's VM calls it at startup (delay-loaded: a missing export stopped
+ * Minecraft's JVM with 0xc06d007f). */
+static u64 __attribute__((ms_abi))
+impl_GetIfTable2Ex(u32 level, u8 **table)
+{
+    (void)level;                                                      /* MibIfTableNormal / ...WithoutStatistics */
+    if (!table) return 87;
+    *table = NULL;
+    enum { ROW = 1352, MAX_ROWS = 32 };
+    struct if_nameindex *names = if_nameindex();
+    if (!names) return 1;
+    u32 count = 0;
+    while (count < MAX_ROWS && names[count].if_index) ++count;
+    u8 *out = calloc(1, 8 + (size_t)count * ROW);
+    if (!out) { if_freenameindex(names); return 8; }                    /* ERROR_NOT_ENOUGH_MEMORY */
+    memcpy(out, &count, 4);
+    const int sock = socket(AF_INET, SOCK_DGRAM, 0);
+    for (u32 i = 0; i < count; ++i)
+        beer_if_row2_fill(out + 8 + (size_t)i * ROW, names[i].if_name, names[i].if_index, sock);
+    if (sock >= 0) close(sock);
+    if_freenameindex(names);
+    *table = out;
+    return 0;
+}
+static u64 __attribute__((ms_abi)) impl_GetIfTable2(u8 **table) { return impl_GetIfTable2Ex(0, table); }
+/* FreeMibTable: frees the tables the *Table2 functions allocate. */
+static u64 __attribute__((ms_abi)) impl_FreeMibTable(void *table) { free(table); return 0; }
+
+/* GetIfEntry2(row): fills the MIB_IF_ROW2 for row->InterfaceLuid, or row->InterfaceIndex when the LUID is 0. */
+static u64 __attribute__((ms_abi))
+impl_GetIfEntry2(u8 *row)
+{
+    if (!row) return 87;
+    u64 luid;
+    u32 index;
+    memcpy(&luid, row, 8);
+    memcpy(&index, row + 8, 4);
+    if (luid) index = beer_if_luid_index(luid);
+    char name[IF_NAMESIZE];
+    if (!index || !if_indextoname(index, name)) return 2;            /* ERROR_FILE_NOT_FOUND */
+    const int sock = socket(AF_INET, SOCK_DGRAM, 0);
+    beer_if_row2_fill(row, name, index, sock);
+    if (sock >= 0) close(sock);
+    return 0;
+}
+
+/* ConvertInterfaceLuidToNameW(luid, name, length) / ConvertInterfaceNameToLuidW(name, luid): the host interface
+ * name ("lo", "enp5s0") stands for the Windows interface name; both directions agree. */
+static u64 __attribute__((ms_abi))
+impl_ConvertInterfaceLuidToNameW(const u64 *luid, u16 *name, u64 length)
+{
+    if (!luid || !name || !length) return 87;
+    char host[IF_NAMESIZE];
+    if (!if_indextoname(beer_if_luid_index(*luid), host)) return 87;
+    const size_t n = strlen(host);
+    if (n + 1 > length) return 122;                                    /* ERROR_INSUFFICIENT_BUFFER */
+    for (size_t i = 0; i <= n; ++i) name[i] = (u8)host[i];
+    return 0;
+}
+static u64 __attribute__((ms_abi))
+impl_ConvertInterfaceNameToLuidW(const u16 *name, u64 *luid)
+{
+    if (!name || !luid) return 87;
+    char host[IF_NAMESIZE];
+    size_t n = 0;
+    while (name[n] && n < IF_NAMESIZE - 1) { host[n] = (char)name[n]; ++n; }
+    host[n] = 0;
+    const u32 index = if_nametoindex(host);
+    if (!index) return 87;
+    struct ifreq request;
+    memset(&request, 0, sizeof(request));
+    snprintf(request.ifr_name, sizeof(request.ifr_name), "%s", host);
+    int loopback = 0;
+    const int sock = socket(AF_INET, SOCK_DGRAM, 0);
+    if (sock >= 0) {
+        if (ioctl(sock, SIOCGIFFLAGS, &request) == 0) loopback = (request.ifr_flags & IFF_LOOPBACK) != 0;
+        close(sock);
+    }
+    *luid = beer_if_luid(index, loopback);
+    return 0;
+}
+
+/* ConvertLengthToIpv4Mask(prefix length, mask): the netmask in network byte order. */
+static u64 __attribute__((ms_abi))
+impl_ConvertLengthToIpv4Mask(u32 length, u32 *mask)
+{
+    if (!mask) return 87;
+    if (length > 32) { *mask = 0xffffffffu; return 87; }             /* Windows sets INADDR_NONE on error */
+    *mask = htonl(length ? 0xffffffffu << (32 - length) : 0);
+    return 0;
+}
+
+/* GetUnicastIpAddressTable(family, table): MIB_UNICASTIPADDRESS_TABLE (NumEntries, then 80-byte rows at offset 8),
+ * one row per host address (getifaddrs). Row: SOCKADDR_INET (Windows family numbers: AF_INET 2, AF_INET6 23),
+ * InterfaceLuid @32, InterfaceIndex @40, origins, lifetimes, OnLinkPrefixLength @60, DadState @64 (preferred),
+ * ScopeId @68. */
+static u64 __attribute__((ms_abi))
+impl_GetUnicastIpAddressTable(u16 family, u8 **table)
+{
+    if (!table || (family != 0 && family != 2 && family != 23)) return 87;
+    *table = NULL;
+    struct ifaddrs *list = NULL;
+    if (getifaddrs(&list) != 0) return 1;
+    enum { ROW = 80, MAX_ROWS = 128 };
+    u32 count = 0;
+    for (struct ifaddrs *a = list; a; a = a->ifa_next)
+        if (a->ifa_addr && ((a->ifa_addr->sa_family == AF_INET && family != 23) ||
+                            (a->ifa_addr->sa_family == AF_INET6 && family != 2)) && count < MAX_ROWS) ++count;
+    u8 *out = calloc(1, 8 + (size_t)count * ROW);
+    if (!out) { freeifaddrs(list); return 8; }
+    u32 n = 0;
+    for (struct ifaddrs *a = list; a && n < count; a = a->ifa_next) {
+        if (!a->ifa_addr) continue;
+        const int v4 = a->ifa_addr->sa_family == AF_INET, v6 = a->ifa_addr->sa_family == AF_INET6;
+        if (!(v4 && family != 23) && !(v6 && family != 2)) continue;
+        u8 *row = out + 8 + (size_t)n++ * ROW;
+        u32 prefix = 0, scope = 0;
+        if (v4) {
+            const struct sockaddr_in *in = (const struct sockaddr_in *)a->ifa_addr;
+            const u16 wfamily = 2;
+            memcpy(row, &wfamily, 2);
+            memcpy(row + 4, &in->sin_addr, 4);
+            if (a->ifa_netmask) prefix = (u32)__builtin_popcount(((const struct sockaddr_in *)a->ifa_netmask)->sin_addr.s_addr);
+        } else {
+            const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *)a->ifa_addr;
+            const u16 wfamily = 23;
+            memcpy(row, &wfamily, 2);
+            memcpy(row + 4, &in6->sin6_flowinfo, 4);
+            memcpy(row + 8, &in6->sin6_addr, 16);
+            scope = in6->sin6_scope_id;
+            memcpy(row + 24, &scope, 4);
+            if (a->ifa_netmask) {
+                const u8 *m = ((const struct sockaddr_in6 *)a->ifa_netmask)->sin6_addr.s6_addr;
+                for (int b = 0; b < 16; ++b) prefix += (u32)__builtin_popcount(m[b]);
+            }
+        }
+        const u32 index = if_nametoindex(a->ifa_name);
+        const u64 luid = beer_if_luid(index, (a->ifa_flags & IFF_LOOPBACK) != 0);
+        const u32 manual = 1, infinite = 0xffffffffu, preferred = 4;  /* IpPrefixOriginManual, IpDadStatePreferred */
+        memcpy(row + 32, &luid, 8);
+        memcpy(row + 40, &index, 4);
+        memcpy(row + 44, &manual, 4);
+        memcpy(row + 48, &manual, 4);
+        memcpy(row + 52, &infinite, 4);
+        memcpy(row + 56, &infinite, 4);
+        row[60] = (u8)prefix;
+        memcpy(row + 64, &preferred, 4);
+        memcpy(row + 68, &scope, 4);
+    }
+    memcpy(out, &n, 4);
+    freeifaddrs(list);
+    *table = out;
+    return 0;
+}
+
+/* GetAnycastIpAddressTable(family, table): no anycast addresses on the host; an empty table. */
+static u64 __attribute__((ms_abi))
+impl_GetAnycastIpAddressTable(u16 family, u8 **table)
+{
+    if (!table || (family != 0 && family != 2 && family != 23)) return 87;
+    *table = calloc(1, 8);
+    return *table ? 0 : 8;
+}
 
 /* GetIfTable: MIB_IFTABLE of 860-byte MIB_IFROWs, one per host interface (the interface index, MTU, MAC, up/down). */
 static u64 __attribute__((ms_abi))
@@ -11295,6 +11542,7 @@ impl_CoInitializeSecurity(void *security_descriptor, s32 authentication_services
 }
 #include "platform/win32_wmi.inc"
 #include "platform/win32_wic.inc"
+#include "platform/win32_d2d1.inc"
 #include "platform/win32_tsf.h"
 static u64 __attribute__((ms_abi))
 impl_CoCreateInstance(const u8 *rclsid, u64 outer, u32 ctx,
@@ -15391,6 +15639,28 @@ static void beer_other_post_paint(BeerWindow *w)
         if (c->used && c->parent == w->hwnd && beer_window_is_child(c) && c->visible) beer_other_post_paint(c);
     }
 }
+/* Presents this thread's windows whose canvas was drawn to outside BeginPaint/EndPaint and GetDC/ReleaseDC: Java2D
+ * (AWT/Swing) keeps the DC from GetDCEx and draws through it without releasing it. Runs from the message loop. */
+static void beer_other_flush_drawn(void)
+{
+    const u32 tid = (u32)current_windows_thread_id();
+    u64 drawn[BEER_MAX_WINDOWS];
+    int count = 0;
+    pthread_mutex_lock(&g_beer_windows_mtx);
+    for (int i = 0; i < BEER_MAX_WINDOWS; ++i) {
+        BeerWindow *w = &g_beer_windows[i];
+        if (w->used && w->owner_tid == tid && w->paint_dc && beer_gdi_dc_take_drawn(w->paint_dc))
+            drawn[count++] = w->hwnd;
+    }
+    pthread_mutex_unlock(&g_beer_windows_mtx);
+    for (int i = 0; i < count; ++i) {
+        BeerWindow *w = beer_window_other(drawn[i]);
+        if (w) beer_other_present(w);
+    }
+    /* The native window's GDI canvas likewise (Java2D draws the main frame without GdiFlush/ReleaseDC for long
+     * stretches; TLauncher's main window updated at a few frames per second). */
+    if (tid == g_window_thread_id && beer_gdi_window_dirty()) beer_gdi_flush_window();
+}
 /* A window changed visibility or place: its top-level window is composited again (and repainted when shown). */
 static void beer_other_refresh(BeerWindow *w)
 {
@@ -15456,6 +15726,11 @@ static int g_window_focused;
 /* The activation burst (WM_ACTIVATEAPP/WM_NCACTIVATE/WM_ACTIVATE) is tracked apart from keyboard focus: a game that
  * calls SetFocus on its still-hidden window gets WM_SETFOCUS only, and must still be activated when it is shown. */
 static int g_window_activated;
+/* The last focus message the guest's window received: 1 after WM_SETFOCUS, 0 after WM_KILLFOCUS was queued. Native
+ * focus-in re-activates whenever the guest was last told it lost focus, even if Beer's own state says active: a
+ * synchronous activation burst can run before an earlier queued WM_KILLFOCUS is dispatched (GLFW minimises a
+ * fullscreen window on focus loss), which left Minecraft unfocused and permanently paused. */
+static int g_guest_focus_sent;
 
 #define WINDOW_PROPERTY_CAPACITY 256
 #define WINDOW_PROPERTY_NAME_CAPACITY 128
@@ -15708,7 +15983,12 @@ impl_ShowWindow(u64 hw, u32 cmd) {
     /* SW_SHOW=5, SW_SHOWNORMAL=1, SW_SHOWDEFAULT=10, SW_RESTORE=9 → visible.
      * SW_HIDE=0 → hide. Any non-zero cmd is "show" for Beer purposes. */
     int visible = (cmd != 0); /* SW_HIDE = 0 */
-    fprintf(stderr, "[WIN] ShowWindow(hwnd=0x%lx, cmd=%u)\n", hw, cmd);
+    /* SW_SHOWMINIMIZED 2, SW_MINIMIZE 6, SW_SHOWMINNOACTIVE 7, SW_FORCEMINIMIZE 11: the window is not activated (it
+     * loses activation on Windows). Beer keeps it mapped: GLFW minimises a fullscreen window when it loses focus, and
+     * an activation burst here reported focus to a window that had just been told it lost it. */
+    const int minimise = cmd == 2 || cmd == 6 || cmd == 7 || cmd == 11;
+    fprintf(stderr, "[WIN] ShowWindow(hwnd=0x%lx, cmd=%u)%s\n", hw, cmd, minimise ? " (minimise: no activation)" : "");
+    if (minimise) return was_visible;
     if (!xwayland_window_show(visible)) return 0;
     if (g_window_proc) {
         /* WM_SHOWWINDOW always sent on visibility change. */
@@ -15744,6 +16024,7 @@ impl_ShowWindow(u64 hw, u32 cmd) {
             call_guest_wndproc(0x0006, 1, 0);
             /* WM_SETFOCUS */
             g_window_focused = 1;
+            g_guest_focus_sent = 1;
             call_guest_wndproc(0x0007, 0, 0);
             /* WM_WINDOWPOSCHANGED */
             {
@@ -17680,6 +17961,44 @@ static void thread_release_stack(WinThread *t)
     t->stack = NULL; t->stack_size = 0; t->guest_stack_own = 0;
 }
 
+/* Thread table slots are reused. A slot frees when its thread has finished and no handle refers to it: whichever of
+ * CloseHandle or the allocator sees that last tears it down (join, stack, sync objects) under g_thread_slot_mtx.
+ * Java closes a thread's handle while the thread still runs, so without reclaiming here every Java thread kept its
+ * slot and a session that switched shaderpacks a few times hit MAX_THREADS (_beginthreadex EINVAL, Sodium's chunk
+ * builder "unable to create native thread"). Stand-in entries (OpenThread on a thread Beer did not create: no fn)
+ * free as soon as their last handle closes. */
+static pthread_mutex_t g_thread_slot_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+static int thread_slot_reclaimable(WinThread *t)
+{
+    pthread_mutex_lock(&t->mtx);
+    const int free_now = t->handle_refs == 0 && (t->done || (!t->fn && t->started));
+    pthread_mutex_unlock(&t->mtx);
+    return free_now;
+}
+
+/* Returns a zeroed slot marked used, or -1. */
+static int thread_slot_take(void)
+{
+    int id = -1;
+    pthread_mutex_lock(&g_thread_slot_mtx);
+    for (int i = 1; i < g_thread_cnt && id < 0; ++i) {
+        WinThread *t = &g_threads[i];
+        if (!t->used) { id = i; break; }
+        if (t->tid == (u32)current_windows_thread_id() || !thread_slot_reclaimable(t)) continue;
+        if (t->fn && t->started) pthread_join(t->pt, NULL);
+        if (t->fn) thread_release_stack(t);
+        pthread_mutex_destroy(&t->mtx);
+        pthread_cond_destroy(&t->cv);
+        t->used = 0;
+        id = i;
+    }
+    if (id < 0 && g_thread_cnt < MAX_THREADS) id = g_thread_cnt++;
+    if (id >= 0) { memset(&g_threads[id], 0, sizeof(g_threads[id])); g_threads[id].used = 1; }
+    pthread_mutex_unlock(&g_thread_slot_mtx);
+    return id;
+}
+
 static int thread_start_locked(int id)
 {
     WinThread *t = &g_threads[id];
@@ -17757,10 +18076,9 @@ static u64 __attribute__((ms_abi))
 impl_CreateThread(u64 attr, u64 stack, u64 fn, u64 arg, u32 flags, u32 *tid)
 {
     note_inheritable_sa(attr);
-    if (g_thread_cnt >= MAX_THREADS) return 0;
-    int id = g_thread_cnt++;
+    const int id = thread_slot_take();
+    if (id < 0) { g_last_error = 8; return 0; }       /* ERROR_NOT_ENOUGH_MEMORY */
     WinThread *t = &g_threads[id];
-    memset(t, 0, sizeof(*t));
     t->stack_request = (size_t)stack;
     t->used = 1;
     t->handle_refs = 1;
@@ -17846,10 +18164,9 @@ static u64 current_thread_real_handle(void)
             return (u64)(THREAD_HANDLE_BASE + (u32)i);
         }
     }
-    if (g_thread_cnt >= MAX_THREADS) return 0;
-    int id = g_thread_cnt++;
+    const int id = thread_slot_take();
+    if (id < 0) return 0;
     WinThread *t = &g_threads[id];
-    memset(t, 0, sizeof(*t));
     t->used = 1; t->started = 1; t->handle_refs = 1; t->tid = tid; t->exit_code = 259u;
     t->pt = pthread_self();
     pthread_mutex_init(&t->mtx, NULL);
@@ -18221,10 +18538,9 @@ impl_OpenThread(u32 access, u32 inherit, u32 tid)
     }
     /* A thread Beer did not create (the main thread, the window thread): hand out a handle to a table entry that
      * stands for it, enough for SetThreadPriority/SetThreadAffinityMask/CloseHandle. */
-    if (g_thread_cnt < MAX_THREADS && tid) {
-        int id = g_thread_cnt++;
+    const int id = tid ? thread_slot_take() : -1;
+    if (id >= 0) {
         WinThread *t = &g_threads[id];
-        memset(t, 0, sizeof(*t));
         t->used = 1; t->started = 1; t->handle_refs = 1; t->tid = tid; t->exit_code = 259u;
         pthread_mutex_init(&t->mtx, NULL);
         pthread_cond_init(&t->cv, NULL);
@@ -18470,6 +18786,7 @@ static void iocp_forget_file(u64 h);
 static int file_has_iocp(u64 file);
 static u8 file_notify_flags(u64 file);
 static int beer_async_read_cancel(u64 handle, void *overlapped);
+static int beer_dirwatch_cancel(u64 handle, void *only, int close_handle);
 static int fh_close(u64 h) {
     if (fh_is_async(h)) beer_async_read_cancel(h, NULL);       /* queued reads end with STATUS_CANCELLED, as on close */
     if (h < 0x70000001ULL || h >= 0x70000000ULL + MAX_FHANDLES) return 0;
@@ -20319,21 +20636,25 @@ impl_CloseHandle(u64 h)
     handle_set_inheritable(h, 0);                      /* a later object reusing this value starts uninheritable */
     if (tid >= 0) {
         WinThread *t = &g_threads[tid];
+        pthread_mutex_lock(&g_thread_slot_mtx);          /* against thread_slot_take reclaiming the same slot */
+        if (!t->used) { pthread_mutex_unlock(&g_thread_slot_mtx); g_last_error = 6; return 0; }
         pthread_mutex_lock(&t->mtx);
         if (t->handle_refs > 0) t->handle_refs--;
         /* Closing a thread HANDLE never terminates the thread. Keep the object
          * until the worker exits so waits/exit-code queries on duplicates stay
-         * valid. Beer reclaims only completed objects with no remaining refs. */
+         * valid. A slot whose thread is still running is reclaimed by
+         * thread_slot_take once it has finished. */
         if (t->handle_refs == 0 && t->done) {
-            t->used = 0;
             pthread_mutex_unlock(&t->mtx);
-            if (t->started) pthread_join(t->pt, NULL);
-            thread_release_stack(t);
+            if (t->started && t->fn) pthread_join(t->pt, NULL);
+            if (t->fn) thread_release_stack(t);
             pthread_mutex_destroy(&t->mtx);
             pthread_cond_destroy(&t->cv);
+            t->used = 0;
         } else {
             pthread_mutex_unlock(&t->mtx);
         }
+        pthread_mutex_unlock(&g_thread_slot_mtx);
         return 1;
     }
 
@@ -20395,6 +20716,7 @@ impl_CloseHandle(u64 h)
         return 1;
     }
 
+    beer_dirwatch_cancel(h, NULL, 1);
     if (fh_close(h)) {
         g_last_error = 0;
         return 1;
@@ -20672,6 +20994,242 @@ static int beer_async_read_wait(WIN_OVERLAPPED *ov, u32 timeout_ms)
     return done;
 }
 
+/* ---- ReadDirectoryChangesW on inotify ----
+ * A directory handle that asks for changes gets an inotify watch on its host path (the top directory only: a subtree
+ * request still reports just that directory). Changes queue on the handle as FILE_NOTIFY_INFORMATION records until a
+ * request is pending; an overlapped request then completes like Beer's other overlapped I/O (OVERLAPPED status, its
+ * event, and the handle's completion port). Java's WatchService (Iris shaderpack folder) uses exactly this. */
+#define DIRWATCH_MAX 64
+#define DIRWATCH_QUEUE_MAX 65536u
+typedef struct {
+    u64 handle;
+    int wd;
+    u32 filter;
+    WIN_OVERLAPPED *ov;            /* the pending overlapped request */
+    u8 *buffer;
+    u32 length;
+    u8 *queued;                    /* records waiting for a request */
+    u32 queued_len, queued_cap, last_record;
+    int overflow;
+} DirWatch;
+static DirWatch g_dirwatch[DIRWATCH_MAX];
+static pthread_mutex_t g_dirwatch_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_dirwatch_cv = PTHREAD_COND_INITIALIZER;
+static int g_dirwatch_fd = -1;
+
+static u32 dirwatch_inotify_mask(u32 filter)
+{
+    u32 mask = 0;
+    if (filter & 0x43u) mask |= IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO;   /* FILE_NAME, DIR_NAME, CREATION */
+    if (filter & 0x104u) mask |= IN_ATTRIB;                                             /* ATTRIBUTES, SECURITY */
+    if (filter & 0x18u) mask |= IN_MODIFY | IN_ATTRIB;                                  /* SIZE, LAST_WRITE */
+    return mask ? mask : IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_MODIFY;
+}
+
+static void dirwatch_signal(WIN_OVERLAPPED *ov, u64 handle, u32 bytes, u64 status, u32 win32)
+{
+    __atomic_store_n(&ov->InternalHigh, (u64)bytes, __ATOMIC_RELAXED);
+    const u64 event = ov->hEvent;
+    __atomic_store_n(&ov->Internal, status, __ATOMIC_RELEASE);
+    if (event & ~1ull) impl_SetEvent(event & ~1ull);
+    if (!(event & 1)) iocp_file_post(handle, (u64)(uintptr_t)ov, bytes, win32);
+    pthread_mutex_lock(&g_async_mtx);
+    pthread_cond_broadcast(&g_async_done);           /* GetOverlappedResult waiters */
+    pthread_mutex_unlock(&g_async_mtx);
+}
+
+/* Moves the queued records into `buffer`; returns the byte count (0 when they do not fit or were lost: Windows then
+ * reports success with no records and the caller rescans). Called with g_dirwatch_mtx held. */
+static u32 dirwatch_take(DirWatch *w, u8 *buffer, u32 length)
+{
+    u32 bytes = 0;
+    if (!w->overflow && w->queued_len && w->queued_len <= length) {
+        memcpy(buffer, w->queued, w->queued_len);
+        u32 zero = 0;
+        memcpy(buffer + w->last_record, &zero, 4);   /* NextEntryOffset of the last record */
+        bytes = w->queued_len;
+    }
+    w->queued_len = 0;
+    w->overflow = 0;
+    return bytes;
+}
+
+/* Completes the pending request when records are queued. Returns the request to signal outside the lock. */
+static WIN_OVERLAPPED *dirwatch_deliver_locked(DirWatch *w, u32 *bytes)
+{
+    if (!w->ov || (!w->queued_len && !w->overflow)) return NULL;
+    WIN_OVERLAPPED *ov = w->ov;
+    *bytes = dirwatch_take(w, w->buffer, w->length);
+    w->ov = NULL;
+    return ov;
+}
+
+static void dirwatch_append(DirWatch *w, u32 action, const char *name)
+{
+    u16 wide[512];
+    u32 n = 0;
+    for (const u8 *s = (const u8 *)name; *s && n < 510;) {
+        u32 c = *s++;
+        if (c >= 0xF0 && s[0] && s[1] && s[2]) { c = ((c & 7) << 18) | ((s[0] & 63u) << 12) | ((s[1] & 63u) << 6) | (s[2] & 63u); s += 3; }
+        else if (c >= 0xE0 && s[0] && s[1]) { c = ((c & 15) << 12) | ((s[0] & 63u) << 6) | (s[1] & 63u); s += 2; }
+        else if (c >= 0xC0 && s[0]) { c = ((c & 31) << 6) | (s[0] & 63u); s += 1; }
+        if (c >= 0x10000) { c -= 0x10000; wide[n++] = (u16)(0xD800 | (c >> 10)); wide[n++] = (u16)(0xDC00 | (c & 0x3FF)); }
+        else wide[n++] = (u16)c;
+    }
+    const u32 size = (12 + n * 2 + 3) & ~3u;
+    if (w->queued_len + size > DIRWATCH_QUEUE_MAX) { w->overflow = 1; return; }
+    if (w->queued_len + size > w->queued_cap) {
+        u32 cap = w->queued_cap ? w->queued_cap * 2 : 4096;
+        while (cap < w->queued_len + size) cap *= 2;
+        u8 *grown = realloc(w->queued, cap);
+        if (!grown) { w->overflow = 1; return; }
+        w->queued = grown;
+        w->queued_cap = cap;
+    }
+    u8 *r = w->queued + w->queued_len;
+    const u32 header[3] = { size, action, n * 2 };
+    memcpy(r, header, 12);
+    memcpy(r + 12, wide, n * 2);
+    memset(r + 12 + n * 2, 0, size - 12 - n * 2);
+    w->last_record = w->queued_len;
+    w->queued_len += size;
+}
+
+static void *dirwatch_thread(void *arg)
+{
+    (void)arg;
+    _Alignas(struct inotify_event) char events[16384];
+    for (;;) {
+        const ssize_t got = read(g_dirwatch_fd, events, sizeof(events));
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return NULL;
+        WIN_OVERLAPPED *done[DIRWATCH_MAX];
+        u64 done_handle[DIRWATCH_MAX];
+        u32 done_bytes[DIRWATCH_MAX];
+        int done_count = 0;
+        pthread_mutex_lock(&g_dirwatch_mtx);
+        for (char *p = events; p < events + got;) {
+            const struct inotify_event *e = (const struct inotify_event *)p;
+            p += sizeof(*e) + e->len;
+            u32 action = 0, needs = 0;
+            if (e->mask & (IN_CREATE)) { action = 1; needs = 0x43u; }
+            else if (e->mask & IN_DELETE) { action = 2; needs = 0x3u; }
+            else if (e->mask & IN_MOVED_FROM) { action = 4; needs = 0x3u; }
+            else if (e->mask & IN_MOVED_TO) { action = 5; needs = 0x3u; }
+            else if (e->mask & IN_MODIFY) { action = 3; needs = 0x18u; }
+            else if (e->mask & IN_ATTRIB) { action = 3; needs = 0x11Cu; }
+            for (int i = 0; i < DIRWATCH_MAX; ++i) {
+                DirWatch *w = &g_dirwatch[i];
+                if (!w->handle) continue;
+                if (e->mask & IN_Q_OVERFLOW) { w->overflow = 1; continue; }
+                if (w->wd != e->wd) continue;
+                if (e->mask & IN_IGNORED) { w->wd = -1; continue; }
+                if (!action || !e->len || !(w->filter & needs)) continue;
+                dirwatch_append(w, action, e->name);
+            }
+        }
+        for (int i = 0; i < DIRWATCH_MAX; ++i) {
+            DirWatch *w = &g_dirwatch[i];
+            if (!w->handle) continue;
+            u32 bytes = 0;
+            WIN_OVERLAPPED *ov = dirwatch_deliver_locked(w, &bytes);
+            if (ov) { done[done_count] = ov; done_handle[done_count] = w->handle; done_bytes[done_count++] = bytes; }
+        }
+        pthread_cond_broadcast(&g_dirwatch_cv);
+        pthread_mutex_unlock(&g_dirwatch_mtx);
+        for (int i = 0; i < done_count; ++i) dirwatch_signal(done[i], done_handle[i], done_bytes[i], 0, 0);
+    }
+}
+
+static u64 __attribute__((ms_abi))
+beer_read_directory_changes(u64 handle, void *buffer, u32 length, u32 subtree, u32 filter, u32 *returned,
+                            WIN_OVERLAPPED *ov, u64 completion)
+{
+    (void)subtree;
+    char host[4096];
+    struct stat st;
+    if (!buffer || !filter || (filter & ~0x17Fu)) { g_last_error = 87; return 0; }
+    if (!fh_paths(handle, NULL, 0, host, sizeof(host)) || stat(host, &st) || !S_ISDIR(st.st_mode)) {
+        g_last_error = 6; return 0;                                        /* ERROR_INVALID_HANDLE */
+    }
+    if (completion) fprintf(stderr, "[UNSUPPORTED] ReadDirectoryChangesW completion routine (ignored)\n");
+    pthread_mutex_lock(&g_dirwatch_mtx);
+    if (g_dirwatch_fd < 0) {
+        g_dirwatch_fd = inotify_init1(IN_CLOEXEC);
+        pthread_t thread;
+        if (g_dirwatch_fd < 0 || pthread_create(&thread, NULL, dirwatch_thread, NULL)) {
+            if (g_dirwatch_fd >= 0) close(g_dirwatch_fd);
+            g_dirwatch_fd = -1;
+            pthread_mutex_unlock(&g_dirwatch_mtx);
+            g_last_error = 8; return 0;
+        }
+        pthread_detach(thread);
+    }
+    DirWatch *w = NULL;
+    for (int i = 0; i < DIRWATCH_MAX && !w; ++i) if (g_dirwatch[i].handle == handle) w = &g_dirwatch[i];
+    if (!w) {
+        for (int i = 0; i < DIRWATCH_MAX && !w; ++i) if (!g_dirwatch[i].handle) w = &g_dirwatch[i];
+        if (!w) { pthread_mutex_unlock(&g_dirwatch_mtx); g_last_error = 8; return 0; }
+        memset(w, 0, sizeof(*w));
+        w->wd = inotify_add_watch(g_dirwatch_fd, host, dirwatch_inotify_mask(filter) | IN_MASK_ADD | IN_ONLYDIR);
+        if (w->wd < 0) {
+            const int err = errno;
+            pthread_mutex_unlock(&g_dirwatch_mtx);
+            g_last_error = err == EACCES ? 5 : err == ENOENT ? 2 : 8;
+            return 0;
+        }
+        w->handle = handle;
+    } else if (w->ov) {
+        pthread_mutex_unlock(&g_dirwatch_mtx);
+        g_last_error = 87; return 0;                                       /* a request is already pending */
+    }
+    w->filter = filter;
+    if (ov) {
+        __atomic_store_n(&ov->InternalHigh, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&ov->Internal, 0x103u, __ATOMIC_RELEASE);        /* STATUS_PENDING */
+        w->ov = ov;
+        w->buffer = buffer;
+        w->length = length;
+        u32 bytes = 0;
+        WIN_OVERLAPPED *ready = dirwatch_deliver_locked(w, &bytes);
+        pthread_mutex_unlock(&g_dirwatch_mtx);
+        if (ready) dirwatch_signal(ready, handle, bytes, 0, 0);
+        if (returned) *returned = 0;
+        g_last_error = 0;
+        return 1;
+    }
+    while (w->handle == handle && !w->queued_len && !w->overflow) pthread_cond_wait(&g_dirwatch_cv, &g_dirwatch_mtx);
+    const u32 bytes = w->handle == handle ? dirwatch_take(w, buffer, length) : 0;
+    pthread_mutex_unlock(&g_dirwatch_mtx);
+    if (returned) *returned = bytes;
+    g_last_error = 0;
+    return 1;
+}
+
+/* CancelIo(Ex) / CloseHandle: the pending request ends with STATUS_CANCELLED. Returns whether one was cancelled. */
+static int beer_dirwatch_cancel(u64 handle, void *only, int close_handle)
+{
+    WIN_OVERLAPPED *ov = NULL;
+    pthread_mutex_lock(&g_dirwatch_mtx);
+    for (int i = 0; i < DIRWATCH_MAX; ++i) {
+        DirWatch *w = &g_dirwatch[i];
+        if (w->handle != handle) continue;
+        if (w->ov && (!only || w->ov == only)) { ov = w->ov; w->ov = NULL; }
+        if (close_handle) {
+            int shared = 0;
+            for (int j = 0; j < DIRWATCH_MAX; ++j) shared |= j != i && g_dirwatch[j].handle && g_dirwatch[j].wd == w->wd;
+            if (w->wd >= 0 && !shared) inotify_rm_watch(g_dirwatch_fd, w->wd);
+            free(w->queued);
+            memset(w, 0, sizeof(*w));
+            pthread_cond_broadcast(&g_dirwatch_cv);                       /* a synchronous waiter on the handle */
+        }
+        break;
+    }
+    pthread_mutex_unlock(&g_dirwatch_mtx);
+    if (ov) dirwatch_signal(ov, handle, 0, 0xC0000120u, 995);              /* STATUS_CANCELLED / ERROR_OPERATION_ABORTED */
+    return ov != NULL;
+}
+
 /* ---- Overlapped I/O on named pipes ----
  * A pipe read issued with an OVERLAPPED that finds no data is left pending (ERROR_IO_PENDING) instead of blocking the
  * thread; GetOverlappedResult(Ex) completes it once data arrives, reports ERROR_IO_INCOMPLETE until then, and
@@ -20749,6 +21307,7 @@ impl_CancelIoEx(u64 h, WIN_OVERLAPPED *ov)
 {
     int any = beer_is_socket(h) ? wsa_async_cancel(h, (u64 *)ov) : 0;
     if (fh_is_async(h) && beer_async_read_cancel(h, ov)) any = 1;
+    if (beer_dirwatch_cancel(h, ov, 0)) any = 1;
     pthread_mutex_lock(&g_pending_mtx);
     for (size_t i = 0; i < 64; ++i)
         if (g_pending_reads[i].overlapped && g_pending_reads[i].handle == h && (!ov || g_pending_reads[i].overlapped == ov)) {
@@ -21362,6 +21921,41 @@ impl_DeleteFileW(const u16 *path)
     if (beer_path_watched(narrow)) fprintf(stderr, "[PATHWATCH] DeleteFile(%s) ok\n", narrow);
     g_last_error = 0;
     return 1;
+}
+
+/* RemoveDirectoryW/A: rmdir of the resolved host path. Java's Files.delete / deleteIfExists uses it for
+ * directories (Minecraft's world creation failed with "Could not create save folder" while it was a stub). */
+static u64 __attribute__((ms_abi))
+impl_RemoveDirectoryW(const u16 *path)
+{
+    char narrow[PATH_MAX], host[PATH_MAX];
+    if (!windows_wide_path_to_ascii(path, narrow, sizeof(narrow))) {
+        g_last_error = path ? 1113u : 87u;
+        return 0;
+    }
+    if (!resolve_windows_host_path(narrow, host, sizeof(host))) {
+        g_last_error = 3;
+        return 0;
+    }
+    if (rmdir(host) != 0) {
+        g_last_error = errno == ENOENT ? 2u : errno == ENOTDIR ? 267u /* ERROR_DIRECTORY */
+                     : errno == ENOTEMPTY || errno == EEXIST ? 145u /* ERROR_DIR_NOT_EMPTY */
+                     : errno == EACCES || errno == EPERM || errno == EBUSY ? 5u : 1u;
+        return 0;
+    }
+    g_last_error = 0;
+    return 1;
+}
+
+static u64 __attribute__((ms_abi))
+impl_RemoveDirectoryA(const char *path)
+{
+    u16 wide[PATH_MAX];
+    size_t n = 0;
+    if (!path) { g_last_error = 87; return 0; }
+    for (; path[n] && n + 1 < PATH_MAX; ++n) wide[n] = (u8)path[n];
+    wide[n] = 0;
+    return impl_RemoveDirectoryW(wide);
 }
 
 static int move_windows_file_w_impl(const u16 *source, const u16 *destination, u32 flags);
@@ -22518,6 +23112,7 @@ static u64 create_guest_window(u32 exstyle, u64 classname, u64 title, u32 style,
 
         /* WM_SETFOCUS (0x0007): wParam=0 (losing-focus hwnd, none), lParam=0 */
         g_window_focused = 1;
+        g_guest_focus_sent = 1;
         call_guest_wndproc(0x0007, 0, 0);
 
         /* WM_WINDOWPOSCHANGED (0x0047): same WINDOWPOS as 0x0046 */
@@ -22854,12 +23449,30 @@ static int beer_resize_window_client(uint64_t hwnd, uint32_t width, uint32_t hei
 static u64 __attribute__((ms_abi))
 impl_GetDC(u64 hw)
 {
+    /* Windows hands out a DC in its default state (origins 0,0, no clip); Beer reuses one DC per window. */
     BeerWindow *other = beer_window_other(hw);
     if (other) {                                                 /* the window's own canvas */
         const u64 dc = beer_other_paint_dc(other);
-        if (dc) return dc;
+        if (dc) { beer_gdi_dc_reset(dc); return dc; }
     }
+    beer_gdi_dc_reset(FAKE_HDC);
     return FAKE_HDC;
+}
+/* GetDCEx(hwnd, clip region, DCX_* flags): the same DC as GetDC. Java2D's GDI pipeline (AWT/Swing windows) takes
+ * every window DC through it; a NULL result left TLauncher's windows black. The clip region and flags only narrow
+ * the drawable area on Windows. DCX_WINDOW (0x1) asks for the whole window, which Beer gives as the client DC. */
+static u64 __attribute__((ms_abi))
+impl_GetDCEx(u64 hw, u64 clip, u32 flags)
+{
+    (void)clip;
+    const u64 dc = impl_GetDC(hw);
+    if (getenv("BEER_PAINT_DIAGNOSTICS")) {
+        static _Atomic(u32) logs;
+        if (atomic_fetch_add(&logs, 1) < 32)
+            fprintf(stderr, "[WIN] GetDCEx(0x%llx, flags=0x%x) -> 0x%llx\n", (unsigned long long)hw, flags,
+                    (unsigned long long)dc);
+    }
+    return dc;
 }
 static u64 __attribute__((ms_abi))
 impl_ReleaseDC(u64 hw, u64 dc)
@@ -22978,6 +23591,14 @@ impl_ValidateRect(u64 hw, const void *rect)
     return 1; /* suppress further WM_PAINT */
 }
 
+/* ValidateRgn(hwnd, region): Beer tracks one whole-window update area, so any region validates it all. */
+static u64 __attribute__((ms_abi))
+impl_ValidateRgn(u64 hw, u64 region)
+{
+    (void)region;
+    return impl_ValidateRect(hw, NULL);
+}
+
 static u64 __attribute__((ms_abi))
 impl_InvalidateRect(u64 hw, const void *rect, u32 erase)
 {
@@ -23017,6 +23638,31 @@ impl_GetUpdateRect(u64 hw, WIN_RECT *rect, u32 erase)
         rect->left = 0; rect->top = 0; rect->right = w; rect->bottom = h;
     }
     return 1;
+}
+
+/* GetUpdateRgn(hwnd, region, erase): the update region is the whole client area while a WM_PAINT is pending.
+ * AWT's WM_PAINT handler paints only the rectangles of this region (GetRegionData); the former ERROR result made
+ * every AWT/Swing window skip its paint and stay black (TLauncher). */
+static u64 __attribute__((ms_abi))
+impl_GetUpdateRgn(u64 hw, u64 region, u32 erase)
+{
+    WIN_RECT rect;
+    const int invalid = impl_GetUpdateRect(hw, &rect, erase) != 0 && rect.right > rect.left && rect.bottom > rect.top;
+    BeerWindow *other = beer_window_other(hw);
+    if (other && invalid) {                              /* GetUpdateRect reports the outer size: use the client */
+        s32 cw = 0, ch = 0;
+        beer_window_client_size(other, &cw, &ch);
+        rect.right = cw; rect.bottom = ch;
+    }
+    const int ok = region && beer_SetRectRgn(region, 0, 0, invalid ? rect.right : 0, invalid ? rect.bottom : 0);
+    if (getenv("BEER_PAINT_DIAGNOSTICS")) {
+        static _Atomic(u32) logs;
+        if (atomic_fetch_add(&logs, 1) < 32)
+            fprintf(stderr, "[WIN] GetUpdateRgn(0x%llx) -> %s %dx%d\n", (unsigned long long)hw,
+                    !ok ? "ERROR" : invalid ? "SIMPLEREGION" : "NULLREGION", (int)rect.right, (int)rect.bottom);
+    }
+    if (!ok) return 0;
+    return invalid ? 2u : 1u;                            /* SIMPLEREGION : NULLREGION */
 }
 
 static u64 __attribute__((ms_abi))
@@ -23455,6 +24101,16 @@ impl_ClientToScreen(u64 hwnd, WIN_POINT *point)
     if (!xwayland_window_get_state(&state)) { g_last_error = 1400; return 0; }
     client_to_screen_point(&state, point);
     return 1;
+}
+/* WM_MOUSEWHEEL / WM_MOUSEHWHEEL carry the pointer in SCREEN coordinates (unlike other mouse messages). AWT maps
+ * them back with ScreenToClient to find the component to scroll; client coordinates pointed outside the window and
+ * Swing ignored the wheel (TLauncher). */
+static WIN_POINT wheel_screen_point(s32 client_x, s32 client_y)
+{
+    WIN_POINT point = { client_x, client_y };
+    XwaylandWindowState state;
+    if (xwayland_window_get_state(&state)) client_to_screen_point(&state, &point);
+    return point;
 }
 /* MapWindowPoints(from, to, points, count): NULL / the desktop window is screen space. Returns the
  * horizontal offset in the low word and the vertical offset in the high word, like USER32. */
@@ -24021,6 +24677,7 @@ impl_SetFocus(u64 hw)
         }
         if (!g_window_focused) {
             g_window_focused = 1;
+            g_guest_focus_sent = 1;
             call_guest_wndproc(0x0007, 0, 0);
         }
     } else if (g_window_focused) {
@@ -24739,8 +25396,9 @@ static void collect_native_window_events(void)
                     s32 guest_x, guest_y;
                     native_to_guest_client(event.x, event.y, &guest_x, &guest_y);
                     if (top_level) {
+                        const WIN_POINT at = wheel_screen_point(guest_x, guest_y);
                         queue_window_message(0x020e, (u64)(u16)wheel << 16,
-                                             ((u64)(u16)guest_y << 16) | (u16)guest_x);
+                                             ((u64)(u16)at.y << 16) | (u16)at.x);
                         BeerRawInput raw = beer_raw_mouse_input(
                             0, 0, 0x0800, (u16)wheel); /* RI_MOUSE_HWHEEL */
                         queue_raw_input(&raw, 0);
@@ -24755,8 +25413,9 @@ static void collect_native_window_events(void)
                         queue_dinput_event_locked(1, 8, (u32)wheel);
                     pthread_mutex_unlock(&g_input_mutex);
                     if (top_level) {
+                        const WIN_POINT at = wheel_screen_point(guest_x, guest_y);
                         queue_window_message(0x020a, (u64)(u16)wheel << 16,
-                                             ((u64)(u16)guest_y << 16) | (u16)guest_x);
+                                             ((u64)(u16)at.y << 16) | (u16)at.x);
                         BeerRawInput raw = beer_raw_mouse_input(
                             0, 0, 0x0400, (u16)wheel); /* RI_MOUSE_WHEEL */
                         queue_raw_input(&raw, 0);
@@ -24861,10 +25520,11 @@ static void collect_native_window_events(void)
                 /* If focus was already granted synchronously during
                  * create_guest_window (WS_VISIBLE path), do not re-deliver
                  * WM_ACTIVATEAPP/WM_ACTIVATE/WM_SETFOCUS; just record state. */
-                if (!g_window_activated) {
+                if (!g_window_activated || !g_guest_focus_sent) {
                     g_window_focused = 1;
                     g_window_activated = 1;
                     if (top_level) {
+                        g_guest_focus_sent = 1;
                         queue_window_message(0x001c, 1, 0);
                         queue_window_message(0x0086, 1, 0);
                         queue_window_message(0x0006, 1, 0);
@@ -24905,6 +25565,7 @@ static void collect_native_window_events(void)
                 g_input.pointer_position_valid = 0;
                 pthread_mutex_unlock(&g_input_mutex);
                 if (top_level) {
+                    g_guest_focus_sent = 0;
                     queue_window_message(0x0008, 0, 0);
                     queue_window_message(0x0006, 0, 0);
                     queue_window_message(0x001c, 0, 0);
@@ -25247,6 +25908,7 @@ impl_PeekMessageW(WIN_MSG *msg, u64 hw, u32 min, u32 max, u32 remove)
     process_sent_messages();
     collect_native_window_events();
     collect_window_timers();
+    beer_other_flush_drawn();
     return take_window_message(msg, min, max, (remove & 1) != 0);
 }
 static u64 __attribute__((ms_abi))
@@ -25264,6 +25926,7 @@ impl_GetMessageW(WIN_MSG *msg, u64 hw, u32 min, u32 max)
         process_sent_messages();
         collect_native_window_events();
         collect_window_timers();
+        beer_other_flush_drawn();
         if (take_window_message(msg, min, max, 1))
             return msg->message == 0x0012 ? 0 : 1;
 
@@ -25485,6 +26148,7 @@ impl_WaitMessage(void)
         pthread_mutex_unlock(&g_win_message_mutex);
         collect_native_window_events();
         collect_window_timers();
+        beer_other_flush_drawn();
     }
 }
 
@@ -31124,6 +31788,15 @@ static ImplEntry g_impls[] = {
     {"WinHttpDetectAutoProxyConfigUrl",         (ImplFn)beer_WinHttpDetectAutoProxyConfigUrl},
     {"GetAdaptersAddresses",                    (ImplFn)impl_GetAdaptersAddresses},
     {"GetIfTable",                              (ImplFn)impl_GetIfTable},
+    {"GetIfTable2",                             (ImplFn)impl_GetIfTable2},
+    {"GetIfTable2Ex",                           (ImplFn)impl_GetIfTable2Ex},
+    {"FreeMibTable",                            (ImplFn)impl_FreeMibTable},
+    {"GetIfEntry2",                             (ImplFn)impl_GetIfEntry2},
+    {"ConvertInterfaceLuidToNameW",             (ImplFn)impl_ConvertInterfaceLuidToNameW},
+    {"ConvertInterfaceNameToLuidW",             (ImplFn)impl_ConvertInterfaceNameToLuidW},
+    {"ConvertLengthToIpv4Mask",                 (ImplFn)impl_ConvertLengthToIpv4Mask},
+    {"GetUnicastIpAddressTable",                (ImplFn)impl_GetUnicastIpAddressTable},
+    {"GetAnycastIpAddressTable",                (ImplFn)impl_GetAnycastIpAddressTable},
     {"GetFriendlyIfIndex",                      (ImplFn)impl_GetFriendlyIfIndex},
     {"GetIpAddrTable",                          (ImplFn)impl_GetIpAddrTable},
     {"GetAdaptersInfo",                         (ImplFn)impl_GetAdaptersInfo},
@@ -31685,6 +32358,7 @@ static ImplEntry g_impls[] = {
     {"RoInitialize",                          (ImplFn)impl_RoInitialize},
     {"RoUninitialize",                        (ImplFn)impl_RoUninitialize},
     {"CoCreateGuid",                          (ImplFn)impl_CoCreateGuid},
+    {"D2D1CreateFactory",                     (ImplFn)impl_D2D1CreateFactory},
     {"CoCreateInstance",                      (ImplFn)impl_CoCreateInstance},
     {"CoSetProxyBlanket",                         (ImplFn)impl_CoSetProxyBlanket},
     /* Media Foundation: typed, output-clearing boundaries. */
@@ -32563,6 +33237,9 @@ static int beer_impl_disabled(const char *fn_name)
 static ImplFn find_impl(const char *fn_name)
 {
     if (beer_impl_disabled(fn_name)) return NULL;
+    /* OpenGL, WGL and the GDI pixel-format functions (graphics/opengl). */
+    void *gl = bgl_lookup(fn_name);
+    if (gl) return (ImplFn)gl;
     for (int i = 0; g_impls[i].name; i++)
         if (strcmp(g_impls[i].name, fn_name) == 0)
             return g_impls[i].fn;
@@ -32763,6 +33440,9 @@ static void compat_module_exports_build(u64 base, const char *module)
         if (!strcasecmp(beer_module_exports[i][0], module) && find_impl(beer_module_exports[i][1]) &&
             count < MAX_COMPAT_EXPORTS)
             names[count++] = beer_module_exports[i][1];
+    if (!strcasecmp(module, "opengl32.dll"))   /* wgl* and OpenGL 1.0-1.1 (graphics/opengl) */
+        for (unsigned i = 0; bgl_opengl32_export(i) && count < MAX_COMPAT_EXPORTS; ++i)
+            names[count++] = bgl_opengl32_export(i);
     beer_extra_exports_load();
     for (int i = 0; i < g_extra_export_count && count < MAX_COMPAT_EXPORTS; ++i)
         if (!strcasecmp(g_extra_exports[i].dll, module) && g_extra_exports[i].name[0] != '#')
@@ -33873,7 +34553,21 @@ static void guest_dll_resolve_imports(GuestDll *dll)
 }
 
 static GuestDll *guest_dll_finish(GuestDll *dll);
+static GuestDll *guest_dll_load_locked(const char *name);
+/* Loading runs under the loader lock (PEB->LoaderLock, recursive per thread) like on Windows: a DLL is published
+ * in the module table before its imports resolve and its sections get their final protections, so a second
+ * thread loading the same DLL must wait instead of initialising the half-mapped image (two Java threads loading
+ * awt.dll ran its DllMain from non-executable pages). */
 static GuestDll *guest_dll_load(const char *name)
+{
+    if (!g_loader_critical_section_ready) return guest_dll_load_locked(name);
+    impl_EnterCriticalSection(&g_loader_critical_section);
+    GuestDll *dll = guest_dll_load_locked(name);
+    impl_LeaveCriticalSection(&g_loader_critical_section);
+    return dll;
+}
+
+static GuestDll *guest_dll_load_locked(const char *name)
 {
     GuestDll *existing = guest_dll_find(name);
     if (existing) return existing;
@@ -35760,6 +36454,7 @@ static void setup_teb_peb(void)
     memset(peb, 0, sizeof(*peb));
     g_process_peb = peb;
     impl_InitializeCriticalSection(&g_loader_critical_section);
+    g_loader_critical_section_ready = 1;
     peb->LoaderLock = (u64)(uintptr_t)&g_loader_critical_section;
 
     /* StackBase/StackLimit are already filled in by alloc_teb_for_thread()
@@ -41900,6 +42595,31 @@ static void *mem_prof_main(void *arg)
     return NULL;
 }
 
+/* ---- OpenGL (graphics/opengl, docs/opengl-design.md): the window services BGL uses ---- */
+/* The window a DC draws to: FAKE_HDC is the native window's DC, and every other window has its own paint DC. */
+static uint64_t bgl_host_window_from_dc(uint64_t hdc)
+{
+    if (!hdc) return 0;
+    if (hdc == FAKE_HDC) return beer_native_hwnd();
+    uint64_t hwnd = 0;
+    pthread_mutex_lock(&g_beer_windows_mtx);
+    for (int i = 0; i < BEER_MAX_WINDOWS && !hwnd; ++i)
+        if (g_beer_windows[i].used && g_beer_windows[i].paint_dc == hdc) hwnd = g_beer_windows[i].hwnd;
+    pthread_mutex_unlock(&g_beer_windows_mtx);
+    return hwnd;
+}
+static int bgl_host_client_size(uint64_t hwnd, int *width, int *height)
+{
+    WIN_RECT rect = { 0, 0, 0, 0 };
+    if (!impl_GetClientRect(hwnd, &rect)) return 0;
+    *width = rect.right - rect.left;
+    *height = rect.bottom - rect.top;
+    return 1;
+}
+static void bgl_host_note_render_window(uint64_t hwnd) { if (g_swapchain_hwnd != hwnd) beer_window_note_swapchain(hwnd); }
+static uint64_t bgl_host_proc_address(const char *name) { return impl_GetProcAddress(0, name); }
+static void bgl_host_set_last_error(uint32_t error) { g_last_error = error; }
+
 int main(int argc, char **argv)
 {
     /* Standard output belongs to the program when it is a pipe its parent reads (unarc feeding an external decoder
@@ -42036,6 +42756,11 @@ int main(int argc, char **argv)
     beer_winhttp_configure(winhttp_set_error, beer_mf_start_guest_worker);
     beer_winhttp_set_caller(winhttp_caller);
     bd12_com_set_image_presenter(beer_present_bd12_image);
+    {
+        const BglHost gl_host = { bgl_host_window_from_dc, bgl_host_client_size, bgl_host_note_render_window,
+                                  bgl_host_proc_address, bgl_host_set_last_error };
+        bgl_set_host(&gl_host);
+    }
     bd12_com_set_event_factory(beer_signaled_event_handle);
     bd12_com_set_window_client_resizer(beer_resize_window_client);
     bd12_com_set_dxgi_factory(g_dxgi_factory);

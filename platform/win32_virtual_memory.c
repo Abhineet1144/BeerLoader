@@ -318,9 +318,79 @@ static BeerAllocation *find_allocation_locked(const void *address)
 
 uint64_t g_beer_vm_live_bytes;   /* mapped by VirtualAlloc, not yet released */
 
+static int query_proc_map(uintptr_t address, uintptr_t *start, uintptr_t *end,
+                          int *read, int *write, int *execute, int *shared,
+                          uintptr_t *next_start);
+static BeerImageLookup g_image_lookup;
+
+/* Memory Beer's VirtualAlloc did not hand out but the program owns: private, writable host memory that is not a
+ * loaded image (the C heap behind HeapAlloc/malloc). On Windows heap memory lives in VirtualAlloc'd segments, so
+ * MEM_DECOMMIT / MEM_COMMIT on pages of a heap block work there, and allocators rely on it: JavaFX's WebKit
+ * decommits pages of its heap-allocated blocks and aborts when VirtualFree fails (TLauncher's launcher page). */
+static int host_owned_writable_range(uintptr_t base, size_t length)
+{
+    if (!length) return 0;
+    if (g_image_lookup) {
+        uintptr_t image_base = 0;
+        size_t image_size = 0;
+        if (g_image_lookup(base, &image_base, &image_size) && image_size && base - image_base < image_size) return 0;
+    }
+    const uintptr_t end = base + length;
+    for (uintptr_t at = base; at < end;) {
+        uintptr_t start = 0, stop = 0, next = 0;
+        int read = 0, write = 0, execute = 0, shared = 0;
+        if (!query_proc_map(at, &start, &stop, &read, &write, &execute, &shared, &next) || !read || !write || shared)
+            return 0;
+        at = stop;
+    }
+    return 1;
+}
+
+/* VirtualAlloc(MEM_RESET / MEM_RESET_UNDO) on committed memory (a Beer allocation or host-owned heap memory, see
+ * host_owned_writable_range): the pages' contents are no longer needed and may be discarded, but the range stays
+ * committed and usable; the call returns the address. MADV_FREE discards lazily, like Windows. MEM_RESET_UNDO keeps
+ * whatever is still there. WebKit (JavaFX) aborts when MEM_RESET fails (TLauncher's Play button). */
+#define BEER_MEM_RESET      UINT32_C(0x00080000)
+#define BEER_MEM_RESET_UNDO UINT32_C(0x01000000)
+static void *virtual_reset(void *address, size_t size, uint32_t allocation_type)
+{
+    const uint32_t kind = allocation_type & (BEER_MEM_RESET | BEER_MEM_RESET_UNDO);
+    if (!address || !size || kind == (BEER_MEM_RESET | BEER_MEM_RESET_UNDO) || (allocation_type & ~kind)) {
+        errno = EINVAL;
+        return NULL;
+    }
+    const size_t page = page_size();
+    const uintptr_t base = align_down((uintptr_t)address, page);
+    const size_t prefix = (uintptr_t)address - base;
+    if (size > SIZE_MAX - prefix) { errno = EINVAL; return NULL; }
+    const size_t length = align_up_size(size + prefix, page);
+    if (!length) { errno = EINVAL; return NULL; }
+    pthread_mutex_lock(&g_allocation_mutex);
+    BeerAllocation *allocation = find_allocation_locked((void *)base);
+    int valid = 0;
+    if (allocation) {
+        const size_t first = (base - (uintptr_t)allocation->base) / page;
+        valid = length <= allocation->size - (base - (uintptr_t)allocation->base);
+        for (size_t i = 0; valid && i < length / page; ++i)
+            if (!allocation->page_protect[first + i]) valid = 0;          /* reserved but not committed */
+    }
+    pthread_mutex_unlock(&g_allocation_mutex);
+    if (!allocation) valid = host_owned_writable_range(base, length);
+    if (!valid) { errno = EINVAL; return NULL; }
+#ifdef MADV_FREE
+    if (kind == BEER_MEM_RESET) (void)madvise((void *)base, length, MADV_FREE);
+#endif
+    if (getenv("BEER_VM_FREE_DIAGNOSTICS"))
+        fprintf(stderr, "[VM RESET%s] address=%p length=%#zx %s\n", kind == BEER_MEM_RESET ? "" : " UNDO",
+                (void *)base, length, allocation ? "allocation" : "host");
+    return (void *)base;
+}
+
 static void *virtual_alloc_aligned(void *address, size_t size, uint32_t allocation_type,
                                    uint32_t protection, size_t alignment)
 {
+    if (allocation_type & (BEER_MEM_RESET | BEER_MEM_RESET_UNDO))
+        return virtual_reset(address, size, allocation_type);
     if (!size || !(allocation_type & (BEER_MEM_RESERVE | BEER_MEM_COMMIT))) {
         errno = EINVAL;
         return NULL;
@@ -365,8 +435,13 @@ static void *virtual_alloc_aligned(void *address, size_t size, uint32_t allocati
         }
         pthread_mutex_unlock(&g_allocation_mutex);
         /* A nonnull commit-only address must belong to an existing reservation;
-         * mmap must not silently turn an invalid commit into a fresh reserve. */
-        if (!(allocation_type & BEER_MEM_RESERVE)) { errno = EINVAL; return NULL; }
+         * mmap must not silently turn an invalid commit into a fresh reserve. Host-owned memory (the C heap,
+         * see host_owned_writable_range) is already committed: Windows returns the address unchanged. */
+        if (!(allocation_type & BEER_MEM_RESERVE)) {
+            if (host_owned_writable_range(requested, mapped_size)) return (void *)requested;
+            errno = EINVAL;
+            return NULL;
+        }
     }
     int flags = MAP_PRIVATE | MAP_ANONYMOUS;
 #ifdef MAP_FIXED_NOREPLACE
@@ -486,6 +561,18 @@ int beer_virtual_free(void *address, size_t size, uint32_t free_type)
                 return 0;
             }
             length = allocation->size;
+        }
+        if (!allocation) {
+            pthread_mutex_unlock(&g_allocation_mutex);
+            /* Pages of host-owned memory (see host_owned_writable_range): drop their contents, which read back
+             * as zeros like freshly committed pages. They stay mapped: the host allocator still owns them. */
+            if (size && host_owned_writable_range(base, length)) {
+                (void)madvise((void *)base, length, MADV_DONTNEED);
+                if (getenv("BEER_VM_FREE_DIAGNOSTICS"))
+                    fprintf(stderr, "[VM DECOMMIT HOST] address=%p length=%#zx\n", (void *)base, length);
+                return 1;
+            }
+            pthread_mutex_lock(&g_allocation_mutex);
         }
         if (!allocation || length > allocation->size - (base - (uintptr_t)allocation->base)) {
             if (getenv("BEER_VM_FREE_DIAGNOSTICS"))

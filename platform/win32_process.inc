@@ -465,6 +465,13 @@ static int beer_is_cmd_exe(const char *token)
     return !strcasecmp(base, "cmd.exe") || !strcasecmp(base, "cmd");
 }
 
+/* A Windows command line holds up to 32767 UTF-16 characters, up to 3 UTF-8 bytes each. Minecraft's java line is
+ * ~14 KB; the former 8 KB buffers cut it inside the classpath and java printed its usage. Heap buffers (too large for
+ * guest thread stacks), freed on every return through the cleanup attribute. */
+#define BEER_CMDLINE_UTF8_MAX (32767u * 3u + 1u)
+static void beer_free_charp(char **p) { free(*p); }
+#define BEER_AUTOFREE __attribute__((cleanup(beer_free_charp)))
+
 static u64 beer_create_process_in(const char *application, const char *command_line, u32 flags, u8 *info,
                                   const u8 *startup, int inherit_handles, const char *directory);
 static u64 beer_create_process(const char *application, const char *command_line, u32 flags, u8 *info, const u8 *startup,
@@ -559,9 +566,15 @@ static u64 beer_create_process_in(const char *application, const char *command_l
         }
     }
 
-    char command[8192];
-    if (command_line && *command_line) snprintf(command, sizeof(command), "%s", command_line);
-    else snprintf(command, sizeof(command), "\"%s\"", token);
+    char *command BEER_AUTOFREE = malloc(BEER_CMDLINE_UTF8_MAX);
+    char *cmdline_option BEER_AUTOFREE = malloc(BEER_CMDLINE_UTF8_MAX + 16);
+    if (!command || !cmdline_option) { g_last_error = 8; return 0; }
+    if (command_line && *command_line) {
+        if (strlen(command_line) >= BEER_CMDLINE_UTF8_MAX) { g_last_error = 206; return 0; }   /* too long */
+        snprintf(command, BEER_CMDLINE_UTF8_MAX, "%s", command_line);
+    } else {
+        snprintf(command, BEER_CMDLINE_UTF8_MAX, "\"%s\"", token);
+    }
 
     char self[PATH_MAX];
     ssize_t n = readlink("/proc/self/exe", self, sizeof(self) - 1);
@@ -582,8 +595,7 @@ static u64 beer_create_process_in(const char *application, const char *command_l
         if (strncmp(a, "--", 2)) break;
         if (strncmp(a, "--cmdline=", 10)) argv[argc++] = g_loader_argv[i];
     }
-    char cmdline_option[8192 + 16];
-    snprintf(cmdline_option, sizeof(cmdline_option), is_cmd ? "--beer-cmd=%s" : "--cmdline=%s", command);
+    snprintf(cmdline_option, BEER_CMDLINE_UTF8_MAX + 16, is_cmd ? "--beer-cmd=%s" : "--cmdline=%s", command);
     argv[argc++] = cmdline_option;
     if (!is_cmd) argv[argc++] = host;
     argv[argc] = NULL;
@@ -730,9 +742,11 @@ beer_CreateProcessW(const u16 *application, const u16 *command_line, void *proce
         return 0;
     }
     note_inheritable_sa((u64)(uintptr_t)process_sa); note_inheritable_sa((u64)(uintptr_t)thread_sa);
-    char app[PATH_MAX], cmd[8192], dir[PATH_MAX];
+    char app[PATH_MAX], dir[PATH_MAX];
+    char *cmd BEER_AUTOFREE = malloc(BEER_CMDLINE_UTF8_MAX);
+    if (!cmd) { if (info) memset(info, 0, 24); g_last_error = 8; return 0; }
     beer_proc_utf16_to_utf8(application, app, sizeof(app));
-    beer_proc_utf16_to_utf8(command_line, cmd, sizeof(cmd));
+    beer_proc_utf16_to_utf8(command_line, cmd, BEER_CMDLINE_UTF8_MAX);
     beer_proc_utf16_to_utf8(directory, dir, sizeof(dir));
     if (info) memset(info, 0, 24);                          /* PROCESS_INFORMATION stays zero on failure */
     return beer_create_process(application ? app : NULL, command_line ? cmd : NULL, flags, info, startup, inherit != 0,

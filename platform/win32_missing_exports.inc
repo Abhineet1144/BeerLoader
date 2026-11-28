@@ -1,7 +1,6 @@
 /* Win32 exports that protected executables resolve by name but a plain run does not need.
  * Generated from a real RE4 start-up log; unimplemented ones return 0 (FALSE/NULL). */
 static u64 __attribute__((ms_abi)) stub_GetConsoleMode(u64 h, u32 *mode){ (void)h; if(mode)*mode=0; return 0; }
-static u64 __attribute__((ms_abi)) stub_RemoveDirectoryW(void){ return 0; }
 /* Console code pages: 0 without a console, as for a GUI program or a console program its parent started without one
  * (Wine reports the same). Beer has a console when one of the standard streams is a terminal. RAZOR's stdio decoder
  * prints progress with printf + fflush(stdout) only when it has a console; with stdout being unarc's data pipe the
@@ -234,7 +233,6 @@ static u64 __attribute__((ms_abi)) stub_RemoveMenu(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_DeleteMenu(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_GetMenuItemRect(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_WindowFromDC(void){ return 0; }
-static u64 __attribute__((ms_abi)) stub_GetDCEx(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_ScrollWindowEx(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_ShowScrollBar(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_EnableScrollBar(void){ return 0; }
@@ -387,43 +385,30 @@ static u64 __attribute__((ms_abi)) stub_CreatePenIndirect(const u32 *log)
 static u64 __attribute__((ms_abi)) stub_CreatePatternBrush(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_Ellipse(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_EqualRgn(void){ return 0; }
-static u64 __attribute__((ms_abi)) stub_ExcludeClipRect(u64 dc, s32 l, s32 t, s32 r, s32 b){ return (u64)beer_ExcludeClipRect(dc, l, t, r, b); }
 static u64 __attribute__((ms_abi)) stub_ExtCreateRegion(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_ExtFloodFill(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_FillRgn(void){ return 0; }
-static u64 __attribute__((ms_abi)) stub_PtVisible(u64 dc, s32 x, s32 y){ return (u64)beer_PtVisible(dc, x, y); }
 static u64 __attribute__((ms_abi)) stub_UnrealizeObject(u64 object){ (void)object; return 1; }
-static u64 __attribute__((ms_abi)) stub_GetROP2(u64 dc){ return (u64)beer_GetROP2(dc); }
 static u64 __attribute__((ms_abi)) stub_GetBitmapBits(void){ return 0; }
-static u64 __attribute__((ms_abi)) stub_GetClipBox(u64 dc, int32_t *rect){ return (u64)beer_GetClipBox(dc, rect); }
 static u64 __attribute__((ms_abi)) stub_GetClipRgn(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_GetCurrentObject(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_GetMapMode(void){ return 0; }
-static u64 __attribute__((ms_abi)) stub_GetRegionData(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_GetTextAlign(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_GetViewportExtEx(void){ return 0; }
-static u64 __attribute__((ms_abi)) stub_GetViewportOrgEx(u64 dc, int32_t *p){ return (u64)beer_GetViewportOrgEx(dc, p); }
 static u64 __attribute__((ms_abi)) stub_GetWindowExtEx(void){ return 0; }
-static u64 __attribute__((ms_abi)) stub_GetWindowOrgEx(u64 dc, int32_t *p){ return (u64)beer_GetWindowOrgEx(dc, p); }
-static u64 __attribute__((ms_abi)) stub_IntersectClipRect(u64 dc, s32 l, s32 t, s32 r, s32 b){ return (u64)beer_IntersectClipRect(dc, l, t, r, b); }
-static u64 __attribute__((ms_abi)) stub_LineTo(u64 dc, s32 x, s32 y){ return (u64)beer_LineTo(dc, x, y); }
 static u64 __attribute__((ms_abi)) stub_MaskBlt(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_Pie(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_PaintRgn(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_RectInRegion(void){ return 0; }
-static u64 __attribute__((ms_abi)) stub_RectVisible(u64 dc, const int32_t *rect){ return (u64)beer_RectVisible(dc, rect); }
 static u64 __attribute__((ms_abi)) stub_RealizePalette(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_RoundRect(void){ return 0; }
-static u64 __attribute__((ms_abi)) stub_SelectClipRgn(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_ExtSelectClipRgn(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_SelectPalette(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_SetMapMode(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_SetPolyFillMode(void){ return 0; }
-static u64 __attribute__((ms_abi)) stub_SetROP2(u64 dc, s32 mode){ return (u64)beer_SetROP2(dc, mode); }
 static u64 __attribute__((ms_abi)) stub_SetTextCharacterExtra(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_SetArcDirection(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_ExtCreatePen(void){ return 0; }
-static u64 __attribute__((ms_abi)) stub_MoveToEx(u64 dc, s32 x, s32 y, int32_t *previous){ return (u64)beer_MoveToEx(dc, x, y, previous); }
 static u64 __attribute__((ms_abi)) stub_CreatePolygonRgn(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_DPtoLP(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_LPtoDP(void){ return 0; }
@@ -431,10 +416,7 @@ static u64 __attribute__((ms_abi)) stub_Polygon(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_Polyline(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_PolyBezier(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_SetViewportExtEx(void){ return 0; }
-static u64 __attribute__((ms_abi)) stub_SetViewportOrgEx(u64 dc, s32 x, s32 y, int32_t *p){ return (u64)beer_SetViewportOrgEx(dc, x, y, p); }
 static u64 __attribute__((ms_abi)) stub_SetWindowExtEx(void){ return 0; }
-static u64 __attribute__((ms_abi)) stub_SetWindowOrgEx(u64 dc, s32 x, s32 y, int32_t *p){ return (u64)beer_SetWindowOrgEx(dc, x, y, p); }
-static u64 __attribute__((ms_abi)) stub_OffsetViewportOrgEx(u64 dc, s32 x, s32 y, int32_t *p){ return (u64)beer_OffsetViewportOrgEx(dc, x, y, p); }
 static u64 __attribute__((ms_abi)) stub_SetBrushOrgEx(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_GetDCOrgEx(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_DragQueryFileA(void){ return 0; }
@@ -1025,10 +1007,7 @@ static u64 __attribute__((ms_abi)) beer_GetShortPathNameW(const u16 *source, u16
 static u64 __attribute__((ms_abi)) beer_ReadDirectoryChangesW(u64 directory, void *buffer, u32 length, u32 subtree,
                                                               u32 filter, u32 *returned, void *overlapped, u64 completion)
 {
-    (void)directory; (void)buffer; (void)length; (void)subtree; (void)filter; (void)returned; (void)overlapped; (void)completion;
-    beer_unsupported_once("ReadDirectoryChangesW");
-    g_last_error = 50;                                                /* ERROR_NOT_SUPPORTED */
-    return 0;
+    return beer_read_directory_changes(directory, buffer, length, subtree, filter, returned, overlapped, completion);
 }
 static u64 __attribute__((ms_abi)) beer_SetPriorityClass(u64 process, u32 priority)
     { (void)process; (void)priority; return 1; }
@@ -2364,13 +2343,10 @@ static u64 __attribute__((ms_abi)) stub_awt_GetClassLongW(void) { return 0; }
 static u64 __attribute__((ms_abi)) stub_awt_GetCursor(void) { return 0; }
 static u64 __attribute__((ms_abi)) stub_awt_AppendMenuW(void) { return 0; }
 static u64 __attribute__((ms_abi)) stub_awt_GetClipboardFormatNameW(void) { return 0; }
-static u64 __attribute__((ms_abi)) stub_awt_ValidateRgn(void) { return 0; }
-static u64 __attribute__((ms_abi)) stub_awt_GetUpdateRgn(void) { return 0; }
 static u64 __attribute__((ms_abi)) stub_awt_GetOpenClipboardWindow(void) { return 0; }
 static u64 __attribute__((ms_abi)) stub_awt_ChangeClipboardChain(void) { return 0; }
 static u64 __attribute__((ms_abi)) stub_awt_SetClipboardViewer(void) { return 0; }
 static u64 __attribute__((ms_abi)) stub_awt_GetComboBoxInfo(void) { return 0; }
-static u64 __attribute__((ms_abi)) stub_awt_ScrollDC(void) { return 0; }
 static u64 __attribute__((ms_abi)) stub_awt_BeginPath(void) { return 0; }
 static u64 __attribute__((ms_abi)) stub_awt_CloseFigure(void) { return 0; }
 static u64 __attribute__((ms_abi)) stub_awt_EndPath(void) { return 0; }
@@ -2389,7 +2365,6 @@ static u64 __attribute__((ms_abi)) stub_awt_EndPage(void) { return 0; }
 static u64 __attribute__((ms_abi)) stub_awt_StartPage(void) { return 0; }
 static u64 __attribute__((ms_abi)) stub_awt_EndDoc(void) { return 0; }
 static u64 __attribute__((ms_abi)) stub_awt_StartDocW(void) { return 0; }
-static u64 __attribute__((ms_abi)) stub_awt_GetCurrentPositionEx(u64 dc, int32_t *point) { return (u64)beer_GetCurrentPositionEx(dc, point); }
 static u64 __attribute__((ms_abi)) stub_awt_GetSystemPaletteEntries(void) { return 0; }
 static u64 __attribute__((ms_abi)) stub_awt_GetFontData(void) { return 0; }
 static u64 __attribute__((ms_abi)) stub_awt_GetCharWidthW(void) { return 0; }
@@ -2403,7 +2378,6 @@ static u64 __attribute__((ms_abi)) stub_awt_GetPaletteEntries(void) { return 0; 
 static u64 __attribute__((ms_abi)) stub_awt_CreatePalette(void) { return 0; }
 static u64 __attribute__((ms_abi)) stub_awt_CreateMetaFileW(void) { return 0; }
 static u64 __attribute__((ms_abi)) stub_awt_CloseMetaFile(void) { return 0; }
-static u64 __attribute__((ms_abi)) stub_awt_OffsetWindowOrgEx(u64 dc, s32 x, s32 y, int32_t *p) { return (u64)beer_OffsetWindowOrgEx(dc, x, y, p); }
 static u64 __attribute__((ms_abi)) stub_awt_SetWinMetaFileBits(void) { return 0; }
 static u64 __attribute__((ms_abi)) stub_awt_SetEnhMetaFileBits(void) { return 0; }
 static u64 __attribute__((ms_abi)) stub_awt_GetEnhMetaFileBits(void) { return 0; }
@@ -2412,8 +2386,6 @@ static u64 __attribute__((ms_abi)) stub_awt_GetMetaFileBitsEx(void) { return 0; 
 static u64 __attribute__((ms_abi)) stub_awt_DeleteMetaFile(void) { return 0; }
 static u64 __attribute__((ms_abi)) stub_awt_ResetDCW(void) { return 0; }
 static u64 __attribute__((ms_abi)) stub_awt_ExtEscape(void) { return 0; }
-static u64 __attribute__((ms_abi)) stub_awt_SwapBuffers(void) { return 0; }
-static u64 __attribute__((ms_abi)) stub_awt_ChoosePixelFormat(void) { return 0; }
 static u64 __attribute__((ms_abi)) stub_awt_DeviceCapabilitiesW(void) { return 0; }
 static u64 __attribute__((ms_abi)) stub_awt_StartDocPrinterW(void) { return 0; }
 static u64 __attribute__((ms_abi)) stub_awt_StartPagePrinter(void) { return 0; }

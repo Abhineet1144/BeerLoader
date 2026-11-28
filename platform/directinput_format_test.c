@@ -124,6 +124,12 @@ int main(void)
     assert(beer_win32_key_message_character(0x0100, 'E', 1, 0) == 'E');
     assert(beer_win32_key_message_character(0x0100, 'E', 0, 1) == 'E');
     assert(beer_win32_key_message_character(0x0101, 'E', 0, 0) == 0);
+    assert(beer_win32_key_message_character(0x0100, 0xbd, 0, 0) == '-');
+    assert(beer_win32_key_message_character(0x0100, 0xbd, 1, 0) == '_');
+    assert(beer_win32_key_message_character(0x0100, '2', 1, 0) == '@');
+    assert(beer_win32_key_message_character(0x0100, '0', 1, 0) == ')');
+    assert(beer_win32_key_message_character(0x0100, 0xde, 1, 0) == '"');
+    assert(beer_win32_key_message_character(0x0100, 0x67, 0, 0) == '7');
     assert(beer_win32_us_key_character('1', 0, 0) == '1');
     assert(beer_win32_us_key_character('1', 1, 0) == '!');
     assert(beer_win32_us_key_character(0xba, 0, 0) == ';');

@@ -67,6 +67,7 @@ typedef struct {
     /* Mapping (MM_TEXT): device = logical - window origin + viewport origin. Clip rectangle in device pixels. */
     int win_x, win_y, view_x, view_y;
     int clip_on, clip_l, clip_t, clip_r, clip_b;
+    int drawn;                   /* drawn to since beer_gdi_dc_take_drawn (a window's canvas waits to be presented) */
 } Dc;
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -295,6 +296,7 @@ static uint32_t to_colorref(uint32_t px)
 
 static void mark_dirty(Dc *dc, const Surface *s)
 {
+    if (dc) dc->drawn = 1;
     if (dc && dc->is_window && s == &g_window) g_window_dirty = 1;
 }
 
@@ -540,6 +542,18 @@ void beer_gdi_flush_window(void)
 }
 
 int beer_gdi_window_dirty(void) { return g_window_dirty; }
+
+/* Whether the DC was drawn to since the last call (and clears it). Java2D keeps window DCs from GetDCEx and draws
+ * without ReleaseDC, so the window's canvas is presented when its DC was drawn to instead. */
+int beer_gdi_dc_take_drawn(uint64_t hdc)
+{
+    LOCK();
+    Dc *d = hdc ? dc_get(hdc) : NULL;
+    const int drawn = d && d->drawn;
+    if (d) d->drawn = 0;
+    UNLOCK();
+    return drawn;
+}
 
 /* ------------------------------------------------------------- USER32 API */
 
@@ -909,6 +923,7 @@ int beer_gdi_dc_surface(uint64_t dc, uint8_t **bits, int *width, int *height, in
     const int ok = s && s->bits;
     if (ok) {
         *bits = s->bits; *width = s->w; *height = s->h; *stride = s->stride; *bpp = s->bpp; *topdown = s->topdown;
+        if (d) d->drawn = 1;
         if (d && d->is_window) g_window_dirty = 1;
     }
     UNLOCK();
@@ -1753,6 +1768,109 @@ static void clip_init(Dc *d, const Surface *s)
 {
     if (!d->clip_on) { d->clip_on = 1; d->clip_l = 0; d->clip_t = 0; d->clip_r = s->w; d->clip_b = s->h; }
 }
+static void rgn_bounds(const Rgn *r, int32_t *l, int32_t *t, int32_t *rr, int32_t *b);
+/* SelectClipRgn(dc, region): the clip becomes the region (device coordinates; kept as its bounding rectangle like
+ * the other clip calls); NULL removes the clip. Java2D clips every window draw through it. */
+int GDI_MS beer_SelectClipRgn(uint64_t dc, uint64_t region)
+{
+    LOCK();
+    Dc *d = dc_get(dc);
+    Surface *s = dc_surface(d);
+    Obj *o = region ? obj_get(region) : NULL;
+    int result = 0;                                                     /* ERROR */
+    if (d && !region) {
+        d->clip_on = 0;
+        result = 2;                                                     /* SIMPLEREGION */
+    } else if (d && s && o && o->type == OBJ_REGION) {
+        int32_t l, t, r, b;
+        rgn_bounds(o->region, &l, &t, &r, &b);
+        d->clip_on = 1;
+        d->clip_l = l > 0 ? l : 0; d->clip_t = t > 0 ? t : 0;
+        d->clip_r = r < s->w ? r : s->w; d->clip_b = b < s->h ? b : s->h;
+        result = clip_result(d);
+    }
+    UNLOCK();
+    return result;
+}
+
+/* A window DC as GetDC/GetDCEx hands it out on Windows: default origins and no clip. Beer reuses one DC per
+ * window, so what the previous user set must not carry over (Java2D offsets each window DC by the frame insets). */
+void beer_gdi_dc_reset(uint64_t dc)
+{
+    LOCK();
+    Dc *d = dc_get(dc);
+    if (d) {
+        d->win_x = d->win_y = d->view_x = d->view_y = 0;
+        d->clip_on = 0;
+    }
+    UNLOCK();
+}
+
+/* ScrollDC(dc, dx, dy, scroll, clip, update region, update rect): moves the pixels of the scroll rectangle (the
+ * whole DC when NULL) by dx,dy, keeping the destination inside the clip rectangle and the DC's clip. Java2D's
+ * copyArea (Swing scrolling and region moves). Beer keeps every pixel, so nothing needs repainting: the update
+ * region and rectangle come back empty. */
+int GDI_MS beer_ScrollDC(uint64_t dc, int dx, int dy, const int32_t *scroll, const int32_t *clip,
+                         uint64_t update_region, int32_t *update_rect)
+{
+    LOCK();
+    Dc *d = dc_get(dc);
+    Surface *s = dc_surface(d);
+    int ok = 0;
+    if (d && s && s->bits && (s->bpp == 32 || s->bpp == 24)) {
+        const int ox = dc_dx(d), oy = dc_dy(d);
+        int sl = 0, st = 0, sr = s->w, sb = s->h;
+        if (scroll) { sl = scroll[0] + ox; st = scroll[1] + oy; sr = scroll[2] + ox; sb = scroll[3] + oy; }
+        /* destination: the moved scroll rectangle, inside the clip rectangle, the DC clip and the surface */
+        int l = sl + dx, t = st + dy, r = sr + dx, b = sb + dy;
+        if (clip) {
+            if (clip[0] + ox > l) l = clip[0] + ox;
+            if (clip[1] + oy > t) t = clip[1] + oy;
+            if (clip[2] + ox < r) r = clip[2] + ox;
+            if (clip[3] + oy < b) b = clip[3] + oy;
+        }
+        if (d->clip_on) {
+            if (d->clip_l > l) l = d->clip_l;
+            if (d->clip_t > t) t = d->clip_t;
+            if (d->clip_r < r) r = d->clip_r;
+            if (d->clip_b < b) b = d->clip_b;
+        }
+        if (l < 0) l = 0;
+        if (t < 0) t = 0;
+        if (r > s->w) r = s->w;
+        if (b > s->h) b = s->h;
+        /* the source must exist on the surface as well */
+        if (l - dx < 0) l = dx;
+        if (t - dy < 0) t = dy;
+        if (r - dx > s->w) r = s->w + dx;
+        if (b - dy > s->h) b = s->h + dy;
+        ok = 1;
+        if (r > l && b > t) {
+            const size_t bytes = (size_t)(r - l) * (size_t)(s->bpp / 8);
+            uint8_t *rows = malloc(bytes * (size_t)(b - t));
+            if (rows) {
+                /* copied out first, so overlapping moves are safe; rows may be stored bottom-up (as in s_put) */
+                for (int y = t; y < b; ++y) {
+                    const int row = s->topdown ? (y - dy) : (s->h - 1 - (y - dy));
+                    memcpy(rows + (size_t)(y - t) * bytes, s->bits + (size_t)row * s->stride + (size_t)(l - dx) * (s->bpp / 8), bytes);
+                }
+                for (int y = t; y < b; ++y) {
+                    const int row = s->topdown ? y : (s->h - 1 - y);
+                    memcpy(s->bits + (size_t)row * s->stride + (size_t)l * (s->bpp / 8), rows + (size_t)(y - t) * bytes, bytes);
+                }
+                free(rows);
+                mark_dirty(d, s);
+            } else {
+                ok = 0;
+            }
+        }
+    }
+    UNLOCK();
+    if (ok && update_region) beer_SetRectRgn(update_region, 0, 0, 0, 0);
+    if (ok && update_rect) update_rect[0] = update_rect[1] = update_rect[2] = update_rect[3] = 0;
+    return ok;
+}
+
 int GDI_MS beer_IntersectClipRect(uint64_t dc, int l, int t, int r, int b)
 {
     LOCK();
@@ -2174,6 +2292,28 @@ int GDI_MS beer_SetRectRgn(uint64_t region, int left, int top, int right, int bo
     if (shape) { rgn_free(o->region); o->region = shape; }
     UNLOCK();
     return shape != NULL;
+}
+
+/* GetRegionData: RGNDATAHEADER (dwSize 32, iType RDH_RECTANGLES, nCount, nRgnSize, rcBound) then the rectangles.
+ * A region is reported as its bounding rectangle (one rectangle, none when empty). Returns the bytes needed; with
+ * a NULL or short buffer nothing is written (Windows returns the size for NULL, 0 for a short buffer). */
+uint32_t GDI_MS beer_GetRegionData(uint64_t region, uint32_t size, void *data)
+{
+    LOCK();
+    Obj *o = obj_get(region);
+    int32_t box[4] = { 0, 0, 0, 0 };
+    const int valid = o && o->type == OBJ_REGION;
+    if (valid) rgn_bounds(o->region, &box[0], &box[1], &box[2], &box[3]);
+    UNLOCK();
+    if (!valid) return 0;
+    const uint32_t count = box[2] > box[0] && box[3] > box[1] ? 1u : 0u, needed = 32u + 16u * count;
+    if (!data) return needed;
+    if (size < needed) return 0;
+    uint32_t *header = data;
+    header[0] = 32; header[1] = 1; header[2] = count; header[3] = 16u * count;
+    memcpy(header + 4, box, sizeof(box));
+    if (count) memcpy((char *)data + 32, box, sizeof(box));
+    return needed;
 }
 
 /* SetWindowRgn hands the region to the system: it must not be used or deleted by the caller afterwards.

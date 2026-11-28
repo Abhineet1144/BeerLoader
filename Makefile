@@ -39,8 +39,12 @@ GRAPHICS_SRCS = graphics/d3d11/d3d11_impl.c \
                 graphics/d3d12v/bd12_raytracing.c graphics/d3d12v/bd12_mirror.c graphics/d3d12v/bd12_rtpipe.c graphics/d3d12v/bd12_ckpt.c graphics/d3d12v/bd12_gpuprof.c graphics/d3d12v/bd12_live.c \
                 graphics/d3d12v/bd12_capture.c graphics/d3d12v/bd12_cbtweak.c graphics/d3d12v/bd12_feedback.c \
                 graphics/d3d11v/bd11_obj.c graphics/d3d11v/bd11_dev.c graphics/d3d11v/bd11_ctx.c \
-				graphics/d3d11v/bd11_swap.c graphics/d3d11v/bd11_context_state.c
-SRCS = loader.c $(AUDIO_SRCS) $(MEDIA_SRCS) $(PLATFORM_SRCS) $(VULKAN_SRCS) $(GRAPHICS_SRCS) steam/pb.c
+				graphics/d3d11v/bd11_swap.c graphics/d3d11v/bd11_context_state.c \
+                graphics/opengl/bgl_entries_gen.c graphics/opengl/bgl_log.c graphics/opengl/bgl_vk.c \
+                graphics/opengl/bgl_wgl.c graphics/opengl/bgl_state.c graphics/opengl/bgl_objects.c \
+                graphics/opengl/bgl_buffer.c graphics/opengl/bgl_texture.c graphics/opengl/bgl_fbo.c graphics/opengl/bgl_shader.c \
+                graphics/opengl/bgl_draw.c graphics/opengl/bgl_sync.c graphics/opengl/bgl_debug.c
+SRCS =loader.c $(AUDIO_SRCS) $(MEDIA_SRCS) $(PLATFORM_SRCS) $(VULKAN_SRCS) $(GRAPHICS_SRCS) steam/pb.c
 OBJS = $(SRCS:.c=.o)
 DEPS = $(OBJS:.o=.d)
 
@@ -122,6 +126,11 @@ graphics/d3d12v/%.o: graphics/d3d12v/%.c
 # BD11 (D3D11 on the BD12 core): same Win64-ABI/SSE needs as BD12.
 graphics/d3d11v/%.o: graphics/d3d11v/%.c graphics/d3d11v/bd11.h
 	$(CC) $(D3D12_ABI_CFLAGS) -fno-strict-aliasing -Igraphics/d3d12v -Igraphics/d3d11v -idirafter $(VULKAN_HEADERS) -c $< -o $@
+
+# BGL (OpenGL/WGL on the BD12 core, docs/opengl-design.md): Win64-ABI GL entry points with float arguments.
+# bgl_entries.h / bgl_entries_gen.c are generated: python3 tools/gen_gl_entries.py
+graphics/opengl/%.o: graphics/opengl/%.c graphics/opengl/bgl_internal.h graphics/opengl/bgl_entries.h
+	$(CC) $(D3D12_ABI_CFLAGS) -fno-strict-aliasing -Igraphics/d3d12v -Igraphics/opengl -idirafter $(VULKAN_HEADERS) -c $< -o $@
 
 # Memory accessor handles floats (strtod/strtof), which the SSE-less loader flags cannot compile.
 platform/beer_memory.o: platform/beer_memory.c platform/beer_memory.h platform/beer_control.h

@@ -13,6 +13,7 @@
 
 /* Presents the window surface if anything was drawn since the last flush. */
 void beer_gdi_flush_window(void);
+int beer_gdi_window_dirty(void);
 
 /* USER32 */
 uint64_t GDI_MS beer_LoadBitmapW(uint64_t instance, uint64_t name);
@@ -130,6 +131,12 @@ int GDI_MS beer_PtInRegion(uint64_t region, int x, int y);
 int GDI_MS beer_OffsetRgn(uint64_t region, int dx, int dy);
 int GDI_MS beer_GetRgnBox(uint64_t region, int32_t *rect);
 int GDI_MS beer_SetRectRgn(uint64_t region, int left, int top, int right, int bottom);
+uint32_t GDI_MS beer_GetRegionData(uint64_t region, uint32_t size, void *data);
+int beer_gdi_dc_take_drawn(uint64_t hdc);
+void beer_gdi_dc_reset(uint64_t dc);
+int GDI_MS beer_SelectClipRgn(uint64_t dc, uint64_t region);
+int GDI_MS beer_ScrollDC(uint64_t dc, int dx, int dy, const int32_t *scroll, const int32_t *clip,
+                         uint64_t update_region, int32_t *update_rect);
 int GDI_MS beer_SetWindowRgn(uint64_t window, uint64_t region, int redraw);
 
 #endif

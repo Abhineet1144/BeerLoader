@@ -71,6 +71,7 @@ typedef struct {
     int descriptor_indexing;   /* runtime arrays + partially bound + update-after-bind */
     int scalar_block_layout;
     int raw_access_chains;     /* VK_NV_raw_access_chains shaderRawAccessChains */
+    int depth_clip_control;    /* VK_EXT_depth_clip_control: pipelines may use GL's [-1, 1] clip depth */
     int image_int64_atomics;   /* VK_EXT_shader_image_atomic_int64 shaderImageInt64Atomics (sampler feedback maps) */
     int low_latency;           /* VK_NV_low_latency2 + VK_KHR_present_id presentId (NVIDIA Reflex) */
     int barycentrics;          /* VK_KHR_fragment_shader_barycentric (D3D12 SV_Barycentrics) */

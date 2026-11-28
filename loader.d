@@ -4,7 +4,7 @@ loader.o: loader.c platform/beer_env.h graphics/d3d11/d3d11_compat.h \
  platform/win32_shared_data.h platform/win32_module_exports.h \
  platform/win32_apiset.h platform/win32_kernel32_contract.h \
  platform/win32_bcrypt.h platform/win32_version.h platform/win32_gdi.h \
- platform/win32_gdiplus.h platform/win32_resource.h \
+ graphics/opengl/bgl.h platform/win32_gdiplus.h platform/win32_resource.h \
  platform/win32_string_ordinal.h platform/win32_address_wait.h \
  platform/win32_registered_message.h platform/beer_time.h \
  platform/beer_control.h platform/beer_overlay.h platform/beer_post.h \
@@ -38,7 +38,7 @@ loader.o: loader.c platform/beer_env.h graphics/d3d11/d3d11_compat.h \
  platform/win32_steam_matchmaking.inc \
  platform/steam_networking_identity.h platform/beer_steam_networking.h \
  platform/win32_steam_networking.inc platform/win32_wmi.inc \
- platform/win32_wic.inc platform/win32_tsf.h \
+ platform/win32_wic.inc platform/win32_d2d1.inc platform/win32_tsf.h \
  platform/win32_thread_suspend.inc platform/win32_full_path.h \
  platform/win32_sddl.h platform/win32_advapi_misc.inc \
  platform/win32_controls.inc platform/win32_treeview.inc \
@@ -70,6 +70,7 @@ platform/win32_kernel32_contract.h:
 platform/win32_bcrypt.h:
 platform/win32_version.h:
 platform/win32_gdi.h:
+graphics/opengl/bgl.h:
 platform/win32_gdiplus.h:
 platform/win32_resource.h:
 platform/win32_string_ordinal.h:
@@ -139,6 +140,7 @@ platform/beer_steam_networking.h:
 platform/win32_steam_networking.inc:
 platform/win32_wmi.inc:
 platform/win32_wic.inc:
+platform/win32_d2d1.inc:
 platform/win32_tsf.h:
 platform/win32_thread_suspend.inc:
 platform/win32_full_path.h:
