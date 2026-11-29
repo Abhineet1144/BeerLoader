@@ -80,6 +80,9 @@ LAUNCH_FLAGS = [
      "Build descriptor sets per draw instead of the default root push + descriptor buffers. Much slower in SM 6 games (RE8: 148 -> 67 fps); for comparison when a game renders wrongly"),
     ("bd12_no_ssbo", "Texel-buffer descriptors (old path)", "BEER_BD12_SSBO", "0",
      "Raw/structured buffers as texel buffers instead of the default storage buffers (no UAV counters or 64-bit loads)"),
+    ("pipeline_cache", "Persistent pipeline cache", "BEER_BD12_PIPELINE_CACHE", "1",
+     "Keep Beer's own pipeline cache file: repeat pipeline builds ~4x faster than from the driver's cache (fewer stutters "
+     "when turning; Onimusha 2.0 -> 0.5 ms per build), at the cost of RAM for the cache (+0.6 GB Onimusha, more in RE9)"),
     ("bd12_single_queue", "Single Vulkan queue", "BEER_BD12_MULTI_QUEUE", "0",
      "Run D3D12 compute and copy queues on the graphics queue (fallback; by default they get their own Vulkan queues)"),
     ("bd12_no_mesh", "Disable mesh shaders", "BEER_BD12_MESH", "0", "Hide D3D12 mesh/amplification shaders (on by default where the GPU has VK_EXT_mesh_shader)"),

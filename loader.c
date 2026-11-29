@@ -2323,7 +2323,26 @@ impl_EnterCriticalSection(WIN_CS *cs)
         cs_publish(cs, b, 1);
         return 0;
     }
-    if (sem_trywait(&b->lock) != 0) {
+    /* Spin before sleeping, as Windows does: InitializeCriticalSectionAndSpinCount's count was stored but never used,
+     * so every contended Enter slept in the kernel and every Leave then paid a futex wake. Onimusha's ~10 job workers
+     * share one section (game RVA 0x47ffda1): ~14,000 sleeps/wakes per worker per second, workers half asleep, no
+     * thread saturated. Spin count: the section's own (capped), a default for sections created without one;
+     * BEER_CS_SPIN=<n> overrides (0 = sleep at once, the old behaviour). */
+    int have = sem_trywait(&b->lock) == 0;   /* the uncontended case takes the lock here */
+    if (!have) {
+        static int spin_override = -2;
+        if (spin_override == -2) { const char *v = getenv("BEER_CS_SPIN"); spin_override = v && *v ? atoi(v) : -1; }
+        const u32 own_spin = (u32)(cs->SpinCount & 0x00FFFFFFu);   /* the high byte holds RTL_CRITICAL_SECTION_FLAG_* */
+        u32 spin = spin_override >= 0 ? (u32)spin_override : own_spin ? own_spin : 1000u;
+        if (spin > 8000u) spin = 8000u;
+        int got = 0;
+        for (u32 i = 0; i < spin; ++i) {
+            __asm__ volatile("pause");
+            if (atomic_load_explicit(&b->owner, memory_order_relaxed) == 0 && sem_trywait(&b->lock) == 0) { got = 1; break; }
+        }
+        have = got;
+    }
+    if (!have) {
         if (getenv("BEER_MAIN_THREAD_DIAGNOSTICS") && g_window_thread_id &&
             me == g_window_thread_id) {
             static _Atomic(u32) main_cs_contention_logs;
@@ -14158,6 +14177,19 @@ event_shared_wait:
     if (eid >= 0) {
         WinEvent *ev = &g_events[eid];
         int rc = 0;
+        /* Spin briefly before sleeping. Job systems hand a worker each job through its own event: Onimusha's ~8
+         * workers each wait ~13,000 times a second on a per-worker event, median wait 8 us. Sleeping costs a futex
+         * wait, the condition variable's mutex hand-off and possibly a deep CPU idle state (C6-C10: 220-680 us exit
+         * here), far more than the job. Polling the flag first catches the SetEvent that follows within microseconds;
+         * the lock is only taken once it is likely set. BEER_EVENT_SPIN=<pause iterations> (~3000 = ~25 us). Off by
+         * default: on Onimusha it cut worker sleeps 13k -> 2k/s each but fps stayed 67-69 (main-thread bound) while the
+         * workers' CPU rose 65% -> 86%. */
+        if (ms != 0 && !ev->shared) {
+            static int event_spin = -1;
+            if (event_spin < 0) { const char *v = getenv("BEER_EVENT_SPIN"); event_spin = v && *v ? atoi(v) : 0; }
+            for (int i = 0; i < event_spin && !__atomic_load_n(&ev->signaled, __ATOMIC_ACQUIRE); ++i)
+                __asm__ volatile("pause");
+        }
         pthread_mutex_lock(&ev->mtx);
         if (ev->shared) { pthread_mutex_unlock(&ev->mtx); goto event_shared_wait; }
         ++ev->waiter_count;

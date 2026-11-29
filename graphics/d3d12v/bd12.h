@@ -76,6 +76,7 @@ struct BD12Device {
     uint8_t pipeline_identity[28];
     uint32_t pipeline_cache_new;         /* pipelines built since the last save */
     uint64_t pipeline_cache_saved_ms;
+    uint64_t pipeline_cache_last_new_ms;   /* when the newest pipeline was built (burst-end saves) */
     uint64_t pipeline_cache_hash;        /* of the data last loaded or written: unchanged data is not rewritten */
     const BeerVulkanModern *modern;
     /* D3D12 variable-rate shading (modern->vrs_tier > 0): vkCmdSetFragmentShadingRateKHR. */
@@ -105,8 +106,11 @@ struct BD12Device {
 
     pthread_mutex_t view_lock;    /* image views, samplers, acceleration structures; buffer views have per-buffer locks */
     pthread_rwlock_t va_lock;   /* lookups (every root descriptor, from all recording threads) share it */
-    BD12VaEntry *va_table;        /* sorted by va */
-    size_t va_count, va_capacity;
+    /* Sorted by va, newest first among equal VAs, in chunks of up to BD12_VA_CHUNK entries: a flat sorted array
+     * moved ~90 KB per insert/remove at Onimusha's ~7600 entries (5-7 us each, ~45 ms per 2 s while streaming). */
+    struct BD12VaChunk **va_chunks;
+    uint64_t *va_chunk_max;       /* last (largest) va of each chunk; chunks are never empty */
+    size_t va_nchunks, va_chunk_cap, va_count;
 
     struct BD12SamplerEntry *samplers; /* deduplicated, live until destroy */
     size_t sampler_count, sampler_capacity;
@@ -156,6 +160,9 @@ typedef struct {
     int rebar;                    /* dedicated UPLOAD memory in resizable-BAR VRAM (counted in the ReBAR cap) */
     int accounted;                /* heap_live/heap_bytes already released (queued for the background free) */
     struct BD12HeapTag *reap_next;/* background free queue link (bd12_device.c) */
+    int had_accel;                /* an acceleration structure was created in it (AS quarantine on free) */
+    struct BD12Buffer *zombies;   /* released placed buffers that held acceleration structures */
+    uint64_t quarantine_ns;       /* when its release was deferred */
 } BD12Heap;
 
 /* Cached typed views over a buffer range (texel-buffer SRV/UAV descriptors). Unpinned views are freed once no
@@ -188,6 +195,8 @@ typedef struct BD12Buffer {
     int sparse;                   /* D3D12 reserved buffer: sparse residency, no heap; tiles bound by UpdateTileMappings */
     struct BD12AccelStruct *accel;/* acceleration structures placed in it */
     uint32_t accel_count, accel_capacity;
+    int zombie;                   /* released by the game, kept addressable until its heap goes (bd12_buffer_destroy) */
+    struct BD12Buffer *zombie_next;
 } BD12Buffer;
 
 typedef struct BD12AccelStruct {
@@ -1227,6 +1236,15 @@ static inline uint64_t bd12_prof_now(void)
                                g_bd12_prof_ns[id] += d_; ++g_bd12_prof_calls[id]; \
                                g_bd12_tprof_ns[id] += d_; ++g_bd12_tprof_calls[id]; } } while (0)
 void bd12_prof_report(void);
+/* Steps inside heap and resource creation (BEER_BD12_PROF / BEER_BD12_HITCH): which part of a create costs. */
+enum { BD12_C_DEDICATED, BD12_C_SUBALLOC, BD12_C_ZERO, BD12_C_MAP, BD12_C_IMG_CREATE, BD12_C_IMG_CHECK,
+       BD12_C_IMG_BIND, BD12_C_BUF_CREATE, BD12_C_BUF_BIND, BD12_C_VA_INSERT, BD12_C_VA_REMOVE, BD12_C_ALLOC_INFO,
+       BD12_C_ZERO_LOCK, BD12_C_ZERO_BEGIN, BD12_C_ZERO_CMD, BD12_C_COUNT };
+extern uint64_t g_bd12_cprof_ns[BD12_C_COUNT], g_bd12_cprof_calls[BD12_C_COUNT];
+#define BD12_CPROF_ADD(id, t0) do { if (bd12_prof_enabled()) { \
+        __atomic_add_fetch(&g_bd12_cprof_ns[id], bd12_prof_now() - (t0), __ATOMIC_RELAXED); \
+        __atomic_add_fetch(&g_bd12_cprof_calls[id], 1, __ATOMIC_RELAXED); } } while (0)
+void bd12_cprof_print(int reset);
 /* BEER_BD12_HITCH=<ms>: for every frame (present to present) slower than that, print what BD12 did in it. */
 void bd12_hitch_present(void);
 /* Recorded-command counters for the per-frame stats lines (BEER_BD11_STATS): barriers, render passes. */

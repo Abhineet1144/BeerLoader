@@ -3110,9 +3110,11 @@ static uint64_t texture_size_estimate(ComDevice *dev, const uint8_t *desc,
     *alignment = 65536;
     BD12ImageDesc image_desc;
     VkDeviceSize size = 0, vk_align = 0;
-    if (!image_desc_from(&tmp, &image_desc) ||
-        !bd12_image_requirements(dev->bd, &image_desc, &size, &vk_align))
-        return 0;
+    const uint64_t ct0 = bd12_prof_now();
+    const int ok = image_desc_from(&tmp, &image_desc) &&
+                   bd12_image_requirements(dev->bd, &image_desc, &size, &vk_align);
+    BD12_CPROF_ADD(BD12_C_ALLOC_INFO, ct0);
+    if (!ok) return 0;
     *alignment = vk_align ? vk_align : 1;            /* the driver's own; the caller applies D3D12's rules */
     return size;
 }

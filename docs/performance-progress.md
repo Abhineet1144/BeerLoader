@@ -128,6 +128,25 @@ Steady-state profile (per frame at ~80 fps): ~640 barriers (58 full ALL_COMMANDS
   (its source list lacks bd12_live/bd12_canary/dxil caps; pre-existing).
 - **Locks (futex traffic, critical-section spinning) will be done in a fresh working tree with no other changes**, as requested.
 
+## Onimusha vs Windows, 2026-11-29 (maxed, DLAA, 1440p)
+
+Reference: a YouTube run on 4070 Ti SUPER + i7-13700KF (5.3 GHz, 32 GB+): 79-80 fps, GPU 99%. Here (12700K, 15 GB):
+~66-70 fps, GPU 79-83%, so CPU-bound.
+- No thread saturated (main ~86%, ~10 job workers 48-72%); ~154k voluntary context switches/s in the game.
+- Beer's SIGUSR1 dump caught 9 workers in Enter/LeaveCriticalSection at one game site (RVA 0x47ffda1): Beer stored
+  InitializeCriticalSectionAndSpinCount's count but never spun. **Fixed: EnterCriticalSection now spins** (the section's
+  count, low 24 bits, capped 8000; 1000 when none; `BEER_CS_SPIN=<n>`, 0 = old behaviour). First attempt deadlocked at
+  start-up (the uncontended trywait took the lock, then a second trywait failed and slept): fixed, `have` flag.
+- `BEER_WAIT_LOG` (US=0, 3 s) breakdown: ~100k handle waits/s, all `WaitForSingleObject` on one event per job worker
+  (0x60000283..28a) from game RVA 0x47e4884, median 8 us; SRW ~20k/s (1-3 us); critical sections 10/s after the spin.
+- CPU idle states here: C6 220 us, C8 280 us, C10 680 us exit latency (profile "performance", EPP performance).
+- **Event spin before sleeping (`BEER_EVENT_SPIN=<pauses>`, opt-in)**: worker sleeps 13-15k -> 1-3k/s each, system
+  context switches 311k -> 131k/s, but fps unchanged (67-69) and worker CPU 65% -> 86%: not the limiter, left off.
+- Remaining limiter: the main game thread (~86% busy; 2026-11-25 profile: ~84% guest code, <2% loader). The
+  13700KF is ~10-15% faster per core than the 12700K (clock + Raptor Lake L2), which covers most of 80 -> 68. Not
+  confirmed (no Windows run on this CPU). Also: 15 GB RAM, swap 3.5/4 GB used (Onimusha 1.3 GB swapped) - not hurting
+  in the sampled window (1 major fault / 5 s).
+
 ## RE9 hitch attribution (2026-11-27; Windows parity at 120 fps, everything high / 1440p / PT / DLSS B / FG 2x)
 
 Tools added (diagnostic only, no behaviour change): `[HITCH]` lines now end with `| this thread: cpu=..` (exact thread CPU

@@ -40,6 +40,8 @@ static int enabled(BD12Device *device)
     return 1;
 }
 
+uint64_t bd12_ckpt_last_seq(void) { return t_last_seq; }
+
 void bd12_ckpt_mark(BD12CmdList *list, uint32_t kind, uint64_t a, uint64_t b, uint32_t w, uint32_t h, uint32_t d)
 {
     if (!enabled(list->device)) return;
@@ -67,9 +69,11 @@ static void print_entry(const Entry *e)
 }
 
 void bd12_ind_args_dump(void);   /* bd12_bind.c, BEER_BD12_IND_ARGS */
+void bd12_tlas_snapshot_dump(void);   /* bd12_raytracing.c */
 void bd12_ckpt_dump(void)
 {
     bd12_ind_args_dump();
+    bd12_tlas_snapshot_dump();
     if (g_state <= 0 || !g_device) return;
     static int busy;
     if (__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) return;

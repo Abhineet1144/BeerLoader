@@ -215,8 +215,10 @@ static BD12Image *image_create(BD12Device *device, BD12Heap *heap,
     (void)is_3d;
     image->desc.mip_levels = info.mipLevels;
     image->desc.depth_or_layers = is_3d ? info.extent.depth : info.arrayLayers;
+    uint64_t ct0 = bd12_prof_now();
     VkResult result = device->vk.CreateImage(device->device, &info, NULL,
                                              &image->image);
+    BD12_CPROF_ADD(BD12_C_IMG_CREATE, ct0);
     if (result != VK_SUCCESS) {
         beer_vulkan_record_result(result, "BD12 image create");
         free(image);
@@ -232,6 +234,7 @@ static BD12Image *image_create(BD12Device *device, BD12Heap *heap,
         /* Placed in an application heap: the application laid the heap out with GetResourceAllocationInfo's
          * size/alignment (bd12_image_requirements). A bigger real size here overlaps the next resource. */
         {
+            ct0 = bd12_prof_now();
             static uint32_t checked, mismatched;
             VkDeviceSize est_size = 0, est_align = 0;
             if (__atomic_fetch_add(&checked, 1, __ATOMIC_RELAXED) < 200000 &&
@@ -243,6 +246,7 @@ static BD12Image *image_create(BD12Device *device, BD12Heap *heap,
                         (unsigned long long)requirements.size, (unsigned long long)requirements.alignment,
                         (unsigned long long)est_size, (unsigned long long)est_align, desc->width, desc->height,
                         (int)desc->format, desc->mip_levels, image->usage, (unsigned long long)offset);
+            BD12_CPROF_ADD(BD12_C_IMG_CHECK, ct0);
         }
         if ((offset % requirements.alignment) ||
             offset + requirements.size > heap->size)
@@ -270,10 +274,12 @@ static BD12Image *image_create(BD12Device *device, BD12Heap *heap,
     }
     image->heap = heap;
     image->heap_offset = offset;
+    ct0 = bd12_prof_now();
     if (((heap->base + offset) % requirements.alignment) ||
         device->vk.BindImageMemory(device->device, image->image, heap->memory,
                                    heap->base + offset) != VK_SUCCESS)
         goto fail;
+    BD12_CPROF_ADD(BD12_C_IMG_BIND, ct0);
     image->serial = bd12_live_serial();
     bd12_live_add(image);
     return image;

@@ -463,15 +463,31 @@ void bd12_pipeline_cache_save(BD12Device *device)
 static pthread_mutex_t g_pc_saver_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_pc_saver_cv = PTHREAD_COND_INITIALIZER;
 static BD12Device *g_pc_saver_device;
+static BD12Device *g_pc_watch_device;   /* device whose compile bursts are saved when they end */
 static int g_pc_saver_running;
 
+/* A game closed from outside (window close, manager stop) never runs the exit save, and periodic saves came only
+ * every 300 s: a session shorter than that kept nothing (Onimusha: 2 MB file after a session with ~1,800 builds).
+ * So the saver also saves when a compile burst has ended: new pipelines, none for 5 s, last save over 20 s ago. */
 static void *pc_saver_main(void *arg)
 {
     (void)arg;
     setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 10);   /* background work: below the game's threads */
     pthread_mutex_lock(&g_pc_saver_lock);
     for (;;) {
-        while (!g_pc_saver_device) pthread_cond_wait(&g_pc_saver_cv, &g_pc_saver_lock);
+        while (!g_pc_saver_device) {
+            struct timespec until;
+            clock_gettime(CLOCK_REALTIME, &until);
+            until.tv_sec += 2;
+            pthread_cond_timedwait(&g_pc_saver_cv, &g_pc_saver_lock, &until);
+            BD12Device *w = g_pc_watch_device;
+            if (!g_pc_saver_device && w && __atomic_load_n(&w->pipeline_cache_new, __ATOMIC_RELAXED)) {
+                const uint64_t now = pc_now_ms();
+                if (now - __atomic_load_n(&w->pipeline_cache_last_new_ms, __ATOMIC_RELAXED) >= 5000 &&
+                    now - __atomic_load_n(&w->pipeline_cache_saved_ms, __ATOMIC_RELAXED) >= 20000)
+                    g_pc_saver_device = w;
+            }
+        }
         BD12Device *device = g_pc_saver_device;
         g_pc_saver_device = NULL;
         pthread_mutex_unlock(&g_pc_saver_lock);
@@ -479,6 +495,17 @@ static void *pc_saver_main(void *arg)
         pthread_mutex_lock(&g_pc_saver_lock);
     }
     return NULL;
+}
+static void pc_saver_start_locked(void)
+{
+    if (g_pc_saver_running) return;
+    pthread_t thread;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    g_pc_saver_running = pthread_create(&thread, &attr, pc_saver_main, NULL) == 0;
+    pthread_attr_destroy(&attr);
+    if (g_pc_saver_running) pthread_setname_np(thread, "beer-pcache");
 }
 
 /* Seconds between background saves while new pipelines keep appearing (BEER_BD12_PIPELINE_CACHE_SAVE_S, default 300):
@@ -502,8 +529,15 @@ void bd12_pipeline_cache_note_new(BD12Device *device)
     __atomic_add_fetch(&g_bd12_live_pipelines, 1, __ATOMIC_RELAXED);
     if (!device || !device->pipeline_cache || !device->pipeline_cache_path[0]) return;   /* in-memory only */
     const uint32_t fresh = __atomic_add_fetch(&device->pipeline_cache_new, 1, __ATOMIC_RELAXED);
-    if (fresh < 25) return;
     const uint64_t now = pc_now_ms();
+    __atomic_store_n(&device->pipeline_cache_last_new_ms, now, __ATOMIC_RELAXED);
+    if (fresh == 1 && !__atomic_load_n(&g_pc_watch_device, __ATOMIC_ACQUIRE)) {   /* burst-end saves from now on */
+        pthread_mutex_lock(&g_pc_saver_lock);
+        g_pc_watch_device = device;
+        pc_saver_start_locked();
+        pthread_mutex_unlock(&g_pc_saver_lock);
+    }
+    if (fresh < 25) return;
     uint64_t last = __atomic_load_n(&device->pipeline_cache_saved_ms, __ATOMIC_RELAXED);
     if (now - last <= pc_save_interval_ms()) return;
     /* One caller claims this save; the saver thread sets the real time when it finishes. */
@@ -511,15 +545,7 @@ void bd12_pipeline_cache_note_new(BD12Device *device)
                                      __ATOMIC_RELAXED))
         return;
     pthread_mutex_lock(&g_pc_saver_lock);
-    if (!g_pc_saver_running) {
-        pthread_t thread;
-        pthread_attr_t attr;
-        pthread_attr_init(&attr);
-        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-        g_pc_saver_running = pthread_create(&thread, &attr, pc_saver_main, NULL) == 0;
-        pthread_attr_destroy(&attr);
-        if (g_pc_saver_running) pthread_setname_np(thread, "beer-pcache");
-    }
+    pc_saver_start_locked();
     if (g_pc_saver_running) {
         g_pc_saver_device = device;
         pthread_cond_signal(&g_pc_saver_cv);
@@ -539,7 +565,10 @@ void bd12_device_destroy(BD12Device *device)
         device->vk.DestroySampler(device->device, device->samplers[i].sampler,
                                   NULL);
     free(device->samplers);
-    free(device->va_table);
+    { void bd12_scrub_drain(void); bd12_scrub_drain(); }   /* queued range clears use the device's pools */
+    for (size_t i = 0; i < device->va_nchunks; ++i) free(device->va_chunks[i]);
+    free(device->va_chunks);
+    free(device->va_chunk_max);
     pthread_rwlock_destroy(&device->va_lock);
     pthread_mutex_destroy(&device->view_lock);
     free(device);
@@ -841,21 +870,21 @@ static int suballoc(BD12Heap *heap, int *reused)
     return 1;
 }
 
-static void suballoc_release(BD12Heap *heap)
+static void suballoc_give(BD12Device *device, BD12HeapType type, BD12MemBlock *block, VkDeviceSize base,
+                          VkDeviceSize size)
 {
-    BD12Device *device = heap->device;
-    BD12MemPool *pool = device->mem_pools + heap->type;
+    BD12MemPool *pool = device->mem_pools + type;
     BD12MemBlock *empty = NULL;
     pthread_mutex_lock(&pool->lock);
-    block_give(heap->block, heap->base, heap->size);
-    if (!heap->block->used) {
+    block_give(block, base, size);
+    if (!block->used) {
         /* Keep one empty block per type for the next burst; release any other. */
         size_t empties = 0;
         for (size_t i = 0; i < pool->count; ++i) empties += !pool->blocks[i]->used;
         if (empties > 1) {
             for (size_t i = 0; i < pool->count; ++i)
-                if (pool->blocks[i] == heap->block) { pool->blocks[i] = pool->blocks[--pool->count]; break; }
-            empty = heap->block;
+                if (pool->blocks[i] == block) { pool->blocks[i] = pool->blocks[--pool->count]; break; }
+            empty = block;
         }
     }
     pthread_mutex_unlock(&pool->lock);
@@ -870,6 +899,87 @@ static void suballoc_release(BD12Heap *heap)
         }
         block_destroy(device, empty);
     }
+}
+
+/* Mapped (upload/readback) ranges are cleared when released, on a background thread, instead of when handed out
+ * again: D3D12 heaps start zeroed, and the memset over PCIe into resizable-BAR or write-combined memory cost ~14 us
+ * per reused range on the creating thread (Onimusha streaming: ~1300 per 2 s). The heap's release is already
+ * GPU-deferred (com_defer), so nothing reads the range any more. A range is back in its block only once it is zero,
+ * so suballoc never clears mapped memory. BEER_BD12_SCRUB=0 clears inline at allocation again. */
+typedef struct ScrubItem { struct ScrubItem *next; BD12Device *device; BD12MemBlock *block; void *mapped;
+                           VkDeviceSize base, size; BD12HeapType type; } ScrubItem;
+static pthread_mutex_t g_scrub_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_scrub_work = PTHREAD_COND_INITIALIZER, g_scrub_idle = PTHREAD_COND_INITIALIZER;
+static ScrubItem *g_scrub_head, *g_scrub_tail;
+static unsigned g_scrub_pending;
+static int g_scrub_started, g_scrub_failed;
+
+static int scrub_enabled(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("BEER_BD12_SCRUB"); on = !(e && *e == '0'); }
+    return on && !__atomic_load_n(&g_scrub_failed, __ATOMIC_RELAXED);
+}
+
+static void *scrub_main(void *unused)
+{
+    (void)unused;
+    pthread_setname_np(pthread_self(), "beer-scrub");
+    for (;;) {
+        pthread_mutex_lock(&g_scrub_mtx);
+        while (!g_scrub_head) pthread_cond_wait(&g_scrub_work, &g_scrub_mtx);
+        ScrubItem *item = g_scrub_head;
+        g_scrub_head = item->next;
+        if (!g_scrub_head) g_scrub_tail = NULL;
+        pthread_mutex_unlock(&g_scrub_mtx);
+        memset(item->mapped, 0, item->size);
+        suballoc_give(item->device, item->type, item->block, item->base, item->size);
+        free(item);
+        pthread_mutex_lock(&g_scrub_mtx);
+        if (--g_scrub_pending == 0) pthread_cond_broadcast(&g_scrub_idle);
+        pthread_mutex_unlock(&g_scrub_mtx);
+    }
+    return NULL;
+}
+
+/* Waits until every queued range is cleared and back in its block (device teardown, or a pool out of space). */
+void bd12_scrub_drain(void)
+{
+    pthread_mutex_lock(&g_scrub_mtx);
+    while (g_scrub_pending) pthread_cond_wait(&g_scrub_idle, &g_scrub_mtx);
+    pthread_mutex_unlock(&g_scrub_mtx);
+}
+
+static int scrub_enqueue(BD12Heap *heap)
+{
+    ScrubItem *item = malloc(sizeof(*item));
+    if (!item) return 0;
+    *item = (ScrubItem){ NULL, heap->device, heap->block, heap->mapped, heap->base, heap->size, heap->type };
+    pthread_mutex_lock(&g_scrub_mtx);
+    if (!g_scrub_started) {
+        pthread_t thread;
+        if (pthread_create(&thread, NULL, scrub_main, NULL) != 0) {
+            __atomic_store_n(&g_scrub_failed, 1, __ATOMIC_RELAXED);
+            pthread_mutex_unlock(&g_scrub_mtx);
+            free(item);
+            return 0;
+        }
+        pthread_detach(thread);
+        g_scrub_started = 1;
+    }
+    if (g_scrub_tail) g_scrub_tail->next = item; else g_scrub_head = item;
+    g_scrub_tail = item;
+    ++g_scrub_pending;
+    pthread_cond_signal(&g_scrub_work);
+    pthread_mutex_unlock(&g_scrub_mtx);
+    return 1;
+}
+
+static void suballoc_release(BD12Heap *heap)
+{
+    if (heap->mapped && scrub_enabled() && scrub_enqueue(heap)) return;
+    if (heap->mapped && scrub_enabled()) memset(heap->mapped, 0, heap->size);   /* could not queue: clear here */
+    suballoc_give(heap->device, heap->type, heap->block, heap->base, heap->size);
 }
 
 /* D3D12 heaps are zero-initialised; Vulkan memory is not. Shaders that read
@@ -912,7 +1022,9 @@ static void heap_zero_fill(BD12Heap *heap)
 static void record_zero_fill(BD12Heap *heap, VkBuffer buffer, VkDeviceSize offset)
 {
     BD12Device *device = heap->device;
+    uint64_t zt0 = bd12_prof_now();
     pthread_mutex_lock(&device->zero_lock);
+    BD12_CPROF_ADD(BD12_C_ZERO_LOCK, zt0);
     if (!device->zero_pool) {
         VkCommandPoolCreateInfo pool = {
             .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -932,6 +1044,7 @@ static void record_zero_fill(BD12Heap *heap, VkBuffer buffer, VkDeviceSize offse
         }
     }
     if (!device->zero_cb) {
+        zt0 = bd12_prof_now();
         if (device->zero_inflight_count == 16) {          /* wait for the oldest batch to retire */
             VkSemaphoreWaitInfo wait = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1,
                                          .pSemaphores = &device->zero_sem, .pValues = &device->zero_inflight_value[0] };
@@ -966,8 +1079,11 @@ static void record_zero_fill(BD12Heap *heap, VkBuffer buffer, VkDeviceSize offse
         }
         device->vk.BeginCommandBuffer(device->zero_cb, &begin);
         device->zero_recorded = device->zero_submitted + 1;
+        BD12_CPROF_ADD(BD12_C_ZERO_BEGIN, zt0);
     }
+    zt0 = bd12_prof_now();
     device->vk.CmdFillBuffer(device->zero_cb, buffer, offset, heap->size & ~(VkDeviceSize)3, 0);
+    BD12_CPROF_ADD(BD12_C_ZERO_CMD, zt0);
     heap->zero_value = device->zero_recorded;
     pthread_mutex_unlock(&device->zero_lock);
 }
@@ -1008,11 +1124,44 @@ void bd12_zero_flush(BD12Device *device)
     pthread_mutex_unlock(&device->zero_lock);
 }
 
+uint64_t g_bd12_cprof_ns[BD12_C_COUNT], g_bd12_cprof_calls[BD12_C_COUNT];
+static uint64_t g_bd12_va_entries;
+void bd12_cprof_print(int reset)
+{
+    static const char *const names[BD12_C_COUNT] = { "vk-alloc", "suballoc", "zero", "map", "img-create",
+                                                     "img-check", "img-bind", "buf-create", "buf-bind", "va-insert",
+                                                     "va-remove", "alloc-info", "zero-lock", "zero-begin", "zero-cmd" };
+    /* reset=1: the 2 s PROF window (clears). reset=0: the change since the previous reset=0 call (hitch lines). */
+    static uint64_t seen_ns[BD12_C_COUNT], seen_calls[BD12_C_COUNT];
+    if (reset >= 0) fprintf(stderr, " create[");
+    for (int i = 0; i < BD12_C_COUNT; ++i) {
+        uint64_t n, c;
+        if (reset < 0) {
+            seen_ns[i] = g_bd12_cprof_ns[i];
+            seen_calls[i] = g_bd12_cprof_calls[i];
+            continue;
+        } else if (reset) {
+            n = __atomic_exchange_n(&g_bd12_cprof_ns[i], 0, __ATOMIC_RELAXED);
+            c = __atomic_exchange_n(&g_bd12_cprof_calls[i], 0, __ATOMIC_RELAXED);
+            seen_ns[i] = seen_calls[i] = 0;
+        } else {
+            const uint64_t cn = g_bd12_cprof_ns[i], cc = g_bd12_cprof_calls[i];
+            n = cn >= seen_ns[i] ? cn - seen_ns[i] : cn;
+            c = cc >= seen_calls[i] ? cc - seen_calls[i] : cc;
+            seen_ns[i] = cn;
+            seen_calls[i] = cc;
+        }
+        if (c) fprintf(stderr, " %s=%.2fms/%llu", names[i], n / 1e6, (unsigned long long)c);
+    }
+    if (reset < 0) return;
+    fprintf(stderr, " va-entries=%llu ]", (unsigned long long)__atomic_load_n(&g_bd12_va_entries, __ATOMIC_RELAXED));
+}
 uint64_t g_bd12_heap_live[4], g_bd12_heap_bytes[4];
 /* Driver memory behind the heaps (VRAM accounting): sub-allocation blocks per heap type, dedicated heap memory. */
 uint64_t g_bd12_block_bytes[4], g_bd12_dedicated_bytes[4];
 
 
+int bd12_as_quarantine_purge_all(void);   /* releases heaps held for stale BLAS references; 1 if any */
 static BD12Heap *heap_create_impl(BD12Device *device, BD12HeapType type,
                                   VkDeviceSize size, int zero, VkDeviceSize align);
 
@@ -1080,11 +1229,15 @@ static BD12Heap *heap_create_impl(BD12Device *device, BD12HeapType type,
     heap->type = type;
     heap->align = align;
     int reused = 0;
+    uint64_t ct0 = bd12_prof_now();
     if (size <= SUBALLOC_MAX && suballoc_enabled() && suballoc(heap, &reused)) {
+        BD12_CPROF_ADD(BD12_C_SUBALLOC, ct0);
+        ct0 = bd12_prof_now();
         /* D3D12 heaps start zeroed. A range handed out before is cleared again: on the GPU for DEFAULT heaps (as
          * every DEFAULT heap is), on the CPU for mapped ones (fresh driver memory is already zero). */
         if (type == BD12_HEAP_DEFAULT) { if (zero) heap_zero_fill(heap); }
-        else if (reused) memset(heap->mapped, 0, size);
+        else if (reused && !scrub_enabled()) memset(heap->mapped, 0, size);   /* else cleared on release */
+        BD12_CPROF_ADD(BD12_C_ZERO, ct0);
         __atomic_add_fetch(&g_bd12_heap_live[type], 1, __ATOMIC_RELAXED);
         __atomic_add_fetch(&g_bd12_heap_bytes[type], size, __ATOMIC_RELAXED);
         return heap;
@@ -1100,8 +1253,14 @@ static BD12Heap *heap_create_impl(BD12Device *device, BD12HeapType type,
         .memoryTypeIndex = (uint32_t)(type == BD12_HEAP_UPLOAD ? upload_memory_type(device, size)
                                                                : device->memory_type[type])
     };
+    ct0 = bd12_prof_now();
     VkResult result = device->vk.AllocateMemory(device->device, &allocate, NULL,
                                                 &heap->memory);
+    BD12_CPROF_ADD(BD12_C_DEDICATED, ct0);
+    if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && bd12_as_quarantine_purge_all()) {   /* held AS heaps first */
+        bd12_heap_reaper_drain();
+        result = device->vk.AllocateMemory(device->device, &allocate, NULL, &heap->memory);
+    }
     if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && bd12_heap_reaper_pending()) {
         bd12_heap_reaper_drain();      /* memory the game already released may still be queued to be freed */
         result = device->vk.AllocateMemory(device->device, &allocate, NULL, &heap->memory);
@@ -1127,6 +1286,7 @@ static BD12Heap *heap_create_impl(BD12Device *device, BD12HeapType type,
         free(heap);
         return NULL;
     }
+    ct0 = bd12_prof_now();
     if (type != BD12_HEAP_DEFAULT &&
         device->vk.MapMemory(device->device, heap->memory, 0, VK_WHOLE_SIZE, 0,
                              &heap->mapped) != VK_SUCCESS) {
@@ -1134,7 +1294,8 @@ static BD12Heap *heap_create_impl(BD12Device *device, BD12HeapType type,
         free(heap);
         return NULL;
     }
-    if (type == BD12_HEAP_DEFAULT && zero) heap_zero_fill(heap);
+    if (type != BD12_HEAP_DEFAULT) BD12_CPROF_ADD(BD12_C_MAP, ct0);
+    if (type == BD12_HEAP_DEFAULT && zero) { ct0 = bd12_prof_now(); heap_zero_fill(heap); BD12_CPROF_ADD(BD12_C_ZERO, ct0); }
     __atomic_add_fetch(&g_bd12_dedicated_bytes[type], size, __ATOMIC_RELAXED);
     if (type == BD12_HEAP_UPLOAD && allocate.memoryTypeIndex == (uint32_t)device->memory_type[BD12_HEAP_UPLOAD] &&
         device->memory_type[BD12_HEAP_UPLOAD] != device->upload_sysmem_type) {
@@ -1147,6 +1308,8 @@ static BD12Heap *heap_create_impl(BD12Device *device, BD12HeapType type,
 }
 
 static void heap_destroy_impl(BD12Heap *heap);
+static void heap_free_zombies(BD12Heap *heap);
+static void heap_absorb_zombies(BD12Heap *heap, BD12Buffer *buffer);
 
 /* Dedicated heaps are released by a background thread. vkFreeMemory costs about a millisecond, a turn in Onimusha
  * frees dozens of streaming heaps in one frame, and the free used to run inline on the thread submitting the frame
@@ -1221,7 +1384,82 @@ static int heap_reaper_enqueue(BD12Heap *heap)
     return 1;
 }
 
+/* Heaps that held acceleration structures are released only after BEER_BD12_AS_QUARANTINE seconds (default 15; 0 =
+ * at once). Onimusha keeps referencing BLASes it already freed in its GPU-written TLAS instance lists for 6+ s. On
+ * Windows the memory is not reused that quickly, so the stale reference still reads a valid BLAS; here the range was
+ * reused at once (sub-allocator) and the TLAS build walked garbage until the GPU hung (compute lane, Xid 109;
+ * BEER_BD12_TLAS_CHECK). Held heaps keep their contents untouched; an allocation that runs out of memory releases
+ * them first. */
+static pthread_mutex_t g_asq_mtx = PTHREAD_MUTEX_INITIALIZER;
+static BD12Heap *g_asq_head, *g_asq_tail;
+static uint64_t g_asq_bytes, g_asq_count;
+static void heap_destroy_now(BD12Heap *heap);
+
+static uint64_t asq_period_ns(void)
+{
+    static int64_t ns = -1;
+    if (ns < 0) {
+        const char *e = getenv("BEER_BD12_AS_QUARANTINE");
+        const double s = e && *e ? atof(e) : 0.0;     /* superseded by keeping released AS buffers (BEER_BD12_AS_KEEP) */
+        ns = s > 0 ? (int64_t)(s * 1e9) : 0;
+    }
+    return (uint64_t)ns;
+}
+static uint64_t asq_now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+/* Releases held heaps older than the period (all of them with force). */
+static void asq_purge(int force)
+{
+    if (!__atomic_load_n(&g_asq_head, __ATOMIC_RELAXED)) return;
+    const uint64_t now = asq_now(), period = asq_period_ns();
+    for (;;) {
+        pthread_mutex_lock(&g_asq_mtx);
+        BD12Heap *heap = g_asq_head;
+        if (!heap || (!force && now - heap->quarantine_ns < period)) { pthread_mutex_unlock(&g_asq_mtx); return; }
+        g_asq_head = (BD12Heap *)heap->reap_next;
+        if (!g_asq_head) g_asq_tail = NULL;
+        g_asq_bytes -= heap->size;
+        --g_asq_count;
+        pthread_mutex_unlock(&g_asq_mtx);
+        heap->reap_next = NULL;
+        heap_destroy_now(heap);
+    }
+}
+int bd12_as_quarantine_purge_all(void)
+{
+    if (!__atomic_load_n(&g_asq_head, __ATOMIC_RELAXED)) return 0;
+    asq_purge(1);
+    return 1;
+}
+
 void bd12_heap_destroy(BD12Heap *heap)
+{
+    if (heap && heap->had_accel && asq_period_ns()) {
+        heap->quarantine_ns = asq_now();
+        heap->reap_next = NULL;
+        pthread_mutex_lock(&g_asq_mtx);
+        if (g_asq_tail) g_asq_tail->reap_next = (struct BD12HeapTag *)heap; else g_asq_head = heap;
+        g_asq_tail = heap;
+        g_asq_bytes += heap->size;
+        const uint64_t n = ++g_asq_count, bytes = g_asq_bytes;
+        pthread_mutex_unlock(&g_asq_mtx);
+        static uint64_t held;
+        if (!(held++ % 200))
+            fprintf(stderr, "[BD12] AS quarantine: holding %llu heaps, %llu MiB (heaps with acceleration structures are "
+                    "released %.0f s after the game frees them)\n", (unsigned long long)n,
+                    (unsigned long long)(bytes >> 20), asq_period_ns() / 1e9);
+        asq_purge(0);
+        return;
+    }
+    asq_purge(0);
+    heap_destroy_now(heap);
+}
+
+static void heap_destroy_now(BD12Heap *heap)
 {
     BD12_PROF_BEGIN();
     if (heap && !heap->block && heap_reaper_enabled()) {
@@ -1240,6 +1478,7 @@ void bd12_heap_destroy(BD12Heap *heap)
 static void heap_destroy_impl(BD12Heap *heap)
 {
     if (!heap) return;
+    heap_free_zombies(heap);
     if (heap->block) {   /* the range returns to its block; a later fill of it is ordered after this one's */
         suballoc_release(heap);
         __atomic_sub_fetch(&g_bd12_heap_live[heap->type], 1, __ATOMIC_RELAXED);
@@ -1272,35 +1511,109 @@ static void heap_destroy_impl(BD12Heap *heap)
 
 /* GPU virtual address table ---------------------------------------------- */
 
-static size_t va_lower_bound(const BD12Device *device, uint64_t va)
+/* Entries per chunk: BEER_BD12_VA_CHUNK=<n> (A/B; a value above the entry count behaves like the old flat array). */
+typedef struct BD12VaChunk { uint32_t count; BD12VaEntry e[]; } BD12VaChunk;
+static uint32_t va_chunk_cap(void)
 {
-    size_t lo = 0, hi = device->va_count;
-    while (lo < hi) {
-        size_t mid = lo + (hi - lo) / 2;
-        if (device->va_table[mid].va < va) lo = mid + 1; else hi = mid;
+    static uint32_t cap;
+    if (!cap) {
+        const char *e = getenv("BEER_BD12_VA_CHUNK");
+        long v = e ? strtol(e, NULL, 0) : 0;
+        cap = v >= 8 && v <= (1 << 22) ? (uint32_t)v : 256u;
+        if (e) fprintf(stderr, "[BD12] address table chunks of %u entries\n", cap);
     }
-    return lo;
+    return cap;
+}
+static BD12VaChunk *va_chunk_new(void)
+{
+    return calloc(1, sizeof(BD12VaChunk) + (size_t)va_chunk_cap() * sizeof(BD12VaEntry));
+}
+
+/* The global lower bound of va (the first entry with entry.va >= va) as chunk c, index i. Past the end: the last
+ * chunk with i == its count (c == 0 when the table is empty). */
+static void va_lower_bound(const BD12Device *device, uint64_t va, size_t *c_out, uint32_t *i_out)
+{
+    size_t lo = 0, hi = device->va_nchunks;
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        if (device->va_chunk_max[mid] < va) lo = mid + 1; else hi = mid;
+    }
+    if (lo == device->va_nchunks) {
+        *c_out = lo ? lo - 1 : 0;
+        *i_out = lo ? device->va_chunks[lo - 1]->count : 0;
+        return;
+    }
+    const BD12VaChunk *chunk = device->va_chunks[lo];
+    uint32_t l = 0, h = chunk->count;
+    while (l < h) {
+        const uint32_t mid = l + (h - l) / 2;
+        if (chunk->e[mid].va < va) l = mid + 1; else h = mid;
+    }
+    *c_out = lo;
+    *i_out = l;
+}
+
+/* Makes room for one more chunk pointer at position `at`. */
+static int va_chunk_insert(BD12Device *device, size_t at, BD12VaChunk *chunk)
+{
+    if (device->va_nchunks == device->va_chunk_cap) {
+        const size_t cap = device->va_chunk_cap ? device->va_chunk_cap * 2 : 16;
+        BD12VaChunk **chunks = realloc(device->va_chunks, cap * sizeof(*chunks));
+        if (!chunks) return 0;
+        device->va_chunks = chunks;
+        uint64_t *max = realloc(device->va_chunk_max, cap * sizeof(*max));
+        if (!max) return 0;
+        device->va_chunk_max = max;
+        device->va_chunk_cap = cap;
+    }
+    memmove(&device->va_chunks[at + 1], &device->va_chunks[at], (device->va_nchunks - at) * sizeof(*device->va_chunks));
+    memmove(&device->va_chunk_max[at + 1], &device->va_chunk_max[at],
+            (device->va_nchunks - at) * sizeof(*device->va_chunk_max));
+    device->va_chunks[at] = chunk;
+    device->va_chunk_max[at] = chunk->count ? chunk->e[chunk->count - 1].va : 0;
+    ++device->va_nchunks;
+    return 1;
 }
 
 static int va_insert(BD12Device *device, BD12Buffer *buffer)
 {
     pthread_rwlock_wrlock(&device->va_lock);
-    if (device->va_count == device->va_capacity) {
-        size_t capacity = device->va_capacity ? device->va_capacity * 2 : 256;
-        BD12VaEntry *grown = realloc(device->va_table,
-                                     capacity * sizeof(*grown));
-        if (!grown) {
+    if (!device->va_nchunks) {
+        BD12VaChunk *first = va_chunk_new();
+        if (!first || !va_chunk_insert(device, 0, first)) {
+            free(first);
             pthread_rwlock_unlock(&device->va_lock);
             return 0;
         }
-        device->va_table = grown;
-        device->va_capacity = capacity;
     }
-    size_t index = va_lower_bound(device, buffer->va);
-    memmove(&device->va_table[index + 1], &device->va_table[index],
-            (device->va_count - index) * sizeof(*device->va_table));
-    device->va_table[index] = (BD12VaEntry){ buffer->va, buffer->size, buffer };
+    size_t c;
+    uint32_t i;
+    va_lower_bound(device, buffer->va, &c, &i);
+    BD12VaChunk *chunk = device->va_chunks[c];
+    const uint32_t cap = va_chunk_cap();
+    if (chunk->count == cap) {          /* split: the upper half moves to a new chunk after this one */
+        BD12VaChunk *upper = va_chunk_new();
+        const uint32_t half = cap / 2;
+        if (!upper) { pthread_rwlock_unlock(&device->va_lock); return 0; }
+        upper->count = cap - half;
+        memcpy(upper->e, &chunk->e[half], upper->count * sizeof(*upper->e));
+        chunk->count = half;
+        if (!va_chunk_insert(device, c + 1, upper)) {
+            memcpy(&chunk->e[half], upper->e, upper->count * sizeof(*upper->e));
+            chunk->count = cap;
+            free(upper);
+            pthread_rwlock_unlock(&device->va_lock);
+            return 0;
+        }
+        device->va_chunk_max[c] = chunk->e[half - 1].va;
+        if (i > half) { ++c; i -= half; chunk = upper; }
+    }
+    memmove(&chunk->e[i + 1], &chunk->e[i], (chunk->count - i) * sizeof(*chunk->e));
+    chunk->e[i] = (BD12VaEntry){ buffer->va, buffer->size, buffer };
+    ++chunk->count;
+    device->va_chunk_max[c] = chunk->e[chunk->count - 1].va;
     ++device->va_count;
+    __atomic_store_n(&g_bd12_va_entries, device->va_count, __ATOMIC_RELAXED);
     pthread_rwlock_unlock(&device->va_lock);
     return 1;
 }
@@ -1309,16 +1622,64 @@ static void va_remove(BD12Device *device, const BD12Buffer *buffer)
 {
     pthread_rwlock_wrlock(&device->va_lock);
     /* Placed resources that alias the same heap offset share one device address, so several entries can have this
-     * VA. Checking only the first left a destroyed buffer in the table when another alias sorted ahead of it, and a
-     * later root-descriptor lookup returned freed memory (RE9). */
-    for (size_t index = va_lower_bound(device, buffer->va);
-         index < device->va_count && device->va_table[index].va == buffer->va; ++index) {
-        if (device->va_table[index].buffer != buffer) continue;
-        memmove(&device->va_table[index], &device->va_table[index + 1],
-                (device->va_count - index - 1) * sizeof(*device->va_table));
+     * VA (possibly across chunks). Checking only the first left a destroyed buffer in the table when another alias
+     * sorted ahead of it, and a later root-descriptor lookup returned freed memory (RE9). */
+    size_t c;
+    uint32_t i;
+    va_lower_bound(device, buffer->va, &c, &i);
+    while (c < device->va_nchunks) {
+        BD12VaChunk *chunk = device->va_chunks[c];
+        if (i >= chunk->count) { ++c; i = 0; continue; }
+        if (chunk->e[i].va != buffer->va) break;
+        if (chunk->e[i].buffer != buffer) { ++i; continue; }
+        memmove(&chunk->e[i], &chunk->e[i + 1], (chunk->count - i - 1) * sizeof(*chunk->e));
+        --chunk->count;
         --device->va_count;
+        __atomic_store_n(&g_bd12_va_entries, device->va_count, __ATOMIC_RELAXED);
+        if (!chunk->count) {
+            free(chunk);
+            memmove(&device->va_chunks[c], &device->va_chunks[c + 1],
+                    (device->va_nchunks - c - 1) * sizeof(*device->va_chunks));
+            memmove(&device->va_chunk_max[c], &device->va_chunk_max[c + 1],
+                    (device->va_nchunks - c - 1) * sizeof(*device->va_chunk_max));
+            --device->va_nchunks;
+        } else {
+            device->va_chunk_max[c] = chunk->e[chunk->count - 1].va;
+        }
         break;
     }
+    pthread_rwlock_unlock(&device->va_lock);
+}
+
+/* Every live buffer whose range contains va (aliases included), up to max; returns how many. Linear: callers use it
+ * only after the normal lookup missed. Offsets go to off[]. */
+uint32_t bd12_va_buffers_containing(BD12Device *device, uint64_t va, BD12Buffer **out, VkDeviceSize *off, uint32_t max)
+{
+    uint32_t n = 0;
+    pthread_rwlock_rdlock(&device->va_lock);
+    for (size_t c = 0; c < device->va_nchunks && n < max; ++c) {
+        const BD12VaChunk *chunk = device->va_chunks[c];
+        if (chunk->count && chunk->e[0].va > va) break;            /* sorted: nothing later starts at or below va */
+        for (uint32_t i = 0; i < chunk->count && n < max; ++i) {
+            const BD12VaEntry *e = &chunk->e[i];
+            if (e->va > va) break;
+            if (va - e->va < e->size) { off[n] = va - e->va; out[n++] = e->buffer; }
+        }
+    }
+    pthread_rwlock_unlock(&device->va_lock);
+    return n;
+}
+
+/* Diagnostics: calls fn for every live buffer whose range contains va (aliases included). Linear. */
+void bd12_va_for_each_containing(BD12Device *device, uint64_t va, void (*fn)(BD12Buffer *, VkDeviceSize, void *),
+                                 void *ctx)
+{
+    if (pthread_rwlock_tryrdlock(&device->va_lock) != 0) return;
+    for (size_t c = 0; c < device->va_nchunks; ++c)
+        for (uint32_t i = 0; i < device->va_chunks[c]->count; ++i) {
+            const BD12VaEntry *e = &device->va_chunks[c]->e[i];
+            if (va >= e->va && va - e->va < e->size) fn(e->buffer, va - e->va, ctx);
+        }
     pthread_rwlock_unlock(&device->va_lock);
 }
 
@@ -1327,12 +1688,16 @@ BD12Buffer *bd12_va_resolve(BD12Device *device, uint64_t va,
 {
     BD12Buffer *found = NULL;
     pthread_rwlock_rdlock(&device->va_lock);
-    size_t index = va_lower_bound(device, va);
-    if (index < device->va_count && device->va_table[index].va == va)
-        ++index;
-    if (index > 0) {
-        const BD12VaEntry *entry = &device->va_table[index - 1];
-        if (va >= entry->va && va - entry->va < entry->size) {
+    if (device->va_nchunks) {
+        size_t c;
+        uint32_t i;
+        va_lower_bound(device, va, &c, &i);
+        const BD12VaChunk *chunk = device->va_chunks[c];
+        const BD12VaEntry *entry = NULL;
+        if (i < chunk->count && chunk->e[i].va == va) entry = &chunk->e[i];      /* exact: the newest alias */
+        else if (i > 0) entry = &chunk->e[i - 1];                                /* else the entry before */
+        else if (c > 0) entry = &device->va_chunks[c - 1]->e[device->va_chunks[c - 1]->count - 1];
+        if (entry && va >= entry->va && va - entry->va < entry->size) {
             found = entry->buffer;
             if (offset) *offset = va - entry->va;
         }
@@ -1361,9 +1726,12 @@ BD12Buffer *bd12_buffer_create_placed(BD12Heap *heap, VkDeviceSize offset,
         .usage = buffer_usage(),
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE
     };
+    uint64_t ct0 = bd12_prof_now();
     if (device->vk.CreateBuffer(device->device, &info, NULL, &buffer->buffer) !=
         VK_SUCCESS)
         goto fail;
+    BD12_CPROF_ADD(BD12_C_BUF_CREATE, ct0);
+    ct0 = bd12_prof_now();
     VkMemoryRequirements requirements;
     device->vk.GetBufferMemoryRequirements(device->device, buffer->buffer,
                                            &requirements);
@@ -1383,9 +1751,13 @@ BD12Buffer *bd12_buffer_create_placed(BD12Heap *heap, VkDeviceSize offset,
     buffer->va = device->vk.GetBufferDeviceAddress(device->device, &address);
     if (!buffer->va) goto fail_buffer;
     buffer->cpu = heap->mapped ? (char *)heap->mapped + offset : NULL;
+    BD12_CPROF_ADD(BD12_C_BUF_BIND, ct0);
+    ct0 = bd12_prof_now();
     if (!va_insert(device, buffer)) goto fail_buffer;
+    BD12_CPROF_ADD(BD12_C_VA_INSERT, ct0);
     buffer->serial = bd12_live_serial();
     bd12_live_add(buffer);
+    heap_absorb_zombies(heap, buffer);
     return buffer;
 
 fail_buffer:
@@ -1457,12 +1829,91 @@ BD12Buffer *bd12_buffer_create_committed(BD12Device *device, BD12HeapType type,
     return buffer;
 }
 
+/* Placed buffers that held acceleration structures outlive the game's release of them, until their heap is freed.
+ * D3D12 structures are plain heap memory: Onimusha releases the placed buffer a BLAS was built in and keeps building
+ * into, copying from and referencing that memory by address while the heap lives (fine on Windows). Destroying the
+ * Vulkan buffer and its structure objects with the resource dropped those builds and copies (no buffer or no
+ * structure at the address), left garbage in the game's BLAS pool and hung TLAS builds (compute lane, Xid 109).
+ * A zombie stays in the address table with its structures; a later placed buffer covering its whole range takes
+ * its structures over and frees it, so zombies do not pile up. BEER_BD12_AS_KEEP=0 disables. */
+static pthread_mutex_t g_zombie_mtx = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_zombie_live, g_zombie_made;
+static void buffer_destroy_now(BD12Buffer *buffer);
+static int zombie_enabled(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("BEER_BD12_AS_KEEP"); on = !(e && *e == '0'); }
+    return on;
+}
+/* Frees a heap's zombies (the heap's memory is about to go). */
+static void heap_free_zombies(BD12Heap *heap)
+{
+    if (!__atomic_load_n(&heap->zombies, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&g_zombie_mtx);
+    BD12Buffer *z = heap->zombies;
+    heap->zombies = NULL;
+    pthread_mutex_unlock(&g_zombie_mtx);
+    while (z) {
+        BD12Buffer *next = z->zombie_next;
+        __atomic_sub_fetch(&g_zombie_live, 1, __ATOMIC_RELAXED);
+        buffer_destroy_now(z);
+        z = next;
+    }
+}
+/* A new placed buffer: zombies whose whole range it covers hand their structures to it and go. */
+void bd12_rt_migrate(BD12Buffer *from, BD12Buffer *to, VkDeviceSize delta);   /* bd12_raytracing.c */
+static void heap_absorb_zombies(BD12Heap *heap, BD12Buffer *buffer)
+{
+    if (!__atomic_load_n(&heap->zombies, __ATOMIC_ACQUIRE)) return;
+    BD12Buffer *taken = NULL;
+    pthread_mutex_lock(&g_zombie_mtx);
+    for (BD12Buffer **link = &heap->zombies; *link;) {
+        BD12Buffer *z = *link;
+        if (z->heap_offset >= buffer->heap_offset &&
+            z->heap_offset + z->size <= buffer->heap_offset + buffer->size) {
+            *link = z->zombie_next;
+            z->zombie_next = taken;
+            taken = z;
+        } else {
+            link = &z->zombie_next;
+        }
+    }
+    pthread_mutex_unlock(&g_zombie_mtx);
+    while (taken) {
+        BD12Buffer *next = taken->zombie_next;
+        bd12_rt_migrate(taken, buffer, taken->heap_offset - buffer->heap_offset);
+        __atomic_sub_fetch(&g_zombie_live, 1, __ATOMIC_RELAXED);
+        buffer_destroy_now(taken);
+        taken = next;
+    }
+}
+
 void bd12_buffer_destroy(BD12Buffer *buffer)
 {
     if (!buffer) return;
+    if (zombie_enabled() && !buffer->owns_heap && buffer->heap && !buffer->sparse && buffer->accel_count) {
+        pthread_mutex_lock(&g_zombie_mtx);
+        buffer->zombie = 1;
+        buffer->zombie_next = buffer->heap->zombies;
+        buffer->heap->zombies = buffer;
+        pthread_mutex_unlock(&g_zombie_mtx);
+        const uint64_t live = __atomic_add_fetch(&g_zombie_live, 1, __ATOMIC_RELAXED);
+        const uint64_t made = __atomic_add_fetch(&g_zombie_made, 1, __ATOMIC_RELAXED);
+        if (made == 1 || !(made % 500))
+            fprintf(stderr, "[BD12 RT] released placed buffers kept for their acceleration structures: %llu live, %llu "
+                    "so far\n", (unsigned long long)live, (unsigned long long)made);
+        return;
+    }
+    buffer_destroy_now(buffer);
+}
+
+static void buffer_destroy_now(BD12Buffer *buffer)
+{
     BD12Device *device = buffer->device;
     bd12_live_remove(buffer);
+    const uint64_t ct0 = bd12_prof_now();
     va_remove(device, buffer);
+    BD12_CPROF_ADD(BD12_C_VA_REMOVE, ct0);
     bd12_rt_buffer_release(buffer);
     bd12_buffer_views_release(buffer);
     device->vk.DestroyBuffer(device->device, buffer->buffer, NULL);
@@ -2089,6 +2540,7 @@ void bd12_hitch_present(void)
                 (unsigned long long)g_bd12_heap_live[BD12_HEAP_DEFAULT], (unsigned long long)g_bd12_heap_live[BD12_HEAP_UPLOAD],
                 (unsigned long long)g_bd12_heap_live[BD12_HEAP_READBACK],
                 (unsigned long long)((io >= read_bytes ? io - read_bytes : 0) >> 10));
+        bd12_cprof_print(0);
         /* What this thread itself did: CPU time, and the BD12 sections it ran (the lists above cover every thread). */
         fprintf(stderr, " | this thread: cpu=%.1fms", (cpu_now - tcpu) / 1e6);
         for (int i = 0; i < BD12_PROF_COUNT; ++i) {
@@ -2146,6 +2598,7 @@ void bd12_hitch_present(void)
     memcpy(tcalls, g_bd12_tprof_calls, sizeof(tcalls));
     memcpy(counters, now_counters, sizeof(counters));
     memcpy(ns, g_bd12_prof_ns, sizeof(ns));
+    bd12_cprof_print(-1);
     memcpy(calls, g_bd12_prof_calls, sizeof(calls));
     read_bytes = io;
 }
@@ -2180,6 +2633,7 @@ void bd12_prof_report(void)
             (unsigned long long)g_bd12_cmd_counts[BD12_COUNT_RENDER_PASS]);
     g_bd12_cmd_counts[BD12_COUNT_BARRIER] = g_bd12_cmd_counts[3] = g_bd12_cmd_counts[BD12_COUNT_RENDER_PASS] = 0;
     { extern void bd12_full_sites_report(void); bd12_full_sites_report(); }
+    bd12_cprof_print(1);
     fprintf(stderr, " heaps(default/upload/readback)=%llu/%llu/%llu live, %llu/%llu/%llu MiB",
             (unsigned long long)g_bd12_heap_live[BD12_HEAP_DEFAULT], (unsigned long long)g_bd12_heap_live[BD12_HEAP_UPLOAD],
             (unsigned long long)g_bd12_heap_live[BD12_HEAP_READBACK],
