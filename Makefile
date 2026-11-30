@@ -239,7 +239,7 @@ test-native-loader: $(filter-out loader.o,$(OBJS))
 	$(CC) -O2 -Wall -Wextra -Iplatform platform/win32_static_tls_test.c -o /tmp/beer-win32-static-tls-test
 	/tmp/beer-win32-static-tls-test
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections tests/native_loader_contract_test.c $(filter-out loader.o,$(OBJS)) $(LDFLAGS) -o /tmp/beer-native-loader-contract-test
-	/tmp/beer-native-loader-contract-test
+	/tmp/beer-native-loader-contract-test $(NATIVE_LOADER_TEST_ARGS)
 	rm -f /tmp/beer-native-loader-contract-test
 	rm -f /tmp/beer-win32-native-heap-test /tmp/beer-win32-static-tls-test
 

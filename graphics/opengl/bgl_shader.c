@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* ---- libshaderc ---- */
 
@@ -25,13 +26,15 @@ typedef struct {
     void (*set_auto_bind)(void *, int);
     void (*set_auto_map)(void *, int);
     void (*set_optimization)(void *, int);
+    void (*set_debug_info)(void *);
+    void *(*options_clone)(void *);
     void *(*compile)(void *, const char *, size_t, int, const char *, const char *, void *);
     int (*status)(void *);
     const char *(*error)(void *);
     size_t (*length)(void *);
     const char *(*bytes)(void *);
     void (*release)(void *);
-    void *compiler, *options;
+    void *compiler, *options, *options_opt;   /* options_opt: performance passes, names kept as debug info */
     pthread_mutex_t lock;
     int state;   /* 0 untried, 1 ready, -1 unavailable */
 } Shaderc;
@@ -56,6 +59,8 @@ static int shaderc_ready(void)
     SYM(set_auto_bind, "shaderc_compile_options_set_auto_bind_uniforms");
     SYM(set_auto_map, "shaderc_compile_options_set_auto_map_locations");
     SYM(set_optimization, "shaderc_compile_options_set_optimization_level");
+    SYM(set_debug_info, "shaderc_compile_options_set_generate_debug_info");
+    SYM(options_clone, "shaderc_compile_options_clone");
     SYM(compile, "shaderc_compile_into_spv");
     SYM(status, "shaderc_result_get_compilation_status");
     SYM(error, "shaderc_result_get_error_message");
@@ -77,6 +82,15 @@ static int shaderc_ready(void)
     /* No spirv-opt passes: they strip the OpName debug names reflection matches varyings and uniforms by (the driver
      * optimises anyway). */
     if (g_sc.set_optimization) g_sc.set_optimization(g_sc.options, 0 /* zero */);
+    /* The optimised variant keeps OpName through debug info (BEER_GL_SPIRV_OPT=1, or <BEER_GL_DUMP_DIR>/spirvopt
+     * at compile time, so a shaderpack reload can compare both). */
+    if (g_sc.options_clone && g_sc.set_debug_info && g_sc.set_optimization) {
+        g_sc.options_opt = g_sc.options_clone(g_sc.options);
+        if (g_sc.options_opt) {
+            g_sc.set_optimization(g_sc.options_opt, 2 /* performance */);
+            g_sc.set_debug_info(g_sc.options_opt);
+        }
+    }
     g_sc.state = 1;
     return 1;
 }
@@ -750,7 +764,18 @@ void BGL_MS bgl_glCompileShader(GLuint name)
     static const int kinds[] = { 0 /* vertex */, 1 /* fragment */, 3 /* geometry */, 2 /* compute */,
                                  4 /* tess control */, 5 /* tess evaluation */ };
     pthread_mutex_lock(&g_sc.lock);
-    void *result = g_sc.compile(g_sc.compiler, source, strlen(source), kinds[s->stage], "shader", "main", g_sc.options);
+    int optimise = 0;
+    {
+        const char *env = getenv("BEER_GL_SPIRV_OPT"), *dir = getenv("BEER_GL_DUMP_DIR");
+        optimise = env && *env == '1';
+        if (dir) {
+            char path[512];
+            snprintf(path, sizeof(path), "%s/spirvopt", dir);
+            if (access(path, F_OK) == 0) optimise = 1;
+        }
+    }
+    void *options = optimise && g_sc.options_opt ? g_sc.options_opt : g_sc.options;
+    void *result = g_sc.compile(g_sc.compiler, source, strlen(source), kinds[s->stage], "shader", "main", options);
     pthread_mutex_unlock(&g_sc.lock);
     if (!result || g_sc.status(result) != 0) {
         const char *dir = getenv("BEER_GL_DUMP_DIR");   /* the exact text glslang saw */
@@ -1512,6 +1537,11 @@ void BGL_MS bgl_glGetActiveUniformBlockName(GLuint name, GLuint index, GLsizei s
 
 void bgl_program_upload_defaults(BglContext *ctx, BglProgram *p, VkDescriptorBufferInfo *out)
 {
+    /* Unchanged since the last upload in this command list: the same copy serves (it is referenced already). */
+    if (ctx->stamp && p->uploaded_stamp == ctx->stamp && p->uploaded_version == p->defaults_version) {
+        memcpy(out, p->uploaded, sizeof(p->uploaded));
+        return;
+    }
     for (int st = 0; st < BGL_MAX_STAGES; ++st) {
         out[st].buffer = VK_NULL_HANDLE;
         if (!p->defaults[st]) continue;
@@ -1524,6 +1554,9 @@ void bgl_program_upload_defaults(BglContext *ctx, BglProgram *p, VkDescriptorBuf
         out[st].offset = offset;
         out[st].range = p->default_size[st];
     }
+    memcpy(p->uploaded, out, sizeof(p->uploaded));
+    p->uploaded_stamp = ctx->stamp;
+    p->uploaded_version = p->defaults_version;
 }
 
 /* ---- Shader storage blocks ---- */

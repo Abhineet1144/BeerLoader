@@ -300,7 +300,7 @@ int bgl_texture_alloc(BglContext *ctx, BglTexture *texture, const BglFormat *for
         if (count) {
             bgl_image_init(ctx, old);
             bgl_image_init(ctx, texture->image);
-            bgl_transfer_begin(ctx);
+            bgl_transfer(ctx, old, texture->image, 0, 0);
             g_bgl.device->vk.CmdCopyImage(ctx->cmd->command_buffer, old->image->image, VK_IMAGE_LAYOUT_GENERAL,
                                           texture->image->image->image, VK_IMAGE_LAYOUT_GENERAL, count, regions);
             bgl_ref(ctx, old);
@@ -465,7 +465,9 @@ static void upload(BglContext *ctx, BglTexture *texture, GLint level, GLint x, G
         BglBuffer *buffer = ctx->pixel_unpack;
         if (!buffer->storage) return;
         if (bgl_res_busy(ctx, buffer->storage)) { bgl_flush(ctx, 1); bgl_wait_serial(buffer->storage->use_serial); }
-        base = (const uint8_t *)buffer->storage->buffer->cpu + (uintptr_t)pixels;
+        base = bgl_buffer_cpu(ctx, buffer);
+        if (!base) return;
+        base += (uintptr_t)pixels;
     }
     if (!base) return;
     uint32_t components = 0;
@@ -499,7 +501,7 @@ static void upload(BglContext *ctx, BglTexture *texture, GLint level, GLint x, G
             }
         }
     bgl_image_init(ctx, texture->image);
-    bgl_transfer_begin(ctx);
+    bgl_transfer(ctx, NULL, texture->image, 0, 0);   /* the staging slice is host-written */
     const int is3d = texture->target == GL_TEXTURE_3D;
     VkImageAspectFlags aspect = texture->format->aspect;
     if (aspect == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
@@ -682,7 +684,7 @@ void BGL_MS bgl_glGenerateMipmap(GLenum target)
     }
     const VkImageAspectFlags aspect = depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
     bgl_image_init(ctx, texture->image);
-    bgl_transfer_begin(ctx);
+    bgl_transfer(ctx, texture->image, texture->image, 0, 0);   /* reads what may have just been rendered */
     const int is3d = texture->target == GL_TEXTURE_3D;
     const uint32_t layers = is3d ? 1 : texture->depth;
     for (uint32_t level = base + 1; level <= top; ++level) {
@@ -696,13 +698,13 @@ void BGL_MS bgl_glGenerateMipmap(GLenum target)
                                            (int32_t)level_size(texture->height, (GLint)level),
                                            is3d ? (int32_t)level_size(texture->depth, (GLint)level) : 1 } },
         };
+        if (level > base + 1) bgl_barrier(ctx);   /* the previous level's blit is this one's source */
         g_bgl.device->vk.CmdBlitImage(ctx->cmd->command_buffer, texture->image->image->image, VK_IMAGE_LAYOUT_GENERAL,
                                       texture->image->image->image, VK_IMAGE_LAYOUT_GENERAL, 1, &blit,
                                       depth ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
-        bgl_barrier(ctx);
         texture->defined |= 1u << level;
     }
-    ctx->barrier_pending = 1;
+    bgl_wrote(ctx, texture->image);
     bgl_ref(ctx, texture->image);
 }
 
@@ -1159,7 +1161,7 @@ static void clear_tex(BglContext *ctx, BglTexture *texture, GLint level, GLint x
     }
     const uint32_t lw = level_size(texture->width, level), lh = level_size(texture->height, level);
     bgl_image_init(ctx, texture->image);
-    bgl_transfer_begin(ctx);
+    bgl_transfer(ctx, NULL, texture->image, 0, 0);
     if (x == 0 && y == 0 && z == 0 && (uint32_t)w >= lw && (uint32_t)h >= lh) {
         g_bgl.device->vk.CmdClearColorImage(ctx->cmd->command_buffer, texture->image->image->image,
                                             VK_IMAGE_LAYOUT_GENERAL, &color, 1, &range);
@@ -1204,7 +1206,7 @@ void BGL_MS bgl_glCopyImageSubData(GLuint src_name, GLenum src_target, GLint src
     if (!src || !dst || !src->image || !dst->image || w <= 0 || h <= 0 || d <= 0) { bgl_set_error(ctx, GL_INVALID_VALUE); return; }
     bgl_image_init(ctx, src->image);
     bgl_image_init(ctx, dst->image);
-    bgl_transfer_begin(ctx);
+    bgl_transfer(ctx, src->image, dst->image, 0, 0);
     const int s3 = src->target == GL_TEXTURE_3D, d3 = dst->target == GL_TEXTURE_3D;
     const VkImageCopy region = {
         .srcSubresource = { src->format->aspect,

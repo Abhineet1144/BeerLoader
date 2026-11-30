@@ -82,6 +82,9 @@ typedef struct {
     int demote_to_helper;
     int native_16bit;          /* shaderFloat16, shaderInt16 and 16-bit storage buffer access */
     int buffer_int64_atomics;  /* shaderInt64 + shaderBufferInt64Atomics */
+    int as_update_after_bind;  /* descriptorBindingAccelerationStructureUpdateAfterBind (heap-mirror TLAS array) */
+    uint32_t as_update_after_bind_max;   /* maxDescriptorSetUpdateAfterBindAccelerationStructures */
+    uint32_t uab_storage_buffers_max;    /* min of the set and per-stage update-after-bind storage-buffer limits */
     int shared_int64_atomics;  /* shaderInt64 + shaderSharedInt64Atomics */
     int descriptor_buffer;     /* VK_EXT_descriptor_buffer + VK_EXT_mutable_descriptor_type (descriptor heaps) */
     int null_descriptor;       /* robustness2 nullDescriptor */

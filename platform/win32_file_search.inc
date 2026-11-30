@@ -50,7 +50,11 @@ static size_t beer_utf16_to_utf8(const u16 *src, char *dst, size_t cap)
     return n;
 }
 
-static int beer_find_fill(BeerFindState *st, const char *name, void *out)
+/* WIN32_FIND_DATAA (320 bytes) or WIN32_FIND_DATAW (592 bytes), chosen by the API being called, not by
+ * the call that opened the handle: Windows find handles are neither ANSI nor wide, and a program may
+ * open with FindFirstFileW and continue with FindNextFileA (FH6). Filling the wide layout into the
+ * ANSI buffer overran the caller's stack. */
+static int beer_find_fill(BeerFindState *st, const char *name, void *out, int wide)
 {
     char full[PATH_MAX + 300];
     snprintf(full, sizeof(full), "%s/%s", st->host_dir, name);
@@ -59,7 +63,7 @@ static int beer_find_fill(BeerFindState *st, const char *name, void *out)
     u32 attr = S_ISDIR(sb.st_mode) ? 0x10u : 0x80u;
     if (!(sb.st_mode & 0222)) attr |= 0x1u;
     u8 *o = out;
-    memset(o, 0, st->wide ? 592 : 320);
+    memset(o, 0, wide ? 592 : 320);
     memcpy(o, &attr, 4);
     u64 created = beer_unix_to_filetime(sb.st_ctim.tv_sec, sb.st_ctim.tv_nsec);
     u64 accessed = beer_unix_to_filetime(sb.st_atim.tv_sec, sb.st_atim.tv_nsec);
@@ -68,12 +72,12 @@ static int beer_find_fill(BeerFindState *st, const char *name, void *out)
     u32 size_high = S_ISDIR(sb.st_mode) ? 0 : (u32)((u64)sb.st_size >> 32);
     u32 size_low = S_ISDIR(sb.st_mode) ? 0 : (u32)((u64)sb.st_size & 0xffffffffu);
     memcpy(o + 28, &size_high, 4); memcpy(o + 32, &size_low, 4);
-    if (st->wide) beer_utf8_to_utf16(name, (u16 *)(o + 44), 260);
+    if (wide) beer_utf8_to_utf16(name, (u16 *)(o + 44), 260);
     else { strncpy((char *)(o + 44), name, 259); }
     return 1;
 }
 
-static int beer_find_next_entry(BeerFindState *st, void *out)
+static int beer_find_next_entry(BeerFindState *st, void *out, int wide)
 {
     for (;;) {
         const char *name;
@@ -90,7 +94,7 @@ static int beer_find_next_entry(BeerFindState *st, void *out)
         const char *pat = st->pattern;
         int all = !*pat || !strcmp(pat, "*") || !strcmp(pat, "*.*");
         if (!all && fnmatch(pat, name, FNM_CASEFOLD) != 0) continue;
-        return beer_find_fill(st, name, out);
+        return beer_find_fill(st, name, out, wide);
     }
 }
 
@@ -115,7 +119,7 @@ static u64 beer_find_first(const char *win_path, void *out, int wide)
     size_t hl = strlen(st->host_dir);
     while (hl > 1 && st->host_dir[hl - 1] == '/') st->host_dir[--hl] = 0;
     snprintf(st->pattern, sizeof(st->pattern), "%s", slash ? slash + 1 : win_path);
-    if (!beer_find_next_entry(st, out)) {
+    if (!beer_find_next_entry(st, out, wide)) {
         closedir(dir); free(st);
         g_last_error = 2;                                  /* ERROR_FILE_NOT_FOUND */
         return INVALID_HANDLE_VALUE64;
@@ -146,13 +150,15 @@ static u64 __attribute__((ms_abi)) beer_FindFirstFileExA(const char *name, u32 l
     (void)level; (void)op; (void)filter; (void)flags;
     return beer_FindFirstFileA(name, data);
 }
-static u64 __attribute__((ms_abi)) beer_FindNextFile(u64 handle, void *data)
+static u64 beer_find_next(u64 handle, void *data, int wide)
 {
     BeerFindState *st = (BeerFindState *)(uintptr_t)handle;
     if (!st || handle == INVALID_HANDLE_VALUE64 || st->magic != BEER_FIND_MAGIC || !data) { g_last_error = 6; return 0; }
-    if (!beer_find_next_entry(st, data)) { g_last_error = 18; return 0; }   /* ERROR_NO_MORE_FILES */
+    if (!beer_find_next_entry(st, data, wide)) { g_last_error = 18; return 0; }   /* ERROR_NO_MORE_FILES */
     return 1;
 }
+static u64 __attribute__((ms_abi)) beer_FindNextFileW(u64 handle, void *data) { return beer_find_next(handle, data, 1); }
+static u64 __attribute__((ms_abi)) beer_FindNextFileA(u64 handle, void *data) { return beer_find_next(handle, data, 0); }
 static u64 __attribute__((ms_abi)) beer_FindClose(u64 handle)
 {
     BeerFindState *st = (BeerFindState *)(uintptr_t)handle;
@@ -268,12 +274,25 @@ static u64 __attribute__((ms_abi)) beer_GetVolumeInformationW(const u16 *root, u
     return 1;
 }
 
+static const char beer_computer_name[] = "BEER-PC";
+
 static u64 __attribute__((ms_abi)) beer_GetComputerNameW(u16 *buffer, u32 *size)
 {
-    static const char name[] = "BEER-PC";
-    const u32 len = sizeof(name) - 1;
+    const u32 len = sizeof(beer_computer_name) - 1;
     if (!size) { g_last_error = 87; return 0; }
     if (!buffer || *size <= len) { *size = len + 1; g_last_error = 111; return 0; }
+    for (u32 i = 0; i <= len; ++i) buffer[i] = (u8)beer_computer_name[i];
+    *size = len;
+    return 1;
+}
+
+static u64 __attribute__((ms_abi)) beer_GetComputerNameExW(u32 format, u16 *buffer, u32 *size)
+{
+    if (!size || format > 7 || (!buffer && *size)) { g_last_error = 87; return 0; }
+    /* No separate domain or cluster name is assigned to the guest. */
+    const char *name = (format & 3) == 2 ? "" : beer_computer_name;
+    const u32 len = (u32)strlen(name);
+    if (!buffer || *size <= len) { *size = len + 1; g_last_error = 234; return 0; }
     for (u32 i = 0; i <= len; ++i) buffer[i] = (u8)name[i];
     *size = len;
     return 1;
@@ -464,6 +483,8 @@ static u64 __attribute__((ms_abi)) beer_NtWriteFile(u64 h, u64 event, void *apc,
 
 static u64 __attribute__((ms_abi)) beer_NtClose(u64 h)
 {
+    u32 directory_status = beer_object_directory_close(h);
+    if (directory_status != UINT32_MAX) return directory_status;
     if (fh_get(h) < 0) return impl_CloseHandle(h) ? 0 : 0xC0000008u;
     return impl_CloseHandle(h) ? 0 : 0xC0000008u;
 }
@@ -497,6 +518,29 @@ static u64 __attribute__((ms_abi)) beer_NtQueryInformationFile(u64 h, void *iosb
     if (fd < 0) return 0xC0000008u;
     struct stat st;
     if (fstat(fd, &st) != 0) return 0xC0000001u;
+    if (klass == 4) {                                       /* FileBasicInformation */
+        struct {
+            u64 creation, access, write, change;
+            u32 attributes, padding;
+        } basic = {0};
+        if (length < sizeof(basic)) return 0xC0000004u;      /* STATUS_INFO_LENGTH_MISMATCH */
+        if (!info) return 0xC0000005u;                       /* STATUS_ACCESS_VIOLATION */
+        basic.change = beer_unix_to_filetime(st.st_ctim.tv_sec, st.st_ctim.tv_nsec);
+        basic.creation = basic.change;                     /* fallback for filesystems without birth time */
+#ifdef STATX_BTIME
+        struct statx sx;
+        if (statx(fd, "", AT_EMPTY_PATH, STATX_BTIME, &sx) == 0 && (sx.stx_mask & STATX_BTIME))
+            basic.creation = beer_unix_to_filetime(sx.stx_btime.tv_sec, sx.stx_btime.tv_nsec);
+#endif
+        basic.access = beer_unix_to_filetime(st.st_atim.tv_sec, st.st_atim.tv_nsec);
+        basic.write = beer_unix_to_filetime(st.st_mtim.tv_sec, st.st_mtim.tv_nsec);
+        if (S_ISDIR(st.st_mode)) basic.attributes = 0x10u;   /* FILE_ATTRIBUTE_DIRECTORY */
+        else if (!(st.st_mode & 0222)) basic.attributes = 1u;
+        else basic.attributes = 0x80u;                     /* FILE_ATTRIBUTE_NORMAL */
+        memcpy(info, &basic, sizeof(basic));
+        nt_set_iosb(iosb, 0, sizeof(basic));
+        return 0;
+    }
     if (klass == 5 && length >= 24) {                       /* FileStandardInformation */
         memset(info, 0, 24);
         *(s64 *)(info + 0) = (s64)((st.st_size + 4095) & ~(off_t)4095);

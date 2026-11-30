@@ -695,10 +695,27 @@ int beer_vulkan_context_initialize(void)
     void *feature_chain = NULL;
     if (g_context.ray_tracing) {
         const VkBool32 traversal = rt_query_features.rayQuery;
+        /* Update-after-bind TLAS descriptors: the bindless heap mirror's acceleration-structure array (SM 6.6
+         * ResourceDescriptorHeap TLAS reads in DXR libraries). */
+        const VkBool32 as_uab = rt_as_features.descriptorBindingAccelerationStructureUpdateAfterBind;
         rt_as_features = (VkPhysicalDeviceAccelerationStructureFeaturesKHR){
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR,
-            .accelerationStructure = VK_TRUE
+            .accelerationStructure = VK_TRUE,
+            .descriptorBindingAccelerationStructureUpdateAfterBind = as_uab
         };
+        g_context.modern.as_update_after_bind = as_uab ? 1 : 0;
+        if (as_uab) {
+            PFN_vkGetPhysicalDeviceProperties2 properties2_fn = (PFN_vkGetPhysicalDeviceProperties2)
+                g_context.GetInstanceProcAddr(g_context.instance, "vkGetPhysicalDeviceProperties2");
+            VkPhysicalDeviceAccelerationStructurePropertiesKHR as_props = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR
+            };
+            VkPhysicalDeviceProperties2 props2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                                                   .pNext = &as_props };
+            if (properties2_fn) properties2_fn(g_context.physical_device, &props2);
+            g_context.modern.as_update_after_bind_max = as_props.maxDescriptorSetUpdateAfterBindAccelerationStructures;
+            if (!g_context.modern.as_update_after_bind_max) g_context.modern.as_update_after_bind = 0;
+        }
         rt_pipeline_features = (VkPhysicalDeviceRayTracingPipelineFeaturesKHR){
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR,
             .pNext = &rt_as_features,
@@ -889,6 +906,18 @@ int beer_vulkan_context_initialize(void)
             v12_enabled.descriptorBindingStorageImageUpdateAfterBind &&
             v12_enabled.descriptorBindingStorageBufferUpdateAfterBind;
         g_context.modern.scalar_block_layout = v12_enabled.scalarBlockLayout;
+        {   /* the heap mirror's storage-buffer array (bd12_mirror.c binding 7) is sized within these limits */
+            PFN_vkGetPhysicalDeviceProperties2 properties2_fn = (PFN_vkGetPhysicalDeviceProperties2)
+                g_context.GetInstanceProcAddr(g_context.instance, "vkGetPhysicalDeviceProperties2");
+            VkPhysicalDeviceVulkan12Properties p12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES };
+            VkPhysicalDeviceProperties2 props2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &p12 };
+            if (properties2_fn) {
+                properties2_fn(g_context.physical_device, &props2);
+                const uint32_t a = p12.maxDescriptorSetUpdateAfterBindStorageBuffers,
+                               b = p12.maxPerStageDescriptorUpdateAfterBindStorageBuffers;
+                g_context.modern.uab_storage_buffers_max = a < b ? a : b;
+            }
+        }
         g_context.modern.host_query_reset = v12_enabled.hostQueryReset;
         g_context.modern.maintenance4 = v13_enabled.maintenance4;
         g_context.modern.demote_to_helper =

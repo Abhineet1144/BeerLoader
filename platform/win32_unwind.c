@@ -4,7 +4,7 @@
 #include <stdatomic.h>
 #include <string.h>
 
-#define BEER_FUNCTION_TABLE_CAPACITY 64u
+#define BEER_FUNCTION_TABLE_CAPACITY 1024u   /* JIT engines register one table per code range */
 #define BEER_FUNCTION_TABLE_FIXED 1u
 #define BEER_FUNCTION_TABLE_CALLBACK 2u
 
@@ -97,6 +97,52 @@ int beer_install_function_table_callback(uint64_t table_identifier,
         return 1;
     }
     return 0;
+}
+
+/* RtlAddGrowableFunctionTable: a table the caller keeps appending sorted entries to (up to its maximum), reported
+ * through RtlGrowFunctionTable; JIT engines (V8, CoreCLR) register their generated code this way. It is an ordinary
+ * fixed table whose entry count changes; the handle is the registration slot. */
+void *beer_add_growable_function_table(const BeerRuntimeFunction *table, uint32_t count, uint32_t maximum,
+                                       uint64_t range_base, uint64_t range_end)
+{
+    if (!table || !maximum || count > maximum || !range_base || range_end <= range_base) return NULL;
+    for (unsigned i = 0; i < BEER_FUNCTION_TABLE_CAPACITY; ++i) {
+        unsigned expected = 0;
+        if (!atomic_compare_exchange_strong_explicit(&dynamic_tables[i].kind, &expected,
+                                                      UINT32_MAX, memory_order_acq_rel,
+                                                      memory_order_relaxed))
+            continue;
+        dynamic_tables[i].table = table;
+        dynamic_tables[i].count = count;
+        dynamic_tables[i].base = range_base;
+        dynamic_tables[i].length = (uint32_t)(range_end - range_base > UINT32_MAX ? UINT32_MAX : range_end - range_base);
+        dynamic_tables[i].identifier = 0;
+        dynamic_tables[i].callback = NULL;
+        dynamic_tables[i].context = NULL;
+        atomic_store_explicit(&dynamic_tables[i].kind, BEER_FUNCTION_TABLE_FIXED, memory_order_release);
+        return &dynamic_tables[i];
+    }
+    return NULL;
+}
+
+static BeerDynamicFunctionTable *growable_slot(void *handle)
+{
+    BeerDynamicFunctionTable *slot = handle;
+    if (slot < dynamic_tables || slot >= dynamic_tables + BEER_FUNCTION_TABLE_CAPACITY) return NULL;
+    return slot;
+}
+
+void beer_grow_function_table(void *handle, uint32_t count)
+{
+    BeerDynamicFunctionTable *slot = growable_slot(handle);
+    if (slot && atomic_load_explicit(&slot->kind, memory_order_acquire) == BEER_FUNCTION_TABLE_FIXED)
+        __atomic_store_n(&slot->count, count, __ATOMIC_RELEASE);
+}
+
+void beer_delete_growable_function_table(void *handle)
+{
+    BeerDynamicFunctionTable *slot = growable_slot(handle);
+    if (slot) atomic_store_explicit(&slot->kind, 0, memory_order_release);
 }
 
 int beer_dynamic_function_table_covers(uint64_t address)
@@ -249,7 +295,7 @@ uint64_t beer_virtual_unwind_with_locations(uint32_t handler_type, uint64_t imag
     uint64_t prolog_offset = control_pc >= image_base &&
                             control_pc - image_base >= entry->begin_address
         ? control_pc - image_base - entry->begin_address : UINT64_MAX;
-    int in_prolog = prolog_offset <= first_info[1];
+    int in_prolog = prolog_offset < first_info[1];   /* offset == SizeOfProlog: the prolog is complete */
     /* The establisher frame is the frame's own stack pointer as the function
      * body sees it: the frame register minus its scaled offset when the
      * function has one, otherwise RSP at the unwind point, i.e. BEFORE the

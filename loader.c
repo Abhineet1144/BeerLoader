@@ -43,6 +43,7 @@
 #include <netinet/tcp.h>
 #include <spawn.h>
 #include <fnmatch.h>
+#include <cpuid.h>
 #include <netdb.h>
 #include <linux/futex.h>
 #include <arpa/inet.h>
@@ -55,6 +56,9 @@
 #include <sys/syscall.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
+#include <sys/ptrace.h>
+#include <sys/user.h>
+#include <stddef.h>
 #include <sys/resource.h>
 #include <linux/seccomp.h>
 #include <linux/filter.h>
@@ -243,6 +247,17 @@ static pthread_mutex_t g_tls_array_mtx = PTHREAD_MUTEX_INITIALIZER;
 #define SCN_READ  0x40000000
 #define SCN_WRITE 0x80000000
 
+/* The header copy is page-granular, as Windows and Wine map it: the whole first page of the file (within the file and
+ * the image), not just SizeOfHeaders bytes. PBZ.exe has SizeOfHeaders 0x400 while its section table ends at 0x408;
+ * copying 0x400 left the last section's Characteristics zero, so its entry-point section was mapped PROT_NONE. */
+static size_t pe_header_copy_size(u32 size_of_headers, u64 file_size, u64 image_size)
+{
+    u64 size = ((u64)size_of_headers + 0xfff) & ~(u64)0xfff;
+    if (size > file_size) size = file_size;
+    if (size > image_size) size = image_size;
+    return size > size_of_headers ? (size_t)size : (size_t)size_of_headers;
+}
+
 #define DIR_IMPORT   1
 #define DIR_RESOURCE 2
 #define DIR_RELOC    5
@@ -428,7 +443,8 @@ static volatile u64 g_executable_tls_fault_r12;
 static volatile u64 g_executable_tls_fault_r13;
 static volatile u64 g_executable_tls_fault_r14;
 static volatile u64 g_executable_tls_fault_r15;
-static volatile u64 g_executable_tls_fault_stack[8];
+static volatile u64 g_executable_tls_fault_stack[4096];  /* 32 KiB above the faulting RSP */
+static volatile long g_executable_tls_fault_stack_read;    /* bytes process_vm_readv returned (or -errno) */
 /* The entry target must survive calls into arbitrary executable TLS code.
  * Keeping it as an inline-asm register operand is incorrect: the asm contains
  * a hidden CALL, so a callback may legally overwrite whichever volatile
@@ -2068,7 +2084,9 @@ static __thread WIN_CS *g_dbg_cs_wait;   /* critical section this thread is bloc
 static CsBackend *_Atomic g_cs_backends[CS_BUCKETS];
 static CsBackend *g_cs_backend_free;
 static pthread_mutex_t g_cs_backend_lock = PTHREAD_MUTEX_INITIALIZER;
-static WIN_CS g_loader_critical_section;
+static WIN_CS g_loader_critical_section_storage;
+/* PEB->LoaderLock. Lives in ntdll's data once ntdll is built (setup_teb_peb), as ntdll!LdrpLoaderLock on Windows. */
+static WIN_CS *g_loader_critical_section = &g_loader_critical_section_storage;
 static int g_loader_critical_section_ready;   /* initialised with the PEB; DLLs loaded before run unlocked */
 
 static CsBackend g_fallback_cs;             /* shared by sections at impossible addresses */
@@ -2182,11 +2200,29 @@ impl_InitializeCriticalSectionAndSpinCount(WIN_CS *cs, u32 spin)
                 (u64)(uintptr_t)cs);
         return 1; /* TRUE */
     }
-    /* DebugInfo is optional; no host pointers occupy the public fields. */
+    /* No host pointers occupy the public fields. DebugInfo is never NULL on an initialized section: Windows 8+
+     * stores (PVOID)-1 when it allocates no debug block. Code tests it to tell an initialized section from zeroed
+     * memory; FH6's allocator only enters its bucket locks when DebugInfo != NULL, so a NULL here left every
+     * allocation unlocked and worker threads were handed the same blocks. */
     memset(cs, 0, sizeof(*cs));
+    cs->DebugInfo  = UINT64_MAX;
     cs->LockCount  = -1;
     cs->SpinCount  = spin;
-    cs_backend(cs);
+    /* Initialization makes a fresh, free section, as on Windows. Memory that held a section the guest freed without
+     * DeleteCriticalSection (heap reuse) still has that section's backend: reset it, or a section freed while held
+     * starts out locked, or with a stale owner that a new Enter on the same thread mistakes for recursion. */
+    CsBackend *b = cs_backend(cs);
+    if (b != &g_fallback_cs) {
+        atomic_store_explicit(&b->owner, 0, memory_order_relaxed);
+        b->recursion = 0;
+        b->owner_tid = 0;
+        b->owner_rip = 0;
+        int value = 1;
+        if (sem_getvalue(&b->lock, &value) == 0 && value != 1) {
+            sem_destroy(&b->lock);
+            sem_init(&b->lock, 0, 1);
+        }
+    }
     return 1; /* TRUE */
 }
 
@@ -2461,6 +2497,29 @@ impl_RtlDeleteFunctionTable(const BeerRuntimeFunction *table)
     return result;
 }
 
+/* RtlAddGrowableFunctionTable(DynamicTable *, FunctionTable, EntryCount, MaximumEntryCount, RangeBase, RangeEnd). */
+static u64 __attribute__((ms_abi))
+impl_RtlAddGrowableFunctionTable(void **handle, const BeerRuntimeFunction *table, u32 count, u32 maximum,
+                                 u64 range_base, u64 range_end)
+{
+    if (!handle) return 0xC000000Du;                                   /* STATUS_INVALID_PARAMETER */
+    *handle = beer_add_growable_function_table(table, count, maximum, range_base, range_end);
+    if (getenv("BEER_EXCEPTION_DIAGNOSTICS"))
+        fprintf(stderr, "[UNWIND] RtlAddGrowableFunctionTable(%p, %u/%u, 0x%llx-0x%llx) -> %p\n", (const void *)table,
+                count, maximum, (unsigned long long)range_base, (unsigned long long)range_end, *handle);
+    return *handle ? 0 : 0xC0000017u;                                  /* STATUS_NO_MEMORY */
+}
+static u64 __attribute__((ms_abi)) impl_RtlGrowFunctionTable(void *handle, u32 count)
+{
+    beer_grow_function_table(handle, count);
+    return 0;
+}
+static u64 __attribute__((ms_abi)) impl_RtlDeleteGrowableFunctionTable(void *handle)
+{
+    beer_delete_growable_function_table(handle);
+    return 0;
+}
+
 static u64 __attribute__((ms_abi))
 impl_RtlInstallFunctionTableCallback(u64 identifier, u64 base, u32 length,
                                      BeerFunctionTableCallback callback,
@@ -2628,6 +2687,8 @@ static const char g_saved_games[] = "C:\\Users\\Player\\Saved Games";
 static const char g_roaming_appdata[] = "C:\\Users\\Player\\AppData\\Roaming";
 static const char g_local_appdata[] = "C:\\Users\\Player\\AppData\\Local";
 static const char g_program_data[] = "C:\\ProgramData";
+static const char g_public_profile[] = "C:\\Users\\Public";
+static const char g_public_documents[] = "C:\\Users\\Public\\Documents";
 
 static int mkdir_tree(const char *path)
 {
@@ -3258,6 +3319,21 @@ static int build_guest_dll_path(const char *name, char *out, size_t out_size)
 #define FAKE_PE_NTDLL_PRIVATE_RVA (FAKE_PE_SIZE - 0x2000u)
 #define FAKE_PE_KI_BODY_RVA       FAKE_PE_NTDLL_PRIVATE_RVA
 #define FAKE_PE_WOW64_PREPARE_RVA (FAKE_PE_NTDLL_PRIVATE_RVA + 0x40u)
+#define FAKE_PE_NTDLL_INIT_RETURN_RVA (FAKE_PE_NTDLL_PRIVATE_RVA + 0x200u)   /* see beer_call_init_routine */
+/* ntdll's data: the page below the private page, made read-write. PEB->FastPebLock points at an RTL_CRITICAL_SECTION
+ * here, as at ntdll!FastPebLock on Windows: protection code (Phantom Blade Zero) finds ntdll by rounding that pointer
+ * down and walking back to the "MZ"; it was NULL, its ntdll lookup came back 0 and a later TLS callback dereferenced
+ * it. It must not be the spare last page: FH6's protector hooks KiUserExceptionDispatcher with a two-page
+ * NtProtectVirtualMemory (RWX, then back to the old RX) starting at the private page, which left the loader lock
+ * here read-only and the first EnterCriticalSection on it faulted. Export stubs stop below this page. */
+#define FAKE_PE_NTDLL_DATA_RVA         (FAKE_PE_SIZE - 0x3000u)
+#define FAKE_PE_NTDLL_FAST_PEB_LOCK_RVA (FAKE_PE_NTDLL_DATA_RVA + 0x100u)
+#define FAKE_PE_NTDLL_TLS_BITMAP_RVA    (FAKE_PE_NTDLL_DATA_RVA + 0x200u)   /* RTL_BITMAP (+ expansion at +0x10) */
+#define FAKE_PE_NTDLL_PEB_LDR_RVA       (FAKE_PE_NTDLL_DATA_RVA + 0x300u)   /* PEB_LDR_DATA (0x58) */
+#define FAKE_PE_NTDLL_LOADER_LOCK_RVA   (FAKE_PE_NTDLL_DATA_RVA + 0x380u)   /* RTL_CRITICAL_SECTION */
+static u64 g_ntdll_fast_peb_lock;   /* address once ntdll is built */
+extern char beer_call_init_routine_return[];   /* label inside beer_call_init_routine */
+u64 g_init_routine_ntdll_return;               /* ntdll stub address (0 until ntdll is built); read by the asm */
 
 /* Runtimes and protectors read these handles as real HMODULEs (MZ header, e_lfanew, export
  * directory). Back each emulated system-module handle with a minimal valid PE image. */
@@ -3558,7 +3634,15 @@ static u64 dll_name_to_handle_in(const char *lname, int create_fallback, int sys
         u64 fake_h = 0;
         for (u64 slot = (u64)g_fake_dll_count; slot < 512 && !fake_h; ++slot)
             fake_h = fake_pe_header_init(0xF0000000ULL + slot * FAKE_PE_SIZE, lname);
-        if (!fake_h) return 0;
+        /* The preferred range can be taken by the time a module is first needed: games that reserve much low memory
+         * (PBZ with a warm shader cache) had all of it in use when they delay-loaded xinput1_4.dll, the load failed
+         * and the game terminated. Any free slot below 4 GiB keeps the handle 32-bit compatible. */
+        for (u64 at = 0xEFFC0000ULL; !fake_h && at >= 0x10000000ULL; at -= FAKE_PE_SIZE)
+            fake_h = fake_pe_header_init(at, lname);
+        if (!fake_h) {
+            fprintf(stderr, "[PE] compatibility module %s: no free address below 4 GiB\n", lname);
+            return 0;
+        }
         strncpy(g_fake_dll_cache[g_fake_dll_count].name, lname, 63);
         g_fake_dll_cache[g_fake_dll_count].handle = fake_h;
         g_fake_dll_count++;
@@ -4623,7 +4707,8 @@ impl_RtlDestroyHeap(u64 heap)
  * semantics, and a populated MEMORY_BASIC_INFORMATION result. */
 static void *beer_alloc_with_sections(void *addr, u64 size, u32 type, u32 protect)
 {
-    if (addr && (type & (BEER_MEM_RESERVE | BEER_MEM_COMMIT)) == BEER_MEM_COMMIT) {
+    if (addr && !(type & BEER_MEM_WRITE_WATCH) &&
+        (type & (BEER_MEM_RESERVE | BEER_MEM_COMMIT)) == BEER_MEM_COMMIT) {
         int result = beer_nt_section_commit(addr, (size_t)size, protect);
         if (result < 0) return NULL;
         if (result > 0) {
@@ -4681,7 +4766,8 @@ impl_NtAllocateVirtualMemory(u64 process, void **base, u64 zero_bits,
     if (process != UINT64_MAX) return 0xC0000008u; /* INVALID_HANDLE */
     if (!base || !size || !*size) return 0xC000000Du;
     if (zero_bits) return 0xC00000BBu; /* address constraints not implemented */
-    if (!type || (type & ~(BEER_MEM_RESERVE | BEER_MEM_COMMIT))) return 0xC000000Du;
+    if (!type || (type & ~(BEER_MEM_RESERVE | BEER_MEM_COMMIT | BEER_MEM_WRITE_WATCH)))
+        return 0xC000000Du;
     u64 page = (u64)sysconf(_SC_PAGESIZE);
     u64 address = (u64)(uintptr_t)*base;
     u64 alignment = (type & BEER_MEM_RESERVE) ? 65536 : page;
@@ -4692,10 +4778,56 @@ impl_NtAllocateVirtualMemory(u64 process, void **base, u64 zero_bits,
     u64 length = (*size + prefix + page - 1) & ~(page - 1);
     void *result = beer_alloc_with_sections((void *)(uintptr_t)start, length, type, protect);
     if (!result) return errno == EEXIST ? 0xC0000018u :
-                        errno == EINVAL ? 0xC000000Du : 0xC0000017u;
+                        errno == EINVAL ? 0xC000000Du :
+                        errno == ENOTSUP ? 0xC00000BBu : 0xC0000017u;
     *base = result;
     *size = length;
     return 0;
+}
+
+static u64 beer_nt_probe_for_write(const void *address, u64 size, u32 alignment);
+
+static u64 __attribute__((ms_abi))
+impl_NtGetWriteWatch(u64 process, u32 flags, void *base, u64 size, void **pages,
+                     size_t *count, u32 *granularity)
+{
+    if (process != UINT64_MAX) return 0xC0000008u;
+    if (flags & ~1u) return 0xC000000Du;
+    u64 status = beer_nt_probe_for_write(count, sizeof(*count), _Alignof(size_t));
+    if (!status) status = beer_nt_probe_for_write(granularity, sizeof(*granularity), _Alignof(u32));
+    if (status) return status;
+    if (!pages || !*count || *count > SIZE_MAX / sizeof(*pages)) return 0xC000000Du;
+    status = beer_nt_probe_for_write(pages, *count * sizeof(*pages), _Alignof(void *));
+    if (status) return status;
+    int error = beer_virtual_write_watch(base, size, flags & 1, pages, count, granularity);
+    return !error ? 0 : error == ENOTSUP ? 0xC00000BBu :
+                        error == EINVAL ? 0xC000000Du : 0xC0000001u;
+}
+
+static u64 __attribute__((ms_abi)) impl_NtResetWriteWatch(u64 process, void *base, u64 size)
+{
+    if (process != UINT64_MAX) return 0xC0000008u;
+    int error = beer_virtual_write_watch(base, size, 1, NULL, NULL, NULL);
+    return !error ? 0 : error == ENOTSUP ? 0xC00000BBu :
+                        error == EINVAL ? 0xC000000Du : 0xC0000001u;
+}
+
+static u64 __attribute__((ms_abi))
+impl_GetWriteWatch(u32 flags, void *base, u64 size, void **pages, size_t *count, u32 *granularity)
+{
+    u64 status = impl_NtGetWriteWatch(UINT64_MAX, flags, base, size, pages, count, granularity);
+    if (!status) return 0;
+    g_last_error = status == 0xC00000BBu ? 50 :
+        status == 0xC0000005u ? 998 : status == 0xC000000Du ? 87 : 31;
+    return UINT32_MAX;
+}
+
+static u64 __attribute__((ms_abi)) impl_ResetWriteWatch(void *base, u64 size)
+{
+    u64 status = impl_NtResetWriteWatch(UINT64_MAX, base, size);
+    if (!status) return 0;
+    g_last_error = status == 0xC00000BBu ? 50 : status == 0xC000000Du ? 87 : 31;
+    return UINT32_MAX;
 }
 
 static u64 __attribute__((ms_abi))
@@ -4861,9 +4993,22 @@ impl_QueryPerformanceCounter(u64 *out)
 /* 10 MHz like Windows 10+ (and KUSER_SHARED_DATA.QpcFrequency). At 1 GHz,
  * engines that convert with `counter * 10000000 / frequency` overflow 64 bits
  * after about 30 minutes of host uptime. */
+static const u64 beer_qpc_frequency = 10000000ULL;
 static u64 __attribute__((ms_abi))
 impl_QueryPerformanceFrequency(u64 *out)
-    { if (out) *out = 10000000ULL; return 1; }
+    { if (out) *out = beer_qpc_frequency; return 1; }
+
+static u64 __attribute__((ms_abi))
+impl_NtQueryPerformanceCounter(u64 *counter, u64 *frequency)
+{
+    u64 status = beer_nt_probe_for_write(counter, sizeof(*counter), _Alignof(u64));
+    if (!status && frequency)
+        status = beer_nt_probe_for_write(frequency, sizeof(*frequency), _Alignof(u64));
+    if (status) return status;
+    impl_QueryPerformanceCounter(counter);
+    if (frequency) *frequency = beer_qpc_frequency;
+    return 0;
+}
 
 /* ---- Error ---- */
 static u64 __attribute__((ms_abi)) impl_GetLastError(void)  { return g_last_error; }
@@ -5400,6 +5545,7 @@ static u64 __attribute__((ms_abi))
 impl_LoadLibraryA(const char *name)
 {
     if (!name) { g_last_error = 126; return 0; }
+    if (!name[0]) { g_last_error = 126; return 0; }     /* an empty module name fails (ERROR_MOD_NOT_FOUND) */
     char lname[64];
     lowercase_dll_basename(name, lname, sizeof(lname));
     if (beer_native_dll_unsupported(lname)) { g_last_error = 126; return 0; }
@@ -5490,6 +5636,7 @@ static u64 __attribute__((ms_abi))
 impl_LoadLibraryW(const u16 *name)
 {
     if (!name) { g_last_error = 126; return 0; }
+    if (!name[0]) { g_last_error = 126; return 0; }     /* an empty module name fails (ERROR_MOD_NOT_FOUND) */
     char narrow[PATH_MAX]; size_t i;
     for (i = 0; i + 1 < sizeof(narrow) && name[i]; ++i)
         narrow[i] = (char)(name[i] & 0x7f);
@@ -5741,6 +5888,16 @@ static u64 __attribute__((ms_abi)) impl_GetVersionExA(u8 *info)
     memcpy(info, fields, sizeof(fields));
     if (size == 156) info[154] = 1;   /* wProductType: workstation */
     g_last_error = 0;
+    return 1;
+}
+static u64 __attribute__((ms_abi)) impl_GetProductInfo(u32 major, u32 minor, u32 sp_major,
+                                                   u32 sp_minor, u32 *product)
+{
+    (void)sp_major;
+    (void)sp_minor;
+    if (!product || major < 6) return 0;
+    /* Beer presents Windows 10 Pro. Vista used Business for the same tier. */
+    *product = major == 6 && minor == 0 ? 0x06 : 0x30;
     return 1;
 }
 static u64 __attribute__((ms_abi)) impl_VerSetConditionMask(u64 mask, u32 type, u8 condition)
@@ -6168,6 +6325,54 @@ impl_ConvertLengthToIpv4Mask(u32 length, u32 *mask)
     return 0;
 }
 
+/* SendARP serves completed Ethernet entries from the host neighbor cache.
+ * Cache misses are not actively probed by the Linux backend. */
+static u64 __attribute__((ms_abi))
+impl_SendARP(u32 destination, u32 source, void *mac, u32 *length)
+{
+    if (!mac || !length) return 87;
+    const u32 capacity = *length;
+    *length = 0;
+    if (capacity < 6) return 111;  /* ERROR_BUFFER_OVERFLOW */
+    char source_if[IF_NAMESIZE] = {0};
+    if (source) {
+        struct ifaddrs *list;
+        if (getifaddrs(&list) != 0) return 31;
+        for (const struct ifaddrs *a = list; a; a = a->ifa_next) {
+            if (a->ifa_addr && a->ifa_addr->sa_family == AF_INET &&
+                ((const struct sockaddr_in *)a->ifa_addr)->sin_addr.s_addr == source) {
+                snprintf(source_if, sizeof(source_if), "%s", a->ifa_name);
+                break;
+            }
+        }
+        freeifaddrs(list);
+        if (!source_if[0]) return 1168; /* ERROR_NOT_FOUND */
+    }
+    FILE *arp = fopen("/proc/net/arp", "r");
+    if (!arp) return 50;
+    char line[256];
+    u32 status = 67; /* ERROR_BAD_NET_NAME */
+    while (fgets(line, sizeof(line), arp)) {
+        char ip[16], address[18], device[IF_NAMESIZE];
+        unsigned type, flags;
+        struct in_addr parsed;
+        u8 bytes[6];
+        if (sscanf(line, "%15s %x %x %17s %*s %15s", ip, &type, &flags, address, device) != 5 ||
+            type != 1 || !(flags & 2) || (source_if[0] && strcmp(source_if, device)) ||
+            inet_pton(AF_INET, ip, &parsed) != 1 || parsed.s_addr != destination ||
+            strlen(address) != 17 ||
+            sscanf(address, "%2hhx:%2hhx:%2hhx:%2hhx:%2hhx:%2hhx",
+                   bytes, bytes + 1, bytes + 2, bytes + 3, bytes + 4, bytes + 5) != 6)
+            continue;
+        memcpy(mac, bytes, sizeof(bytes));
+        *length = sizeof(bytes);
+        status = 0;
+        break;
+    }
+    fclose(arp);
+    return status;
+}
+
 /* GetUnicastIpAddressTable(family, table): MIB_UNICASTIPADDRESS_TABLE (NumEntries, then 80-byte rows at offset 8),
  * one row per host address (getifaddrs). Row: SOCKADDR_INET (Windows family numbers: AF_INET 2, AF_INET6 23),
  * InterfaceLuid @32, InterfaceIndex @40, origins, lifetimes, OnLinkPrefixLength @60, DadState @64 (preferred),
@@ -6418,6 +6623,46 @@ impl_RegQueryValueExW(u64 key, const u16 *name, u32 *reserved, u32 *type,
 static u64 __attribute__((ms_abi)) impl_RegCloseKey(u64 key)
 {
     return reg_close(key);
+}
+
+typedef struct {
+    u32 dock_info;
+    u16 guid[39];
+    u16 name[80];
+} BeerHwProfileInfoW;
+
+_Static_assert(sizeof(BeerHwProfileInfoW) == 244, "HW_PROFILE_INFOW ABI");
+
+static u64 __attribute__((ms_abi)) impl_GetCurrentHwProfileW(BeerHwProfileInfoW *output)
+{
+    static const char config[] = "SYSTEM\\CurrentControlSet\\Control\\IDConfigDB";
+    const u64 hklm = 0x80000002u;
+    if (!output) { g_last_error = 87; return 0; }
+    u32 current = 0, bytes = sizeof(current);
+    u64 status = reg_get_value(hklm, config, "CurrentConfig", 0x10, NULL, &current, &bytes, 0);
+    if (status) { g_last_error = (u32)status; return 0; }
+    if (bytes != sizeof(current)) { g_last_error = 13; return 0; }
+
+    char profile_key[96];
+    snprintf(profile_key, sizeof(profile_key), "%s\\Hardware Profiles\\%04u", config, current);
+    BeerHwProfileInfoW profile = {0};
+    bytes = sizeof(profile.guid);
+    status = reg_get_value(hklm, profile_key, "HwProfileGuid", 0x2, NULL, profile.guid, &bytes, 1);
+    if (!status && (bytes != sizeof(profile.guid) || profile.guid[0] != '{' ||
+                    profile.guid[37] != '}' || profile.guid[38])) status = 13;
+    if (!status) {
+        bytes = sizeof(profile.name);
+        status = reg_get_value(hklm, profile_key, "FriendlyName", 0x2, NULL, profile.name, &bytes, 1);
+        if (!status && (bytes < sizeof(u16) || bytes % sizeof(u16) ||
+                        profile.name[bytes / sizeof(u16) - 1])) status = 13;
+    }
+    if (status) { g_last_error = (u32)status; return 0; }
+
+    bytes = sizeof(profile.dock_info);
+    status = reg_get_value(hklm, profile_key, "DockState", 0x10, NULL, &profile.dock_info, &bytes, 0);
+    if (status || bytes != sizeof(profile.dock_info)) profile.dock_info = 3; /* DOCKINFO_UNKNOWN */
+    *output = profile;
+    return 1;
 }
 
 /* ---- WINMM wave output --------------------------------------------------
@@ -7679,12 +7924,13 @@ impl_SteamInternal_CreateInterface(const char *version)
     /* So do the services a single-player session never uses but steam_api checks for at init (Steam_IsKnownInterface;
      * one missing one fails SteamAPI_Init: Pratfall's Facepunch.Steamworks): inventory (no items), HTTP (invalid request
      * handle), music and music remote (not enabled), parental settings (lock off), Remote Play (no sessions),
-     * screenshots, timeline, video, and the game-server pair. */
+     * screenshots, timeline, video, the HTML surface (Steam's embedded browser: Init fails, no browser handles; FH6's
+ * SteamAPI_Init asks for STEAMHTMLSURFACE_INTERFACE_VERSION_005), and the game-server pair. */
     if (strstr(lower, "steamnetworking") || strstr(lower, "steammatchmaking") ||
         strstr(lower, "steamparties") || strstr(lower, "steammatchgamesearch") || strstr(lower, "steaminventory") ||
         strstr(lower, "steamhttp") || strstr(lower, "steammusic") || strstr(lower, "steamparentalsettings") ||
         strstr(lower, "steamremoteplay") || strstr(lower, "steamscreenshots") || strstr(lower, "steamtimeline") ||
-        strstr(lower, "steamvideo") || strstr(lower, "steamgameserver")) {
+        strstr(lower, "steamvideo") || strstr(lower, "steamhtmlsurface") || strstr(lower, "steamgameserver")) {
         fprintf(stderr, "[STEAM] %s served by the offline object (no lobbies, servers or connections)\n", version);
         return steam_offline_object(version);
     }
@@ -10893,6 +11139,10 @@ impl_NtUnmapViewOfSection(u64 process_handle, void *base_address)
 }
 
 /* ---- NtQuerySystemInformation ---- */
+static u64 beer_system_process_information(void *buffer, u32 size, u32 *returned);
+
+static u64 __attribute__((ms_abi)) impl_GetDynamicTimeZoneInformation(u8 *zone);
+static size_t beer_build_smbios(u8 *t, size_t room);
 static u64 __attribute__((ms_abi))
 impl_NtQuerySystemInformation(u32 cls, void *buf, u32 sz, u32 *retsz)
 {
@@ -10901,6 +11151,32 @@ impl_NtQuerySystemInformation(u32 cls, void *buf, u32 sz, u32 *retsz)
         STATUS_INFO_LENGTH_MISMATCH = 0xC0000004u,
         STATUS_INVALID_INFO_CLASS = 0xC0000003u
     };
+
+    if (cls == 5) return beer_system_process_information(buf, sz, retsz); /* SystemProcessInformation */
+
+    /* SystemFirmwareTableInformation (76): SYSTEM_FIRMWARE_TABLE_INFORMATION { ProviderSignature, Action
+     * (0 enumerate, 1 get), TableID, TableBufferLength, TableBuffer[] }. 'RSMB' serves the same SMBIOS table as
+     * GetSystemFirmwareTable, as RawSMBIOSData. PBZ's protection reads it with a direct system call; answering
+     * STATUS_INVALID_INFO_CLASS left it parsing an uninitialised buffer into a non-canonical pointer. */
+    if (cls == 76) {
+        if (!buf || sz < 16) { if (retsz) *retsz = 16; return STATUS_INFO_LENGTH_MISMATCH; }
+        u8 *info = buf;
+        const u32 provider = *(const u32 *)info, action = *(const u32 *)(info + 4);
+        if (provider != 0x52534D42u || action > 1) return 0xC000000Du;           /* STATUS_INVALID_PARAMETER */
+        u8 table[2048];
+        size_t length = 0;
+        u32 payload = 4;                                                          /* enumerate: one table, ID 0 */
+        if (action == 1) { length = beer_build_smbios(table, sizeof(table)); payload = (u32)(8 + length); }
+        *(u32 *)(info + 12) = payload;
+        if (retsz) *retsz = 16 + payload;
+        if (sz < 16 + payload) return 0xC0000023u;                               /* STATUS_BUFFER_TOO_SMALL */
+        if (action == 0) { memset(info + 16, 0, 4); return 0; }
+        info[16] = 0; info[17] = 2; info[18] = 8; info[19] = 0;                   /* SMBIOS 2.8 */
+        const u32 len32 = (u32)length;
+        memcpy(info + 20, &len32, 4);
+        memcpy(info + 24, table, length);
+        return 0;
+    }
 
     /* SystemKernelDebuggerInformation: { KernelDebuggerEnabled, KernelDebuggerNotPresent }.  Copy-protection code
      * (RDR2) asks; zero would claim a kernel debugger is attached. */
@@ -10911,7 +11187,7 @@ impl_NtQuerySystemInformation(u32 cls, void *buf, u32 sz, u32 *retsz)
         ((u8 *)buf)[1] = 1;
         return 0;
     }
-    if (cls == SystemBasicInformation) {
+    if (cls == SystemBasicInformation || cls == 0x72) {   /* 0x72: SystemNativeBasicInformation, the same record */
         /* SYSTEM_BASIC_INFORMATION on Win64. Several runtimes use these
          * addresses and sizing values directly; reporting success with an
          * all-zero structure corrupts their address-space calculations. */
@@ -10959,6 +11235,127 @@ impl_NtQuerySystemInformation(u32 cls, void *buf, u32 sz, u32 *retsz)
             processor_count == 64 ? UINT64_MAX : ((UINT64_C(1) << processor_count) - 1);
         information.NumberOfProcessors = (u8)processor_count;
         memcpy(buf, &information, sizeof(information));
+        return 0;
+    }
+
+    /* SystemTimeOfDayInformation (3): { BootTime, CurrentTime, TimeZoneBias, TimeZoneId, Reserved, BootTimeBias,
+     * SleepTimeBias }, 0x30 bytes. Built from the same clocks as KUSER_SHARED_DATA (SystemTime, InterruptTime,
+     * TimeZoneBias) so BootTime + InterruptTime == CurrentTime holds, as on Windows. Phantom Blade Zero's protection
+     * queries it repeatedly in a TLS callback and checks it against the KUSER clocks; the refusal (INVALID_INFO_CLASS)
+     * sent it down a path that dereferences NULL. A shorter buffer may receive a prefix, as Windows allows. */
+    if (cls == 3) {
+        u8 information[0x30];
+        memset(information, 0, sizeof(information));
+        const u64 now = beer_time_realtime_ns_for(BEER_CLOCK_KUSER) / 100u + 116444736000000000ull;
+        const u64 interrupt = beer_time_monotonic_ns_for(BEER_CLOCK_KUSER) / 100u;
+        const u64 boot = now - interrupt;
+        time_t seconds = time(NULL);
+        struct tm local;
+        s64 bias = 0;
+        if (localtime_r(&seconds, &local)) bias = -(s64)local.tm_gmtoff * 10000000;
+        memcpy(information + 0x00, &boot, 8);
+        memcpy(information + 0x08, &now, 8);
+        memcpy(information + 0x10, &bias, 8);
+        const u32 zone = local.tm_isdst > 0 ? 2u : 1u;          /* TIME_ZONE_ID_DAYLIGHT / _STANDARD */
+        memcpy(information + 0x18, &zone, 4);
+        const u32 length = sz < sizeof(information) ? sz : (u32)sizeof(information);
+        if (retsz) *retsz = length;
+        if (!buf && sz) return 0xC0000005u;                    /* STATUS_ACCESS_VIOLATION */
+        if (length) memcpy(buf, information, length);
+        return 0;
+    }
+
+    /* SystemProcessorInformation (1): { ProcessorArchitecture, ProcessorLevel, ProcessorRevision,
+     * MaximumProcessors, ProcessorFeatureBits }, 12 bytes, from CPUID (family; model << 8 | stepping). */
+    if (cls == 1) {
+        struct { u16 architecture, level, revision, maximum; u32 features; } information;
+        _Static_assert(sizeof(information) == 12, "SYSTEM_PROCESSOR_INFORMATION size");
+        if (retsz) *retsz = sizeof(information);
+        if (!buf || sz != sizeof(information)) return STATUS_INFO_LENGTH_MISMATCH;
+        unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+        __cpuid(1, eax, ebx, ecx, edx);
+        u32 family = (eax >> 8) & 0xf, model = (eax >> 4) & 0xf;
+        const u32 stepping = eax & 0xf;
+        if (family == 0xf) family += (eax >> 20) & 0xff;
+        if (family == 0x6 || family >= 0xf) model |= ((eax >> 16) & 0xf) << 4;
+        long processors = sysconf(_SC_NPROCESSORS_ONLN);
+        if (processors < 1) processors = 1;
+        if (processors > 64) processors = 64;
+        information.architecture = 9;                          /* PROCESSOR_ARCHITECTURE_AMD64 */
+        information.level = (u16)family;
+        information.revision = (u16)((model << 8) | stepping);
+        information.maximum = (u16)processors;
+        information.features = 0;
+        memcpy(buf, &information, sizeof(information));
+        return 0;
+    }
+
+    /* SystemProcessorPerformanceInformation (8): one 0x30-byte record per processor { IdleTime, KernelTime
+     * (includes idle, as on Windows), UserTime, DpcTime, InterruptTime, InterruptCount }, from /proc/stat. */
+    if (cls == 8) {
+        long processors = sysconf(_SC_NPROCESSORS_ONLN);
+        if (processors < 1) processors = 1;
+        if (processors > 64) processors = 64;
+        const u32 need = (u32)processors * 0x30u;
+        if (!buf || sz < 0x30) { if (retsz) *retsz = need; return STATUS_INFO_LENGTH_MISMATCH; }
+        const u32 records = sz / 0x30u < (u32)processors ? sz / 0x30u : (u32)processors;
+        memset(buf, 0, (size_t)records * 0x30u);
+        FILE *stat = fopen("/proc/stat", "r");
+        char line[512];
+        const long hz = sysconf(_SC_CLK_TCK) > 0 ? sysconf(_SC_CLK_TCK) : 100;
+        while (stat && fgets(line, sizeof(line), stat)) {
+            unsigned cpu;
+            unsigned long long user, nice, system, idle, iowait, irq, softirq;
+            if (sscanf(line, "cpu%u %llu %llu %llu %llu %llu %llu %llu", &cpu, &user, &nice, &system, &idle, &iowait,
+                       &irq, &softirq) != 8 || cpu >= records) continue;
+            const u64 scale = 10000000ull / (u64)hz;           /* clock ticks -> 100 ns */
+            u8 *record = (u8 *)buf + cpu * 0x30u;
+            const u64 idle_t = (idle + iowait) * scale, kernel = (system + irq + softirq) * scale + idle_t;
+            const u64 user_t = (user + nice) * scale, dpc = softirq * scale, interrupt_t = irq * scale;
+            memcpy(record + 0x00, &idle_t, 8);
+            memcpy(record + 0x08, &kernel, 8);
+            memcpy(record + 0x10, &user_t, 8);
+            memcpy(record + 0x18, &dpc, 8);
+            memcpy(record + 0x20, &interrupt_t, 8);
+        }
+        if (stat) fclose(stat);
+        if (retsz) *retsz = records * 0x30u;
+        return 0;
+    }
+
+    /* SystemHandleInformation (0x10): ULONG NumberOfHandles + 24-byte SYSTEM_HANDLE_TABLE_ENTRY_INFO records. The
+     * other processes' handle tables are not visible here: a large enough buffer gets an empty list; a smaller one
+     * the length mismatch with the size of the header plus this process's handle records. */
+    if (cls == 0x10) {
+        const u32 need = 8u + 64u * 24u;
+        if (!buf || sz < need) { if (retsz) *retsz = need; return STATUS_INFO_LENGTH_MISMATCH; }
+        memset(buf, 0, 8);
+        if (retsz) *retsz = 8;
+        return 0;
+    }
+    /* SystemRegistryQuotaInformation (0x25): { RegistryQuotaAllowed, RegistryQuotaUsed, PagedPoolSize }. */
+    if (cls == 0x25) {
+        struct { u32 allowed, used; u64 paged_pool; } information = { 0xffffffffu, 0x4000000u, 0x40000000ull };
+        _Static_assert(sizeof(information) == 16, "SYSTEM_REGISTRY_QUOTA_INFORMATION size");
+        if (retsz) *retsz = sizeof(information);
+        if (!buf || sz != sizeof(information)) return STATUS_INFO_LENGTH_MISMATCH;
+        memcpy(buf, &information, sizeof(information));
+        return 0;
+    }
+    /* SystemDynamicTimeZoneInformation (0x66): RTL_DYNAMIC_TIME_ZONE_INFORMATION, 0x1b0 bytes, the same record
+     * GetDynamicTimeZoneInformation returns. */
+    if (cls == 0x66) {
+        if (retsz) *retsz = 0x1b0;
+        if (!buf || sz < 0x1b0) return STATUS_INFO_LENGTH_MISMATCH;
+        impl_GetDynamicTimeZoneInformation((u8 *)buf);
+        return 0;
+    }
+    /* SystemQueryPerformanceCounterInformation (0x95): { Version, Flags, ValidFlags }, 12 bytes. */
+    if (cls == 0x95) {
+        if (retsz) *retsz = 12;
+        if (!buf || sz < 12) return STATUS_INFO_LENGTH_MISMATCH;
+        const u32 information[3] = { 1, 0, 1 };   /* version 1; KUSER_SHARED_DATA counter not bypassed */
+        memcpy(buf, information, sizeof(information));
         return 0;
     }
 
@@ -11197,6 +11594,8 @@ static const char *beer_csidl_path(s32 csidl)
         return g_user_profile;
     case 0x23: /* CSIDL_COMMON_APPDATA */
         return g_program_data;
+    case 0x2e: /* CSIDL_COMMON_DOCUMENTS */
+        return g_public_documents;
     case 0x24: /* CSIDL_WINDOWS */
         return g_windows_dir;
     case 0x26: /* CSIDL_PROGRAM_FILES */
@@ -11385,11 +11784,15 @@ impl_SHGetKnownFolderPath(const void *rfid, u32 flags, u64 tok, u64 *out)
     case BEER_KNOWN_FOLDER_ROAMING_APPDATA: path = g_roaming_appdata; break;
     case BEER_KNOWN_FOLDER_LOCAL_APPDATA: path = g_local_appdata; break;
     case BEER_KNOWN_FOLDER_PROGRAM_DATA: path = g_program_data; break;
+    case BEER_KNOWN_FOLDER_PUBLIC: path = g_public_profile; break;
+    case BEER_KNOWN_FOLDER_PUBLIC_DOCUMENTS: path = g_public_documents; break;
     default:
         return (u64)(u32)0x80070002; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
     }
 
-    if (flags & KF_FLAG_CREATE) {
+    /* The Public profile is part of every Windows installation; a fresh prefix may not have it yet. */
+    const int always_present = folder == BEER_KNOWN_FOLDER_PUBLIC || folder == BEER_KNOWN_FOLDER_PUBLIC_DOCUMENTS;
+    if ((flags & KF_FLAG_CREATE) || always_present) {
         char host_path[PATH_MAX];
         if (!resolve_windows_host_path(path, host_path, sizeof(host_path)) ||
             !mkdir_tree(host_path))
@@ -11579,6 +11982,10 @@ impl_CoCreateInstance(const u8 *rclsid, u64 outer, u32 ctx,
         fprintf(stderr, "[COM] CoCreateInstance WbemLocator -> %p\n", *ppv);
         return 0;
     }
+    if (ppv && beer_nlm_create_instance(rclsid, riid, ppv)) {
+        if (getenv("BEER_COM_DIAGNOSTICS")) fprintf(stderr, "[COM] CoCreateInstance NetworkListManager -> %p\n", *ppv);
+        return 0;
+    }
     if (ppv && beer_fw_create_instance(rclsid, riid, ppv)) {
         fprintf(stderr, "[COM] CoCreateInstance HNetCfg.FwMgr -> %p\n", *ppv);
         return 0;
@@ -11623,6 +12030,44 @@ impl_CoCreateInstance(const u8 *rclsid, u64 outer, u32 ctx,
      * REGDB_E_CLASSNOTREG to take their fallback path (Onimusha probes an optional media class five times while
      * loading a save and crashed on a null object after E_FAIL; Wine, answering CLASSNOTREG, runs). */
     return (u64)0x80040154;   /* REGDB_E_CLASSNOTREG */
+}
+
+/* CoCreateInstanceEx: one object (CoCreateInstance for the first interface), every other requested interface by
+ * QueryInterface on it, each result in its MULTI_QI { const IID *pIID; IUnknown *pItf; HRESULT hr; }. A remote
+ * COSERVERINFO is not supported. S_OK when all came back, CO_S_NOTALLINTERFACES when some did, else the failure.
+ * It was a generic stub that returned S_OK and left every pItf NULL; FH6 then called through one. */
+static u64 __attribute__((ms_abi))
+impl_CoCreateInstanceEx(const u8 *rclsid, u64 outer, u32 ctx, const void *server, u32 count, u8 *results)
+{
+    if (!count || !results) return 0x80070057u;                       /* E_INVALIDARG */
+    for (u32 i = 0; i < count; ++i) {
+        *(u64 *)(results + i * 24 + 8) = 0;
+        *(u32 *)(results + i * 24 + 16) = 0x80004002u;                 /* E_NOINTERFACE until filled */
+    }
+    if (server) return 0x80004001u;                                   /* E_NOTIMPL: no remote activation */
+    const u8 *first_iid = *(const u8 *const *)results;
+    void *object = NULL;
+    const u64 created = impl_CoCreateInstance(rclsid, outer, ctx, first_iid, &object);
+    if (rclsid)
+        fprintf(stderr, "[COM] CoCreateInstanceEx clsid=%08x-%04x-%04x interfaces=%u -> 0x%x\n", *(const u32 *)rclsid,
+                *(const u16 *)(rclsid + 4), *(const u16 *)(rclsid + 6), count, (u32)created);
+    if ((u32)created & 0x80000000u || !object) {
+        for (u32 i = 0; i < count; ++i) *(u32 *)(results + i * 24 + 16) = (u32)created;
+        return created;
+    }
+    *(void **)(results + 8) = object;
+    *(u32 *)(results + 16) = 0;
+    u32 got = 1;
+    typedef u64 (__attribute__((ms_abi)) *QueryFn)(void *, const u8 *, void **);
+    for (u32 i = 1; i < count; ++i) {
+        void *iface = NULL;
+        const u8 *iid = *(const u8 *const *)(results + i * 24);
+        const u64 hr = ((QueryFn)(*(void *const **)object)[0])(object, iid, &iface);
+        *(void **)(results + i * 24 + 8) = (u32)hr & 0x80000000u ? NULL : iface;
+        *(u32 *)(results + i * 24 + 16) = (u32)hr;
+        if (!((u32)hr & 0x80000000u) && iface) ++got;
+    }
+    return got == count ? 0 : 0x00080012u;                            /* CO_S_NOTALLINTERFACES */
 }
 
 /* ── Fake D3D11 / DXGI adapter + device ──────────────────────────────
@@ -12739,6 +13184,51 @@ impl_GetLogicalProcessorInformationEx(u32 relationship, void *buffer, u32 *lengt
     return 1;
 }
 
+typedef struct {
+    u32 size, type, id;
+    u16 group;
+    u8 logical_processor, core, last_level_cache, numa_node, efficiency, flags;
+    u32 scheduling_class;
+    u64 allocation_tag;
+} BeerSystemCpuSet;
+_Static_assert(sizeof(BeerSystemCpuSet) == 32, "Win64 SYSTEM_CPU_SET_INFORMATION layout");
+
+static int native_is_current_process(u64 process);
+
+static u64 __attribute__((ms_abi))
+impl_GetSystemCpuSetInformation(void *buffer, u32 length, u32 *returned_length, u64 process, u32 flags)
+{
+    if (!returned_length || flags) { g_last_error = 87; return 0; }
+    if (process && !native_is_current_process(process)) { g_last_error = 6; return 0; }
+    const BeerCpuTopology *topo = beer_cpu_topology();
+    const u32 count = win_processor_count();
+    const u32 needed = count * sizeof(BeerSystemCpuSet);
+    *returned_length = needed;
+    if (!buffer || length < needed) { g_last_error = 122; return 0; }
+
+    BeerSystemCpuSet *records = buffer;
+    memset(records, 0, needed);
+    for (u32 cpu = 0; cpu < count; ++cpu) {
+        const u64 mask = 1ull << cpu;
+        BeerSystemCpuSet *record = &records[cpu];
+        record->size = sizeof(*record);
+        record->id = 0x100u + cpu;
+        record->logical_processor = cpu;
+        for (u32 core = 0; core < topo->count; ++core) {
+            if (!(topo->mask[core] & mask)) continue;
+            record->core = core;
+            record->efficiency = topo->efficiency[core];
+            break;
+        }
+        /* Beer currently exposes one processor group and one NUMA node.
+         * Use package locality as a fallback for the last-level cache index. */
+        for (u32 package = 0; package < topo->package_count; ++package)
+            if (topo->package_mask[package] & mask) { record->last_level_cache = package; break; }
+    }
+    g_last_error = 0;
+    return 1;
+}
+
 /* ---- Fiber LS — same as TLS for our single-fiber model ---- */
 static u64 __attribute__((ms_abi)) impl_FlsAlloc(u64 cb)
     { (void)cb; return impl_TlsAlloc(); }
@@ -12766,6 +13256,48 @@ typedef struct {
 
 _Static_assert(sizeof(WIN_SYSTEM_INFO) == 48, "Win64 SYSTEM_INFO layout must be 48 bytes");
 
+/* powrprof!CallNtPowerInformation (also api-ms-win-power-base). ProcessorInformation (11): one
+ * PROCESSOR_POWER_INFORMATION { Number, MaxMhz, CurrentMhz, MhzLimit, MaxIdleState, CurrentIdleState } per logical
+ * processor, from the host's cpufreq data (the base clock from cpuinfo when cpufreq is absent). Other levels are not
+ * provided and fail with STATUS_NOT_IMPLEMENTED instead of reporting success with the output untouched (the generic
+ * stub did; FH6 reads ProcessorInformation). */
+static u32 beer_cpu_mhz(u32 cpu, const char *file)
+{
+    char path[128];
+    snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/cpufreq/%s", cpu, file);
+    FILE *f = fopen(path, "r");
+    unsigned long khz = 0;
+    if (f) { if (fscanf(f, "%lu", &khz) != 1) khz = 0; fclose(f); }
+    if (khz) return (u32)(khz / 1000);
+    f = fopen("/proc/cpuinfo", "r");                 /* no cpufreq: the "cpu MHz" line */
+    unsigned long mhz = 0;                           /* integer part only (loader.c is built without SSE) */
+    char line[256];
+    while (f && fgets(line, sizeof(line), f))
+        if (!strncmp(line, "cpu MHz", 7)) { const char *colon = strchr(line, ':'); if (colon) mhz = strtoul(colon + 1, NULL, 10); break; }
+    if (f) fclose(f);
+    return mhz ? (u32)mhz : 2000u;
+}
+static u64 __attribute__((ms_abi))
+impl_CallNtPowerInformation(u32 level, const void *input, u32 input_length, void *output, u32 output_length)
+{
+    (void)input; (void)input_length;
+    if (level == 11) {                                                   /* ProcessorInformation */
+        const u32 count = win_processor_count();
+        if (!output || output_length < count * 24u) return 0xC0000023u; /* STATUS_BUFFER_TOO_SMALL */
+        u32 *info = output;
+        for (u32 i = 0; i < count; ++i, info += 6) {
+            const u32 max = beer_cpu_mhz(i, "cpuinfo_max_freq");
+            u32 current = beer_cpu_mhz(i, "scaling_cur_freq");
+            if (!current || current > max) current = max;
+            info[0] = i; info[1] = max; info[2] = current; info[3] = max; info[4] = 1; info[5] = 0;
+        }
+        return 0;
+    }
+    static _Atomic(u32) logged;
+    if (atomic_fetch_add(&logged, 1) < 8)
+        fprintf(stderr, "[POWER] CallNtPowerInformation level %u -> STATUS_NOT_IMPLEMENTED\n", level);
+    return 0xC0000002u;
+}
 static u64 __attribute__((ms_abi)) impl_GetSystemInfo(WIN_SYSTEM_INFO *info) {
     if (!info) return 0;
     memset(info, 0, sizeof(*info));
@@ -13098,6 +13630,8 @@ static pthread_mutex_t g_event_table_mtx = PTHREAD_MUTEX_INITIALIZER;
 
 static u32 g_sem_val[MAX_SEMS];
 static u32 g_sem_max[MAX_SEMS];
+static u64 g_sem_creator_rip[MAX_SEMS], g_sem_release_rip[MAX_SEMS];   /* diagnostics: guest return address of create / last release */
+static u32 g_sem_release_count[MAX_SEMS];
 static pthread_mutex_t g_sem_mtx[MAX_SEMS];
 static pthread_cond_t  g_sem_cv[MAX_SEMS];
 static u8 g_sem_sync_ready[MAX_SEMS];   /* g_sem_mtx/g_sem_cv initialised once, kept across reuse (event_slot_reset) */
@@ -13105,11 +13639,17 @@ static int g_sem_cnt = 1;
 static u8 g_sem_used[MAX_SEMS];
 static int g_sem_free_hint;           /* most recently closed semaphore slot, reused first */
 
+/* Event handles are 0x60000000 + 4 * slot. Windows handle values are multiples of 4 and programs use the two low
+ * bits as tags: OVERLAPPED.hEvent | 1 means "no completion-port packet", so an odd event handle (as sequential
+ * slot numbers gave) had its completion signalled on the neighbouring event and the reader waited forever (FH6's
+ * archive streaming, async ReadFile with event 0x600000e7). */
+static inline u64 event_handle_for_id(int id) { return (u64)(0x60000000u + ((u32)id << 2)); }
+static inline int event_index_of_handle(u64 h) { return (int)(((u32)h - 0x60000000u) >> 2); }
 static int event_id_from_handle(u64 h)
 {
     u32 hv = (u32)h;
-    if (h != (u64)hv || (hv & 0xF0000000u) != 0x60000000u) return -1;
-    int id = (int)(hv - 0x60000000u);
+    if (h != (u64)hv || (hv & 0xF0000000u) != 0x60000000u || (hv & 3u)) return -1;
+    int id = event_index_of_handle(hv);
     if (id <= 0 || id >= g_event_cnt) return -1;
     if (!g_events[id].used) return -1;
     return id;
@@ -13185,7 +13725,7 @@ static u64 event_alloc(int manual, int initial)
     ev->creator_rip = g_dispatch_incoming_return;
     pthread_mutex_unlock(&g_event_table_mtx);
     /* Real handles must survive signed 32-bit narrowing for cross-bitness IPC. */
-    return (u64)(0x60000000u + (u32)id);
+    return event_handle_for_id(id);
 }
 
 static u64 beer_signaled_event_handle(void) { return event_alloc(1, 1); }
@@ -13204,6 +13744,7 @@ static u64 sem_alloc(u32 init, u32 max)
     g_sem_used[id] = 1;
     g_sem_val[id] = init;
     g_sem_max[id] = max ? max : 0x7FFFFFFFu;
+    g_sem_creator_rip[id] = g_dispatch_incoming_return; g_sem_release_rip[id] = 0; g_sem_release_count[id] = 0;
     if (!g_sem_sync_ready[id]) {
         pthread_mutex_init(&g_sem_mtx[id], NULL);
         pthread_cond_init(&g_sem_cv[id], NULL);
@@ -13229,7 +13770,7 @@ static u64 named_event_find_locked(const char *name)
 {
     for (int i = 0; i < MAX_EVENT_NAMES; i++)
         if (g_event_names[i].id && g_events[g_event_names[i].id].used && !strcmp(g_event_names[i].name, name))
-            return (u64)(0x60000000u + (u32)g_event_names[i].id);
+            return event_handle_for_id(g_event_names[i].id);
     return 0;
 }
 
@@ -13303,7 +13844,7 @@ static u64 named_event_attach(int fd, int created, int manual, int initial)
     }
     const u64 handle = event_alloc(manual, 0);
     if (!handle) { munmap(map, 4096); close(fd); return 0; }
-    WinEvent *ev = &g_events[handle - 0x60000000u];
+    WinEvent *ev = &g_events[event_index_of_handle(handle)];
     pthread_mutex_lock(&ev->mtx);
     ev->shared = page;
     ev->shared_fd = fd;
@@ -13315,7 +13856,7 @@ static void named_event_remember(u64 handle, const char *name)
     pthread_mutex_lock(&g_event_table_mtx);
     for (int i = 0; i < MAX_EVENT_NAMES; i++)
         if (!g_event_names[i].id || !g_events[g_event_names[i].id].used) {
-            g_event_names[i].id = (int)(handle - 0x60000000u);
+            g_event_names[i].id = event_index_of_handle(handle);
             snprintf(g_event_names[i].name, sizeof(g_event_names[i].name), "%s", name);
             break;
         }
@@ -13347,7 +13888,7 @@ static u64 named_event_create(const char *name, int manual, int initial)
     pthread_mutex_lock(&g_event_table_mtx);
     for (int i = 0; i < MAX_EVENT_NAMES; i++)
         if (!g_event_names[i].id || !g_events[g_event_names[i].id].used) {
-            g_event_names[i].id = (int)(handle - 0x60000000u);
+            g_event_names[i].id = event_index_of_handle(handle);
             snprintf(g_event_names[i].name, sizeof(g_event_names[i].name), "%s", name);
             break;
         }
@@ -13558,8 +14099,8 @@ static int event_make_shared(int eid)
 /* Child side: installs an inherited event at its parent's handle value. */
 static int event_install_shared(u64 handle, int fd, int manual)
 {
-    const int id = event_id_from_handle(handle) >= 0 ? -1 : (int)((u32)handle - 0x60000000u);
-    if (((u32)handle & 0xF0000000u) != 0x60000000u || id <= 0 || id >= MAX_EVENTS) return 0;
+    const int id = event_id_from_handle(handle) >= 0 ? -1 : event_index_of_handle(handle);
+    if (((u32)handle & 0xF0000000u) != 0x60000000u || ((u32)handle & 3u) || id <= 0 || id >= MAX_EVENTS) return 0;
     void *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (page == MAP_FAILED) return 0;
     pthread_mutex_lock(&g_event_table_mtx);
@@ -14044,7 +14585,15 @@ impl_CancelWaitableTimer(u64 h)
 
 /* Win32 mutexes: recursive, owned by the acquiring guest thread. */
 #define MAX_WIN_MUTEXES 65536
-typedef struct { int used; u32 owner; u32 count; pthread_mutex_t mtx; pthread_cond_t cv; int sync_ready; } WinMutex;
+typedef struct {
+    int used;
+    u32 owner, count;
+    pthread_mutex_t mtx;
+    pthread_cond_t cv;
+    int sync_ready;
+    u16 *name;                         /* NULL for anonymous mutexes */
+    unsigned scope;
+} WinMutex;
 static WinMutex g_win_mutexes[MAX_WIN_MUTEXES];
 /* Diagnostics (BEER_BD12_HITCH_SYSCALL): the guest handle whose host wait object contains a sampled futex address,
  * or 0. Events, semaphores and mutexes block in pthread_cond_wait on a slot of these static tables. */
@@ -14052,7 +14601,7 @@ unsigned long long beer_futex_handle(unsigned long long addr)
 {
     const uintptr_t a = (uintptr_t)addr;
     if (a >= (uintptr_t)g_events && a < (uintptr_t)(g_events + MAX_EVENTS))
-        return 0x60000000u + (unsigned)((a - (uintptr_t)g_events) / sizeof(g_events[0]));
+        return event_handle_for_id((int)((a - (uintptr_t)g_events) / sizeof(g_events[0])));
     if (a >= (uintptr_t)g_sem_cv && a < (uintptr_t)(g_sem_cv + MAX_SEMS))
         return SEM_HANDLE_BASE + (unsigned)((a - (uintptr_t)g_sem_cv) / sizeof(g_sem_cv[0]));
     if (a >= (uintptr_t)g_win_mutexes && a < (uintptr_t)(g_win_mutexes + MAX_WIN_MUTEXES))
@@ -14070,15 +14619,16 @@ static int win_mutex_id(u64 h)
     if (id <= 0 || id >= g_win_mutex_cnt || !g_win_mutexes[id].used) return -1;
     return id;
 }
-static u64 win_mutex_alloc(int initial_owner)
+static u64 win_mutex_alloc_locked(int initial_owner)
 {
-    if (getenv("BEER_OLD_MUTEX")) return 0xA0000001u;
-    pthread_mutex_lock(&g_win_mutex_table);
     int id = 0;
     if (g_win_mutex_free > 0 && !g_win_mutexes[g_win_mutex_free].used) id = g_win_mutex_free;
     g_win_mutex_free = 0;
+    if (!id && g_win_mutex_cnt >= MAX_WIN_MUTEXES)
+        for (int i = 1; i < g_win_mutex_cnt; ++i)
+            if (!g_win_mutexes[i].used) { id = i; break; }
     if (!id) {
-        if (g_win_mutex_cnt >= MAX_WIN_MUTEXES) { pthread_mutex_unlock(&g_win_mutex_table); g_last_error = 4; return 0; }
+        if (g_win_mutex_cnt >= MAX_WIN_MUTEXES) { g_last_error = 4; return 0; }
         id = g_win_mutex_cnt++;
     }
     WinMutex *m = &g_win_mutexes[id];
@@ -14090,9 +14640,17 @@ static u64 win_mutex_alloc(int initial_owner)
     m->owner = initial_owner ? (u32)current_windows_thread_id() : 0;
     m->count = initial_owner ? 1 : 0;
     m->used = 1;
-    pthread_mutex_unlock(&g_win_mutex_table);
     if (getenv("BEER_MUTEX_LOG")) fprintf(stderr, "[MUTEX] create id=%d caller=0x%llx\n", id, (unsigned long long)g_dispatch_incoming_return);
     return MUTEX_HANDLE_BASE + (u32)id;
+}
+
+static u64 win_mutex_alloc(int initial_owner)
+{
+    if (getenv("BEER_OLD_MUTEX")) return 0xA0000001u;
+    pthread_mutex_lock(&g_win_mutex_table);
+    u64 handle = win_mutex_alloc_locked(initial_owner);
+    pthread_mutex_unlock(&g_win_mutex_table);
+    return handle;
 }
 static u64 win_mutex_wait(int id, u32 ms)
 {
@@ -14706,34 +15264,62 @@ impl_WaitForMultipleObjectsEx(u32 n, const u64 *handles, u32 all, u32 ms,
 }
 
 /* ---- CreateMutex ---- */
+static u64 win_mutex_named(const u16 *name, int owner, int open);
+
 static u64 __attribute__((ms_abi))
 impl_CreateMutexA(u64 sa, u32 own, const char *name)
-    { note_inheritable_sa(sa); (void)name; return win_mutex_alloc((int)own); }
+{
+    note_inheritable_sa(sa);
+    if (!name) return win_mutex_alloc(own != 0);
+    u16 wide[261];
+    if (!impl_MultiByteToWideChar(0, 0, name, -1, wide, 261)) return 0;
+    return win_mutex_named(wide, own != 0, 0);
+}
 static u64 __attribute__((ms_abi))
-impl_CreateMutexW(u64 sa, u32 own, u64 name)
-    { note_inheritable_sa(sa); (void)name; return win_mutex_alloc((int)own); }
+impl_CreateMutexW(u64 sa, u32 own, const u16 *name)
+    { note_inheritable_sa(sa); return win_mutex_named(name, own != 0, 0); }
 /* CreateMutexExW(LPSECURITY_ATTRIBUTES, LPCWSTR name, DWORD flags, DWORD access): CREATE_MUTEX_INITIAL_OWNER = 1. */
 static u64 __attribute__((ms_abi))
-impl_CreateMutexExW(u64 sa, u64 name, u32 flags, u32 access)
-    { note_inheritable_sa(sa); (void)name; (void)access; return win_mutex_alloc((int)(flags & 1u)); }
-static u64 __attribute__((ms_abi)) impl_ReleaseMutex(u64 h)
+impl_CreateMutexExW(u64 sa, const u16 *name, u32 flags, u32 access)
+    { note_inheritable_sa(sa); (void)access; return win_mutex_named(name, (flags & 1u) != 0, 0); }
+static int win_mutex_release(int id, s32 *previous)
 {
-    int id = win_mutex_id(h);
-    if (id < 0) return 1;
     WinMutex *m = &g_win_mutexes[id];
-    int ok = 0;
+    int ok = 0, wake = 0;
     if (getenv("BEER_MUTEX_LOG")) fprintf(stderr, "[MUTEX] release id=%d owner=%u count=%u me=%u caller=0x%llx\n", id, m->owner, m->count, (u32)current_windows_thread_id(), (unsigned long long)g_dispatch_incoming_return);
     pthread_mutex_lock(&m->mtx);
     if (m->count && m->owner == (u32)current_windows_thread_id()) {
         ok = 1;
-        if (--m->count == 0) { m->owner = 0; pthread_cond_signal(&m->cv); }
+        if (previous) *previous = 1 - (s32)m->count;
+        if (--m->count == 0) { m->owner = 0; pthread_cond_signal(&m->cv); wake = 1; }
     } else g_last_error = 288;   /* ERROR_NOT_OWNER */
     pthread_mutex_unlock(&m->mtx);
-    if (ok && !m->count) wait_multi_notify();
+    if (wake) wait_multi_notify();
     return ok;
 }
+
+static u64 __attribute__((ms_abi)) impl_ReleaseMutex(u64 h)
+{
+    int id = win_mutex_id(h);
+    return id < 0 ? 1 : (u64)win_mutex_release(id, NULL);
+}
 static u64 __attribute__((ms_abi)) impl_OpenMutexA(u32 a, u32 b, const char *n)
-    { (void)a;(void)b;(void)n; return 0; }
+{
+    (void)a;
+    if (!n) { g_last_error = 87; return 0; }
+    u16 wide[261];
+    if (!impl_MultiByteToWideChar(0, 0, n, -1, wide, 261)) return 0;
+    u64 handle = win_mutex_named(wide, 0, 1);
+    if (handle && b) handle_set_inheritable(handle, 1);
+    return handle;
+}
+static u64 __attribute__((ms_abi)) impl_OpenMutexW(u32 access, u32 inherit, const u16 *name)
+{
+    (void)access;
+    u64 handle = win_mutex_named(name, 0, 1);
+    if (handle && inherit) handle_set_inheritable(handle, 1);
+    return handle;
+}
 
 /* ---- Sleep / Timing ---- */
 static u64 __attribute__((ms_abi)) impl_Sleep_inner(u32 ms);
@@ -15952,6 +16538,10 @@ static u64 __attribute__((ms_abi))
 impl_RegisterClassW(const u8 *window_class) { return register_plain_window_class(window_class, "RegisterClassW"); }
 static u64 __attribute__((ms_abi))
 impl_GetDesktopWindow(void) { return FAKE_DESKTOP_HWND; }
+/* Beer runs no shell process, so no shell window is registered: Windows returns NULL
+ * in that state too (for example when explorer is not running). */
+static u64 __attribute__((ms_abi))
+impl_GetShellWindow(void) { return 0; }
 
 /* Beer exposes one interactive window station and one desktop. Several
  * compatibility modules query UOI_NAME during process attach; returning a
@@ -16844,6 +17434,69 @@ impl_SetupDiGetDeviceRegistryPropertyA(u64 set, const void *device_info,
 {
     return setupapi_property(set, device_info, property, property_type, buffer, buffer_size, required_size, 0);
 }
+/* SetupDiGetDevicePropertyW: unified (DEVPKEY) properties of the display adapter. UE5 reads the driver's
+ * description, version, date and provider here (DEVPKEY_Device_Driver*, {a8b865dd-2e3d-4094-ad97-e593a70c75d6});
+ * a generic stub that returned FALSE without an error code sent PBZ's protected caller into an access violation.
+ * The common device keys ({a45c254e-df1c-4efd-8020-67d146a850e0}) map onto the SPDRP values above. Types are
+ * DEVPROP_TYPE_STRING (0x12), STRING_LIST (0x2012), UINT32 (7), FILETIME (0x10) and GUID (0xd). */
+static u64 __attribute__((ms_abi))
+impl_SetupDiGetDevicePropertyW(u64 set, const void *device_info, const u8 *key, u32 *property_type,
+                               u8 *buffer, u32 buffer_size, u32 *required_size, u32 flags)
+{
+    static const u8 driver_keys[16] = { 0xdd,0x65,0xb8,0xa8, 0x3d,0x2e, 0x94,0x40, 0xad,0x97,0xe5,0x93,0xa7,0x0c,0x75,0xd6 };
+    static const u8 device_keys[16] = { 0x4e,0x25,0x5c,0xa4, 0x1c,0xdf, 0xfd,0x4e, 0x80,0x20,0x67,0xd1,0x46,0xa8,0x50,0xe0 };
+    if (required_size) *required_size = 0;
+    if (!key || flags) { g_last_error = 87; return 0; }                       /* ERROR_INVALID_PARAMETER */
+    if (!property_type) { g_last_error = 1784; return 0; }                    /* ERROR_INVALID_USER_BUFFER */
+    if (!setupapi_set_valid(set)) { g_last_error = 6; return 0; }
+    BeerHostGpuInfo gpu;
+    if (set != BEER_DEVICE_INFO_SET_DISPLAY || !device_info || !setupapi_gpu(&gpu)) { g_last_error = 1168; return 0; }
+    if (*(const u32 *)device_info != 32) { g_last_error = 1784; return 0; }
+    const u32 pid = *(const u32 *)(key + 16);
+    int spdrp = -1;
+    if (!memcmp(key, device_keys, 16)) {
+        switch (pid) {
+        case 2: spdrp = 0; break;  case 3: spdrp = 1; break;  case 4: spdrp = 2; break;  case 6: spdrp = 4; break;
+        case 9: spdrp = 7; break;  case 11: spdrp = 9; break; case 13: spdrp = 11; break; case 15: spdrp = 13; break;
+        case 16: spdrp = 14; break; case 23: spdrp = 21; break; case 30: spdrp = 28; break;
+        default: break;
+        }
+    }
+    u8 value[1024];
+    u32 type = 0, size = 0;
+    if (spdrp >= 0) {
+        u32 reg_type = 0, need = 0;
+        if (!setupapi_property(set, device_info, (u32)spdrp, &reg_type, value, sizeof(value), &need, 1)) {
+            g_last_error = 1168; return 0;                                    /* ERROR_NOT_FOUND */
+        }
+        type = reg_type == 7 ? 0x2012u : reg_type == 4 ? 7u : 0x12u;
+        size = need;
+    } else if (!memcmp(key, driver_keys, 16)) {
+        char text[160] = "";
+        if (pid == 2) {                                                       /* DriverDate: FILETIME */
+            const u64 filetime = 133900128000000000ull;                       /* 2025-04-24, a recent driver date */
+            memcpy(value, &filetime, 8); type = 0x10; size = 8;
+        } else {
+            if (pid == 3) {                                                   /* DriverVersion */
+                const u64 umd = beer_umd_driver_version();
+                snprintf(text, sizeof(text), "%u.%u.%u.%u", (u32)(umd >> 48), (u32)(umd >> 32) & 0xffffu,
+                         (u32)(umd >> 16) & 0xffffu, (u32)umd & 0xffffu);
+            } else if (pid == 4) snprintf(text, sizeof(text), "%s", gpu.name);           /* DriverDesc */
+            else if (pid == 9) snprintf(text, sizeof(text), "%s", setupapi_provider(gpu.vendor_id));   /* DriverProvider */
+            else if (pid == 5) snprintf(text, sizeof(text), "oem%u.inf", gpu.vendor_id == 0x10de ? 12u : 7u);   /* DriverInfPath */
+            else { g_last_error = 1168; return 0; }
+            size_t n = strlen(text);
+            for (size_t c = 0; c <= n; ++c) ((u16 *)value)[c] = (u8)text[c];
+            type = 0x12; size = (u32)(n + 1) * 2;
+        }
+    } else { g_last_error = 1168; return 0; }
+    *property_type = type;
+    if (required_size) *required_size = size;
+    if (!buffer || buffer_size < size) { g_last_error = 122; return 0; }      /* ERROR_INSUFFICIENT_BUFFER */
+    memcpy(buffer, value, size);
+    g_last_error = 0;
+    return 1;
+}
 static u64 __attribute__((ms_abi))
 impl_SetupDiDestroyDeviceInfoList(u64 set)
 {
@@ -17024,6 +17677,18 @@ static int beer_image_range(uintptr_t address, uintptr_t *base, size_t *size)
             return 1;
         }
     }
+    /* Beer's own system modules (kernel32, ntdll, kernelbase, ...) are images too: on Windows (and Wine) their pages
+     * are MEM_IMAGE with the module base as AllocationBase. PBZ's protection queries kernel32's base and treated
+     * MEM_PRIVATE as tampering (it poisoned its keys and crashed later). */
+    if (g_fake_pe_ready)
+        for (size_t m = 0; m < sizeof(g_fake_pe_modules) / sizeof(*g_fake_pe_modules); ++m) {
+            const uintptr_t image = (uintptr_t)g_fake_pe_modules[m].base;
+            if (image && address >= image && address - image < FAKE_PE_SIZE) {
+                *base = image;
+                *size = FAKE_PE_SIZE;
+                return 1;
+            }
+        }
     return 0;
 }
 
@@ -17587,6 +18252,8 @@ typedef struct {
     u64 fn;
     u64 arg;
     u64 creator_rip;
+    int skip_thread_attach;        /* THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH: no DLL_THREAD_ATTACH/DETACH */
+    _Atomic(u64) teb;              /* the thread's TEB once it runs (ThreadBasicInformation.TebBaseAddress) */
     int context_set;               /* SetThreadContext before the first resume: start at ctx_rip (see below) */
     u64 ctx_rip, ctx_rcx, ctx_rdx;
     pthread_mutex_t mtx;
@@ -17602,24 +18269,21 @@ enum {
 };
 
 static WinThread g_threads[MAX_THREADS];
+static void *g_main_teb;   /* the initial thread's TEB, for queries from other threads */
 static int g_thread_cnt = 1;
+/* Published by real guest thread creation, not by stand-in OpenThread handles. */
+static _Atomic u32 g_guest_live_thread_ids[MAX_THREADS];
 
-/* Toolhelp thread snapshots are immutable lists of Windows-visible thread IDs.
- * Host renderer/audio helper pthreads are not guest process threads and must
- * not leak into this list. */
-/* The guest's threads as Windows sees them: the calling thread and every live Beer-created thread, by
- * their Windows thread IDs (the ones GetCurrentThreadId and OpenThread use). Host-only threads, such as
- * graphics and audio workers, are not guest threads. Used by Toolhelp thread snapshots. */
+/* The process leader's TEB uses its Linux TID (= PID); workers have stable
+ * Beer-assigned IDs. Host graphics/audio pthreads are not guest threads. */
 static u32 beer_guest_thread_ids(u32 *out, u32 capacity)
 {
     u32 count = 0;
-    if (capacity) out[count++] = (u32)current_windows_thread_id();
-    for (int i = 1; i < g_thread_cnt && count < capacity; ++i) {
-        if (!g_threads[i].used || g_threads[i].done) continue;
-        u32 tid = g_threads[i].tid;
-        int duplicate = 0;
-        for (u32 j = 0; j < count; ++j) if (out[j] == tid) { duplicate = 1; break; }
-        if (!duplicate) out[count++] = tid;
+    const u32 leader = (u32)getpid();
+    if (capacity) out[count++] = leader;
+    for (int i = 1; i < MAX_THREADS && count < capacity; ++i) {
+        const u32 tid = atomic_load_explicit(&g_guest_live_thread_ids[i], memory_order_relaxed);
+        if (tid && tid != leader) out[count++] = tid;
     }
     return count;
 }
@@ -17643,7 +18307,10 @@ static int thread_id_from_handle(u64 h)
  * in an alertable wait (SleepEx, WaitFor*ObjectsEx, MsgWaitForMultipleObjectsEx with MWMO_ALERTABLE,
  * NtDelayExecution) or calls NtTestAlert; the wait then returns WAIT_IO_COMPLETION / STATUS_USER_APC. Alertable waits
  * check for APCs between short wait slices. */
-typedef struct { u32 tid; u64 routine, argument1, argument2, argument3; int native; } BeerApc;
+typedef struct { u32 tid; u64 routine, argument1, argument2, argument3; int native; } BeerApc;   /* native 2: 32-bit */
+/* Set by the 32-bit layer: calls a stdcall routine of a 32-bit program (QueueUserAPC from PE32 code; BASS starts
+ * playback by queueing an APC to its update thread). */
+static u32 (*g_apc_call32)(u32 routine, u32 argc, const u32 *argv);
 static BeerApc g_apcs[1024];
 static int g_apc_count;
 static pthread_mutex_t g_apc_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -17658,10 +18325,14 @@ static u32 beer_apc_thread_tid(u64 thread)
     return id > 0 ? g_threads[id].tid : 0;
 }
 
+/* Set by the 32-bit layer: its threads go by their host thread ID (TEB64.UniqueThread), not the thread table's;
+ * maps a thread-table ID to the ID that thread checks its APC queue under. */
+static u32 (*g_apc_tid_map)(u32 tid);
 /* native: NtQueueApcThread's routine(argument1, argument2, argument3); otherwise QueueUserAPC's routine(argument1). */
 static int beer_apc_queue(u64 thread, u64 routine, u64 argument1, u64 argument2, u64 argument3, int native)
 {
     u32 tid = beer_apc_thread_tid(thread);
+    if (tid && g_apc_tid_map) tid = g_apc_tid_map(tid);
     static int diag = -1;                          /* BEER_APC_DIAGNOSTICS=1: every queued APC */
     if (diag < 0) diag = getenv("BEER_APC_DIAGNOSTICS") != NULL;
     if (diag || !tid)
@@ -17675,6 +18346,15 @@ static int beer_apc_queue(u64 thread, u64 routine, u64 argument1, u64 argument2,
     if (ok) g_apcs[g_apc_count++] = (BeerApc){ tid, routine, argument1, argument2, argument3, native };
     pthread_mutex_unlock(&g_apc_lock);
     return ok;
+}
+
+/* APCs queued for `from` before that thread said which ID it checks under (a 32-bit thread records its host ID
+ * when it starts; BASS queues its first APC right after CreateThread) move to `to`. */
+static void beer_apc_retarget(u32 from, u32 to)
+{
+    pthread_mutex_lock(&g_apc_lock);
+    for (int i = 0; i < g_apc_count; ++i) if (g_apcs[i].tid == from) g_apcs[i].tid = to;
+    pthread_mutex_unlock(&g_apc_lock);
 }
 
 static int beer_apc_pending(void)
@@ -17709,8 +18389,13 @@ static int beer_apc_run(void)
         if (getenv("BEER_APC_DIAGNOSTICS"))
             fprintf(stderr, "[APC] deliver to tid %u (host %ld) routine 0x%llx arg 0x%llx\n", tid, (long)syscall(SYS_gettid),
                     (unsigned long long)apc.routine, (unsigned long long)apc.argument1);
-        call_guest_nested((BeerGuestCall)(uintptr_t)apc.routine, apc.argument1, apc.argument2, apc.argument3,
-                          0, 0, 0, 0, 0, 0, 0, 0);
+        if (apc.native == 2) {
+            const u32 argument = (u32)apc.argument1;
+            if (g_apc_call32) g_apc_call32((u32)apc.routine, 1, &argument);
+        } else {
+            call_guest_nested((BeerGuestCall)(uintptr_t)apc.routine, apc.argument1, apc.argument2, apc.argument3,
+                              0, 0, 0, 0, 0, 0, 0, 0);
+        }
         ++ran;
     }
     return ran;
@@ -17774,6 +18459,7 @@ static void thread_done_cleanup(void *p)
         fprintf(stderr, "[THREAD] done id=%u exit_code=%u\n", t->tid, t->exit_code);
     beer_suspend_unregister_thread();   /* runs on the exiting thread: its slot can no longer be signalled */
     pthread_mutex_lock(&t->mtx);
+    atomic_store_explicit(&g_guest_live_thread_ids[id], 0, memory_order_relaxed);
     t->done = 1;
     pthread_cond_broadcast(&t->cv);
     pthread_mutex_unlock(&t->mtx);
@@ -17882,6 +18568,7 @@ static void *win_thread_trampoline(void *p) {
     /* Give this thread its own private TEB + TLS array so implicit TLS
      * (__declspec(thread) via gs:[0x58][index]) is per-thread, not shared. */
     void *teb = alloc_teb_for_thread();
+    atomic_store(&t->teb, (u64)(uintptr_t)teb);
     int gs_rc = syscall(SYS_arch_prctl, ARCH_SET_GS, (u64)teb);
     if (gs_rc != 0) fprintf(stderr, "[GS] CreateThread: arch_prctl failed: %d\n", gs_rc);
 
@@ -17902,8 +18589,9 @@ static void *win_thread_trampoline(void *p) {
         ((WinTEB *)teb)->DeallocationStack = base;
         g_current_guest_stack_low = base + BEER_WORKER_STACK_WRITABLE_OFFSET;
         g_current_guest_stack_high = high;
-        beer_call_on_guest_stack(guest_dll_notify_thread, 2 /* DLL_THREAD_ATTACH */, high);
-    } else {
+        if (!t->skip_thread_attach)
+            beer_call_on_guest_stack(guest_dll_notify_thread, 2 /* DLL_THREAD_ATTACH */, high);
+    } else if (!t->skip_thread_attach) {
         guest_dll_notify_thread(2 /* DLL_THREAD_ATTACH */);
     }
     if (getenv("BEER_THREAD_DIAGNOSTICS"))
@@ -17926,9 +18614,10 @@ static void *win_thread_trampoline(void *p) {
     u64 exit_code = beer_call_thread_entry(t->fn, t->arg, guest_top);
     pthread_mutex_lock(&t->mtx);
     t->exit_code = (u32)exit_code;
+    const int skip_detach = t->skip_thread_attach;
     pthread_mutex_unlock(&t->mtx);
 
-    guest_dll_notify_thread(3 /* DLL_THREAD_DETACH */);
+    if (!skip_detach) guest_dll_notify_thread(3 /* DLL_THREAD_DETACH */);
     pthread_cleanup_pop(1);  /* calls thread_done_cleanup */
     return NULL;
 }
@@ -18104,8 +18793,16 @@ static u64 thread_wait_handle(u64 h, u32 ms)
     return rc == ETIMEDOUT ? 0x102u : (rc ? 0xFFFFFFFFu : 0u);
 }
 
+/* Shared by CreateThread and NtCreateThreadEx; skip_attach is the native SKIP_THREAD_ATTACH flag. */
+static u64 guest_create_thread(u64 attr, u64 stack, u64 fn, u64 arg, u32 flags, u32 *tid, int skip_attach);
+
 static u64 __attribute__((ms_abi))
 impl_CreateThread(u64 attr, u64 stack, u64 fn, u64 arg, u32 flags, u32 *tid)
+{
+    return guest_create_thread(attr, stack, fn, arg, flags, tid, 0);
+}
+
+static u64 guest_create_thread(u64 attr, u64 stack, u64 fn, u64 arg, u32 flags, u32 *tid, int skip_attach)
 {
     note_inheritable_sa(attr);
     const int id = thread_slot_take();
@@ -18123,6 +18820,7 @@ impl_CreateThread(u64 attr, u64 stack, u64 fn, u64 arg, u32 flags, u32 *tid)
     t->arg = arg;
     t->creator_rip = g_dispatch_incoming_return;
     t->suspended = (flags & 0x4) ? 1 : 0; /* CREATE_SUSPENDED */
+    t->skip_thread_attach = skip_attach;
     if (getenv("BEER_THREAD_DIAGNOSTICS"))
         fprintf(stderr,
                 "[THREAD] create id=%u fn=0x%llx arg=0x%llx flags=0x%x stack=0x%llx "
@@ -18135,7 +18833,9 @@ impl_CreateThread(u64 attr, u64 stack, u64 fn, u64 arg, u32 flags, u32 *tid)
     pthread_cond_init(&t->cv, NULL);
 
     if (t->suspended) thread_reserve_stack(t);
+    atomic_store_explicit(&g_guest_live_thread_ids[id], t->tid, memory_order_relaxed);
     if (!t->suspended && thread_start_locked(id) != 0) {
+        atomic_store_explicit(&g_guest_live_thread_ids[id], 0, memory_order_relaxed);
         pthread_mutex_destroy(&t->mtx);
         pthread_cond_destroy(&t->cv);
         t->used = 0;
@@ -18499,6 +19199,7 @@ impl_TerminateThread(u64 h, u32 code)
         t->suspended = 0;
         pthread_cond_broadcast(&t->cv);
     }
+    if (t->done) atomic_store_explicit(&g_guest_live_thread_ids[id], 0, memory_order_relaxed);
     pthread_mutex_unlock(&t->mtx);
     return 1;
 }
@@ -19685,6 +20386,21 @@ impl_CreateFileW(const u16 *name, u32 access, u32 share, u64 security,
     return handle;
 }
 
+typedef struct {
+    u32 size, attributes, flags, security_qos;
+    u64 security_attributes, template_file;
+} BeerCreateFile2Parameters;
+_Static_assert(sizeof(BeerCreateFile2Parameters) == 32, "Win64 CREATEFILE2_EXTENDED_PARAMETERS layout");
+
+static u64 __attribute__((ms_abi))
+impl_CreateFile2(const u16 *name, u32 access, u32 share, u32 creation, const BeerCreateFile2Parameters *params)
+{
+    if (!params) return impl_CreateFileW(name, access, share, 0, creation, 0x80u, 0);
+    if (params->size < sizeof(*params)) { g_last_error = 87; return INVALID_HANDLE_VALUE64; }
+    return impl_CreateFileW(name, access, share, params->security_attributes, creation,
+                            params->attributes | params->flags | params->security_qos, params->template_file);
+}
+
 /* ---- One-time initialisation (INIT_ONCE, 8 bytes): 0 = not started, 1 = being initialised (synchronous),
  * 3 = being initialised (async: several may race), (context | 2) = complete. ---- */
 static pthread_mutex_t g_init_once_mtx = PTHREAD_MUTEX_INITIALIZER;
@@ -20658,11 +21374,40 @@ static int dup_ref_release(u64 handle)
 }
 
 static void beer_addr_change_forget_handle(u64 handle);
+static u32 beer_object_directory_close(u64 handle);
 
 static u64 __attribute__((ms_abi))
 impl_CloseHandle(u64 h)
 {
+    u32 directory_status = beer_object_directory_close(h);
+    if (directory_status != UINT32_MAX) {
+        if (directory_status) g_last_error = directory_status == 0xC0000235u ? 5 : 6;
+        return !directory_status;
+    }
     beer_remote_thread_forget(h);
+    if (h - MUTEX_HANDLE_BASE < MAX_WIN_MUTEXES) {
+        pthread_mutex_lock(&g_win_mutex_table);
+        int id = win_mutex_id(h);
+        if (id < 0) {
+            pthread_mutex_unlock(&g_win_mutex_table);
+            g_last_error = 6;
+            return 0;
+        }
+        if (!dup_ref_release(h)) {
+            WinMutex *mutex = &g_win_mutexes[id];
+            handle_set_inheritable(h, 0);
+            mutex->used = 0;
+            free(mutex->name);
+            mutex->name = NULL;
+            mutex->scope = 0;
+            g_win_mutex_free = id;
+            pthread_mutex_lock(&mutex->mtx);
+            pthread_cond_broadcast(&mutex->cv);
+            pthread_mutex_unlock(&mutex->mtx);
+        }
+        pthread_mutex_unlock(&g_win_mutex_table);
+        return 1;
+    }
     int tid = thread_id_from_handle(h);
     if (tid < 0 && dup_ref_release(h)) return 1;       /* a duplicate handle: the object stays open */
     handle_set_inheritable(h, 0);                      /* a later object reusing this value starts uninheritable */
@@ -20693,18 +21438,6 @@ impl_CloseHandle(u64 h)
 
     int iocp_id = iocp_from_handle(h);
     if (iocp_id >= 0) { iocp_close(iocp_id); return 1; }
-
-    int mutex_id = win_mutex_id(h);
-    if (mutex_id >= 0) {
-        pthread_mutex_lock(&g_win_mutex_table);
-        g_win_mutexes[mutex_id].used = 0;
-        g_win_mutex_free = mutex_id;
-        pthread_mutex_lock(&g_win_mutexes[mutex_id].mtx);      /* persists across reuse (sync_ready): wake waiters */
-        pthread_cond_broadcast(&g_win_mutexes[mutex_id].cv);
-        pthread_mutex_unlock(&g_win_mutexes[mutex_id].mtx);
-        pthread_mutex_unlock(&g_win_mutex_table);
-        return 1;
-    }
 
     int eid = event_id_from_handle(h);
     if (eid >= 0) {
@@ -20879,6 +21612,7 @@ typedef struct BeerAsyncRead {
     u32 length;
     u64 offset;
     WIN_OVERLAPPED *overlapped;
+    u64 event;                                    /* hEvent as issued: the OVERLAPPED is the guest's once complete */
     int cancelled;
 } BeerAsyncRead;
 static BeerAsyncRead *g_async_head, *g_async_tail;
@@ -20912,9 +21646,18 @@ static void beer_async_read_complete(BeerAsyncRead *r, ssize_t got, int error)
     else if (got < 0) { status = error == EIO ? 0xC0000185u : 0xC0000001u; win32 = error == EIO ? 1117 : 31; got = 0; }
     else if (got == 0 && r->length) { status = 0xC0000011u; win32 = 38; }         /* STATUS_END_OF_FILE */
     WIN_OVERLAPPED *ov = r->overlapped;
+    /* Once Internal leaves STATUS_PENDING the guest may reuse or free the OVERLAPPED (a thread polling
+     * HasOverlappedIoCompleted issues its next read with it at once), so nothing is read from it afterwards:
+     * the event is the one captured when the read was issued, as the kernel captures it. */
+    const u64 event = r->event;
+    static int async_log = -1;   /* BEER_ASYNC_LOG: every queued read's completion (diagnostic) */
+    if (async_log < 0) async_log = getenv("BEER_ASYNC_LOG") != NULL;
+    if (async_log)
+        fprintf(stderr, "[ASYNC] done handle=0x%llx ov=%p offset=0x%llx length=0x%x got=%lld status=0x%x event=0x%llx\n",
+                (unsigned long long)r->handle, (void *)ov, (unsigned long long)r->offset, r->length, (long long)got,
+                status, (unsigned long long)event);
     __atomic_store_n(&ov->InternalHigh, (u64)got, __ATOMIC_RELAXED);
     __atomic_store_n(&ov->Internal, (u64)status, __ATOMIC_RELEASE);
-    const u64 event = ov->hEvent;
     if (event & ~1ull) impl_SetEvent(event & ~1ull);
     if (!(event & 1)) iocp_file_post(r->handle, (u64)(uintptr_t)ov, (u32)got, win32);
     pthread_mutex_lock(&g_async_mtx);
@@ -20960,6 +21703,11 @@ static int beer_async_read_submit(u64 handle, int fd, void *buffer, u32 length, 
     r->fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
     if (r->fd < 0) { free(r); return 0; }
     r->handle = handle; r->buffer = buffer; r->length = length; r->offset = offset; r->overlapped = ov;
+    r->event = ov->hEvent;
+    if (getenv("BEER_ASYNC_LOG"))
+        fprintf(stderr, "[ASYNC] queued handle=0x%llx ov=%p offset=0x%llx length=0x%x event=0x%llx caller=0x%llx\n",
+                (unsigned long long)handle, (void *)ov, (unsigned long long)offset, length,
+                (unsigned long long)ov->hEvent, (unsigned long long)g_dispatch_incoming_return);
     __atomic_store_n(&ov->InternalHigh, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&ov->Internal, 0x103, __ATOMIC_RELEASE);                    /* STATUS_PENDING */
     if (ov->hEvent & ~1ull) impl_ResetEvent(ov->hEvent & ~1ull);                 /* ReadFile resets the event */
@@ -22173,7 +22921,7 @@ impl_GetFileVersionInfoSizeW(const u16 *path, u32 *handle)
         }
         g_last_error = 2; return 0;                                                  /* ERROR_FILE_NOT_FOUND, as the real API */
     }
-    if (!beer_pe_version_resource(host, &data, &size)) { g_last_error = 1813; fprintf(stderr, "[VERSION] no version resource in %s\n", host); return 0; }   /* ERROR_RESOURCE_TYPE_NOT_FOUND */
+    if (!beer_pe_version_resource(host, &data, &size)) { g_last_error = 1813; fprintf(stderr, "[VERSION] no version resource in %s (wtid %u, from 0x%llx)\n", host, (unsigned)g_cached_windows_thread_id, (unsigned long long)g_dispatch_incoming_return); return 0; }   /* ERROR_RESOURCE_TYPE_NOT_FOUND */
     free(data);
     return size;
 }
@@ -26754,8 +27502,8 @@ impl_GetWindowDisplayAffinity(u64 hw, u32 *affinity)
     { (void)hw; if (affinity) *affinity = 0; return 1; }
 
 /* EnumDisplayMonitors — calls back once with our single fake monitor.
- * Prototype: BOOL CALLBACK MonitorEnumProc(HMONITOR,HDC,LPRECT*,LPARAM) */
-typedef u64 __attribute__((ms_abi)) (*MonitorEnumProc)(u64, u64, u64, u64);
+ * Prototype: BOOL CALLBACK MonitorEnumProc(HMONITOR,HDC,LPRECT,LPARAM) */
+typedef int32_t __attribute__((ms_abi)) (*MonitorEnumProc)(u64, u64, s32 *, u64);
 static u64 __attribute__((ms_abi))
 impl_EnumDisplayMonitors(u64 hdc, void *clip, MonitorEnumProc proc, u64 data)
 {
@@ -26765,7 +27513,8 @@ impl_EnumDisplayMonitors(u64 hdc, void *clip, MonitorEnumProc proc, u64 data)
     xwayland_get_screen_size(&sw, &sh);
     /* Pass a stack RECT for the monitor bounds */
     s32 rect[4] = {0, 0, sw, sh};
-    return proc(0xD0000002u, (u64)FAKE_HDC, (u64)(uintptr_t)rect, data);
+    return (u32)call_guest_callback6((u64)(uintptr_t)proc, 0xD0000002u,
+                                    (u64)FAKE_HDC, (u64)(uintptr_t)rect, data, 0, 0) != 0;
 }
 
 /* EnumDisplaySettingsW — reports a single fullscreen mode matching the screen */
@@ -27046,10 +27795,17 @@ impl_ReleaseSemaphore(u64 h, u32 n, u32 *prev)
     int sid = sem_id_from_handle(h);
     if (sid < 0) return 0;
     pthread_mutex_lock(&g_sem_mtx[sid]);
-    if (prev) *prev = g_sem_val[sid];
     u64 nv = (u64)g_sem_val[sid] + n;
-    if (nv > g_sem_max[sid]) nv = g_sem_max[sid];
+    if (nv > g_sem_max[sid]) {
+        /* Real semantics: the count is left untouched and the call fails with ERROR_TOO_MANY_POSTS. */
+        pthread_mutex_unlock(&g_sem_mtx[sid]);
+        if (getenv("BEER_SEM_TRACE")) fprintf(stderr, "[SEM] release overflow sem%d val=%u n=%u max=%u from 0x%llx\n", sid, g_sem_val[sid], n, g_sem_max[sid], (unsigned long long)g_dispatch_incoming_return);
+        g_last_error = 298;
+        return 0;
+    }
+    if (prev) *prev = g_sem_val[sid];
     g_sem_val[sid] = (u32)nv;
+    if (n) { g_sem_release_rip[sid] = g_dispatch_incoming_return; ++g_sem_release_count[sid]; }
     if (n) pthread_cond_broadcast(&g_sem_cv[sid]);
     pthread_mutex_unlock(&g_sem_mtx[sid]);
     if (n) wait_object_notify(WAIT_OBJECT_SEMAPHORE | (u32)sid);
@@ -27845,6 +28601,92 @@ impl_GetVolumeNameForVolumeMountPointW(const u16 *mount, u16 *volume, u32 chars)
     for (size_t i = 0; i <= n; ++i) volume[i] = (u8)text[i];
     return 1;
 }
+
+static pthread_mutex_t g_volume_enum_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct { u64 handle; u16 next; } g_volume_enums[64];
+static u64 g_volume_enum_id;
+
+static u64 __attribute__((ms_abi)) impl_FindNextVolumeW(u64 handle, u16 *name, u32 chars)
+{
+    pthread_mutex_lock(&g_volume_enum_lock);
+    g_last_error = 6;
+    u64 result = 0;
+    for (size_t i = 0; handle && i < sizeof(g_volume_enums) / sizeof(*g_volume_enums); ++i) {
+        if (g_volume_enums[i].handle != handle) continue;
+        u16 root[] = {g_volume_enums[i].next, ':', '\\', 0};
+        while (root[0] <= 'Z' && !beer_dos_drive_device(root[0])) ++root[0];
+        if (root[0] > 'Z') { g_last_error = 18; break; } /* ERROR_NO_MORE_FILES */
+        result = impl_GetVolumeNameForVolumeMountPointW(root, name, chars);
+        if (result) { g_volume_enums[i].next = root[0] + 1; g_last_error = 0; }
+        break;
+    }
+    pthread_mutex_unlock(&g_volume_enum_lock);
+    return result;
+}
+
+static u64 __attribute__((ms_abi)) impl_FindVolumeClose(u64 handle)
+{
+    u64 result = 0;
+    pthread_mutex_lock(&g_volume_enum_lock);
+    for (size_t i = 0; handle && i < sizeof(g_volume_enums) / sizeof(*g_volume_enums); ++i) {
+        if (g_volume_enums[i].handle != handle) continue;
+        g_volume_enums[i].handle = 0;
+        result = 1;
+        break;
+    }
+    pthread_mutex_unlock(&g_volume_enum_lock);
+    g_last_error = result ? 0 : 6;
+    return result;
+}
+
+static u64 __attribute__((ms_abi)) impl_FindFirstVolumeW(u16 *name, u32 chars)
+{
+    u64 handle = 0;
+    pthread_mutex_lock(&g_volume_enum_lock);
+    for (size_t i = 0; i < sizeof(g_volume_enums) / sizeof(*g_volume_enums); ++i) {
+        if (g_volume_enums[i].handle) continue;
+        handle = 0x564f4c0000000000ull | (++g_volume_enum_id & 0x000000ffffffffffull);
+        g_volume_enums[i].handle = handle;
+        g_volume_enums[i].next = 'A';
+        break;
+    }
+    pthread_mutex_unlock(&g_volume_enum_lock);
+    if (!handle) { g_last_error = 4; return INVALID_HANDLE_VALUE64; }
+    if (impl_FindNextVolumeW(handle, name, chars)) return handle;
+    const u32 error = g_last_error;
+    impl_FindVolumeClose(handle);
+    g_last_error = error;
+    return INVALID_HANDLE_VALUE64;
+}
+
+static u64 __attribute__((ms_abi))
+impl_GetVolumePathNamesForVolumeNameW(const u16 *name, u16 *paths, u32 chars, u32 *needed)
+{
+    if (!name || !needed || (!paths && chars)) { g_last_error = 87; return 0; }
+    for (u16 letter = 'A'; letter <= 'Z'; ++letter) {
+        if (!beer_dos_drive_device(letter)) continue;
+        const u16 root[] = {letter, ':', '\\', 0, 0};
+        u16 expected[50];
+        impl_GetVolumeNameForVolumeMountPointW(root, expected, 50);
+        size_t i = 0;
+        while (expected[i]) {
+            u16 got = name[i], want = expected[i];
+            if (got >= 'A' && got <= 'Z') got += 'a' - 'A';
+            if (want >= 'A' && want <= 'Z') want += 'a' - 'A';
+            if (got != want) break;
+            ++i;
+        }
+        if (expected[i] || name[i]) continue;
+        *needed = sizeof(root) / sizeof(*root);
+        if (chars < *needed) { g_last_error = 234; return 0; } /* ERROR_MORE_DATA */
+        memcpy(paths, root, sizeof(root));
+        g_last_error = 0;
+        return 1;
+    }
+    g_last_error = 3;
+    return 0;
+}
+
 static u64 __attribute__((ms_abi))
 impl_GetVolumePathNameA(const char *file, char *volume, u32 chars)
 {
@@ -27948,6 +28790,10 @@ static u64 __attribute__((ms_abi)) impl_TerminateProcess(u64 h, u32 code)
         if (beer_proc_terminate(h, code)) return 1;
         return 0;
     }
+    fprintf(stderr, "[IMPL] TerminateProcess(self, %u) called from 0x%llx\n", code,
+            (unsigned long long)g_dispatch_incoming_return);
+    if (g_saved_guest_rsp) dbg_dump_guest_callchain("TerminateProcess");   /* only from an import call: a raw
+                                                                           * NtTerminateProcess has no guest frame */
     fflush(stderr);
     _exit((int)code);
 }
@@ -27959,6 +28805,178 @@ static u64 __attribute__((ms_abi)) impl_GetErrorMode(void)
     { return atomic_load_explicit(&g_error_mode, memory_order_relaxed); }
 static u64 __attribute__((ms_abi)) impl_Wow64GetSetThreadContext(u64 thread, void *context)
 { (void)thread; (void)context; g_last_error = 87; return 0; }      /* FALSE: not a WOW64 thread */
+/* ---- Guest debug registers (hardware breakpoints) ----
+ * Windows lets a thread arm DR0-DR3 through NtSetContextThread(CONTEXT_DEBUG_REGISTERS); a hit raises
+ * EXCEPTION_SINGLE_STEP (Dr6 naming the slot) through the normal exception dispatch. Protections and cracks use this
+ * to redirect execution from their exception handler (PBZ's crack arms an execute breakpoint in a TLS callback).
+ * Linux gives a process the same hardware through perf_event_open(PERF_TYPE_BREAKPOINT) with sigtrap: a synchronous
+ * SIGTRAP (si_code TRAP_PERF, sig_data naming the slot) on the thread that hit it. Each slot of the calling thread
+ * maps to one perf event, kept in step with the thread's Dr7. */
+typedef struct { u64 dr[4], dr6, dr7; u64 armed_addr[4]; u32 armed_kind[4]; } BeerDebugRegs;
+static __thread BeerDebugRegs t_dr;
+static __thread u32 t_exception_code_override;
+/* BEER_DR_WATCH=<hex>: a Beer-owned write watch (8 bytes, debug register slot 0) armed on the thread that hits the
+ * BEER_BP breakpoint; every write to it is logged with the writing instruction, not dispatched to the guest. */
+static u64 g_dr_watch_address;
+static __thread int t_dr_watch;
+#define BEER_DR_SIG_BASE 0x4245455244520000ull
+static int beer_dr_trace(void)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("BEER_DR_TRACE") != NULL;
+    return on;
+}
+/* Debug registers are written by a helper process through ptrace (PTRACE_POKEUSER u_debugreg), the way a debugger
+ * does: perf_event_open breakpoints need kernel.perf_event_paranoid <= 2 (Ubuntu ships 4), ptrace-installed ones do
+ * not. The helper is a fork made a permitted tracer with PR_SET_PTRACER (yama ptrace_scope 1). It seizes the thread,
+ * writes Dr0-3/Dr7 and detaches; the breakpoints stay on the thread, and a hit delivers SIGTRAP (TRAP_HWBKPT) to it. */
+typedef struct { long tid; u64 dr[4], dr7; } BeerDrRequest;
+static int g_dr_helper_fd = -1;
+static _Atomic(long) g_dr_helper_owner;
+static void beer_dr_helper_main(int fd)
+{
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    BeerDrRequest r;
+    while (read(fd, &r, sizeof(r)) == (ssize_t)sizeof(r)) {
+        long status = 0;
+        if (ptrace(PTRACE_SEIZE, r.tid, 0, 0)) status = -errno;
+        else {
+            int ws;
+            ptrace(PTRACE_INTERRUPT, r.tid, 0, 0);
+            waitpid((pid_t)r.tid, &ws, __WALL);
+            ptrace(PTRACE_POKEUSER, r.tid, offsetof(struct user, u_debugreg[7]), 0);
+            for (int i = 0; i < 4; ++i)
+                if (ptrace(PTRACE_POKEUSER, r.tid, offsetof(struct user, u_debugreg[i]), r.dr[i]) && !status) status = -errno;
+            if (r.dr7 && ptrace(PTRACE_POKEUSER, r.tid, offsetof(struct user, u_debugreg[7]), r.dr7) && !status) status = -errno;
+            ptrace(PTRACE_DETACH, r.tid, 0, 0);
+        }
+        if (write(fd, &status, sizeof(status)) != (ssize_t)sizeof(status)) break;
+    }
+    _exit(0);
+}
+static long beer_dr_helper_request(const BeerDrRequest *r)
+{
+    const long self = (long)syscall(SYS_gettid);
+    long expected = 0;
+    while (!atomic_compare_exchange_weak(&g_dr_helper_owner, &expected, self)) {
+        if (expected == self) return -EDEADLK;             /* re-entered from a signal handler on this thread */
+        expected = 0;
+        sched_yield();
+    }
+    long status = -EIO;
+    if (g_dr_helper_fd < 0) {
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0) {
+            const long child = syscall(SYS_fork);          /* raw fork: no atfork handlers; the child makes syscalls only */
+            if (child == 0) { close(sv[0]); beer_dr_helper_main(sv[1]); }
+            close(sv[1]);
+            if (child > 0) { prctl(PR_SET_PTRACER, (unsigned long)child, 0, 0, 0); g_dr_helper_fd = sv[0]; }
+            else close(sv[0]);
+        }
+    }
+    if (g_dr_helper_fd >= 0 && write(g_dr_helper_fd, r, sizeof(*r)) == (ssize_t)sizeof(*r) &&
+        read(g_dr_helper_fd, &status, sizeof(status)) != (ssize_t)sizeof(status))
+        status = -EIO;
+    atomic_store(&g_dr_helper_owner, 0);
+    return status;
+}
+static void beer_dr_apply(void)
+{
+    BeerDrRequest r = { (long)syscall(SYS_gettid), { 0, 0, 0, 0 }, 0 };
+    u32 kinds[4];
+    for (int s = 0; s < 4; ++s) {
+        const u64 dr7 = t_dr.dr7;
+        const u32 enabled = (u32)(dr7 >> (s * 2)) & 3u, rw = (u32)(dr7 >> (16 + s * 4)) & 3u,
+                  len = (u32)(dr7 >> (18 + s * 4)) & 3u;
+        kinds[s] = enabled && rw != 2 ? 1u | rw << 1 | (rw ? len : 0) << 3 : 0u;   /* rw 2 = I/O: none in user mode */
+        if (!kinds[s]) continue;
+        r.dr[s] = t_dr.dr[s];
+        r.dr7 |= (1ull << (s * 2)) | (u64)rw << (16 + s * 4) | (u64)(rw ? len : 0) << (18 + s * 4);
+    }
+    if (t_dr_watch && !kinds[0]) {                         /* the Beer-owned watch keeps slot 0 */
+        r.dr[0] = g_dr_watch_address & ~7ull;
+        r.dr7 |= 1ull | (1ull << 16) | (2ull << 18);       /* L0, write, 8 bytes */
+        kinds[0] = 0x80u;                                  /* internal marker */
+    }
+    if (!memcmp(kinds, t_dr.armed_kind, sizeof(kinds)) && !memcmp(r.dr, t_dr.armed_addr, sizeof(r.dr))) return;
+    const long status = beer_dr_helper_request(&r);
+    if (status) {
+        fprintf(stderr, "[DR] tid %ld arming dr7=0x%llx failed: %s\n", r.tid, (unsigned long long)r.dr7, strerror((int)-status));
+        return;
+    }
+    memcpy(t_dr.armed_kind, kinds, sizeof(kinds));
+    memcpy(t_dr.armed_addr, r.dr, sizeof(r.dr));
+    if (beer_dr_trace())
+        fprintf(stderr, "[DR] tid %ld armed dr0=%llx dr1=%llx dr2=%llx dr3=%llx dr7=0x%llx\n", r.tid,
+                (unsigned long long)r.dr[0], (unsigned long long)r.dr[1], (unsigned long long)r.dr[2],
+                (unsigned long long)r.dr[3], (unsigned long long)r.dr7);
+}
+/* Take Dr0-3/Dr7 from a CONTEXT whose flags select the debug registers (a handler's edited ContextRecord, NtContinue,
+ * NtSetContextThread on the caller). */
+static void beer_dr_from_context(const u8 *context)
+{
+    const u32 flags = *(const u32 *)(context + 0x30);
+    if ((flags & 0x100010u) != 0x100010u) return;
+    u64 dr[6];
+    memcpy(dr, context + 0x48, sizeof(dr));
+    if (!memcmp(t_dr.dr, dr, 4 * sizeof(u64)) && t_dr.dr7 == dr[5]) { t_dr.dr6 = dr[4]; return; }
+    memcpy(t_dr.dr, dr, 4 * sizeof(u64));
+    t_dr.dr6 = dr[4];
+    t_dr.dr7 = dr[5];
+    beer_dr_apply();
+}
+static void beer_dr_to_context(u8 *context)
+{
+    memcpy(context + 0x48, t_dr.dr, 4 * sizeof(u64));
+    memcpy(context + 0x68, &t_dr.dr6, 8);
+    memcpy(context + 0x70, &t_dr.dr7, 8);
+}
+/* Resuming at an armed execute breakpoint would hit it again at once: set EFLAGS.RF as the CPU does after a fault. */
+static void beer_dr_resume_flags(ucontext_t *uc)
+{
+    const u64 rip = (u64)uc->uc_mcontext.gregs[REG_RIP];
+    for (int s = 0; s < 4; ++s)
+        if (t_dr.armed_kind[s] && !(t_dr.armed_kind[s] & 6u) && t_dr.armed_addr[s] == rip)
+            uc->uc_mcontext.gregs[REG_EFL] |= 0x10000;
+}
+static int beer_dr_slot_of(const siginfo_t *si, const ucontext_t *uc)
+{
+    if (si->si_code != TRAP_HWBKPT) return -1;
+    const u64 rip = (u64)uc->uc_mcontext.gregs[REG_RIP];
+    for (int s = 0; s < 4; ++s)                            /* an execute breakpoint faults with RIP at its address */
+        if (t_dr.armed_kind[s] && !(t_dr.armed_kind[s] & 6u) && t_dr.armed_addr[s] == rip) return s;
+    for (int s = 0; s < 4; ++s)                            /* a data breakpoint traps after the access */
+        if ((t_dr.armed_kind[s] & 6u) && !(t_dr.armed_kind[s] & 0x80u)) return s;
+    return -1;
+}
+static int beer_thread_handle_is_current(u64 thread)
+{
+    if (thread == (u64)-2) return 1;
+    const int id = thread_id_from_handle(thread);
+    return id > 0 && (u64)g_threads[id].tid == current_windows_thread_id();
+}
+static u64 __attribute__((ms_abi)) impl_NtSetContextThreadDr(u64 thread, const void *context)
+{
+    if (!context) return 0xC000000Du;
+    const u8 *c = context;
+    u32 flags;
+    u64 dr[6], rip;
+    memcpy(&flags, c + 0x30, 4); memcpy(dr, c + 0x48, sizeof(dr)); memcpy(&rip, c + 0xf8, 8);
+    const int current = beer_thread_handle_is_current(thread);
+    u64 status;
+    if (!(flags & 0x100000u)) status = 0xC000000Du;
+    else if (flags & ~0x100010u) status = 0xC0000002u;    /* other CONTEXT parts: not supported here yet */
+    else if (thread != (u64)-2 && thread_id_from_handle(thread) < 0) status = 0xC0000008u;
+    else if (current) { beer_dr_from_context(c); status = 0; }
+    else status = 0;                                       /* another thread: recorded in the log, not applied */
+    if (beer_dr_trace() || status || !current)
+        fprintf(stderr, "[DR] NtSetContextThread(0x%llx%s) flags=0x%x dr0=%llx dr1=%llx dr2=%llx dr3=%llx dr6=%llx dr7=%llx "
+                        "rip=%llx -> 0x%llx%s\n", (unsigned long long)thread, current ? " self" : "", flags,
+                (unsigned long long)dr[0], (unsigned long long)dr[1], (unsigned long long)dr[2], (unsigned long long)dr[3],
+                (unsigned long long)dr[4], (unsigned long long)dr[5], (unsigned long long)rip,
+                (unsigned long long)status, !current && !status ? " (other thread: not applied)" : "");
+    return status;
+}
 /* Named probes preserve the previous generic STATUS_NOT_IMPLEMENTED behavior while making
  * Nt/Zw thread-context calls visible to BEER_API_TRACE.  Do not mutate a context until the
  * requested handles and ContextFlags have been observed and covered by a generic test. */
@@ -27987,9 +29005,12 @@ static u64 __attribute__((ms_abi)) impl_NtGetContextThreadProbe(u64 thread, void
          * undebugged Windows process therefore observes all AMD64 debug
          * registers clear.  Write only the requested CONTEXT group. */
         static const size_t offsets[] = { 0x48, 0x50, 0x58, 0x60, 0x68, 0x70 };
-        const u64 zero = 0;
+        const int current = beer_thread_handle_is_current(thread);
+        const u64 values[6] = { current ? t_dr.dr[0] : 0, current ? t_dr.dr[1] : 0, current ? t_dr.dr[2] : 0,
+                                current ? t_dr.dr[3] : 0, current ? t_dr.dr6 : 0, current ? t_dr.dr7 : 0 };
         status = 0;
         for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i) {
+            const u64 zero = values[i];
             local = (struct iovec){ (void *)&zero, sizeof(zero) };
             remote = (struct iovec){ (u8 *)context + offsets[i], sizeof(zero) };
             if (process_vm_writev(getpid(), &local, 1, &remote, 1, 0) != (ssize_t)sizeof(zero)) {
@@ -28003,8 +29024,6 @@ static u64 __attribute__((ms_abi)) impl_NtGetContextThreadProbe(u64 thread, void
                 (unsigned long long)thread, context, flags, (unsigned long long)status);
     return status;
 }
-static u64 __attribute__((ms_abi)) impl_NtSetContextThreadProbe(u64 thread, const void *context)
-{ (void)thread; (void)context; return 0xC0000002u; }
 static u64 __attribute__((ms_abi)) impl_NtSetInformationThread(u64 thread, u32 info_class, void *info, u32 size)
 {
     if (info_class == 4) {                                   /* ThreadAffinityMask (KAFFINITY) */
@@ -28932,6 +29951,17 @@ impl_GetCurrentDirectoryW(u32 size, u16 *buffer)
     if (!buffer || size <= length) return length + 1;
     for (u32 i = 0; i <= (u32)length; ++i) buffer[i] = (u8)path[i];
     return length;
+}
+static u64 __attribute__((ms_abi)) impl_RtlGetCurrentDirectory_U(u32 bytes, u16 *buffer)
+{
+    u16 path[PATH_MAX + 3];
+    u64 length = impl_GetCurrentDirectoryW(sizeof(path) / sizeof(*path), path);
+    if (!length || length >= sizeof(path) / sizeof(*path)) return 0;
+    u64 required = (length + 1) * sizeof(*path);
+    if (!buffer || bytes < required) return required;
+    if (beer_nt_probe_for_write(buffer, required, _Alignof(u16))) return 0;
+    memcpy(buffer, path, required);
+    return length * sizeof(*path);
 }
 static u64 __attribute__((ms_abi))
 impl_SetCurrentDirectoryA(const char *path)
@@ -31697,6 +32727,80 @@ impl_RegGetValueW(u64 key, const u16 *subkey, const u16 *value, u32 flags, u32 *
 }
 #include "platform/win32_native_info.inc"
 #include "platform/win32_native_sync.inc"
+
+/* ImageHlp works on both loaded modules and caller-owned PE mappings. */
+static u64 __attribute__((ms_abi)) impl_ImageNtHeader(const void *image)
+{
+    DosHdr dos;
+    const u64 base = (u64)(uintptr_t)image;
+    if (!base || !native_sync_read(&dos, base, sizeof(dos)) || dos.magic != MZ_MAGIC ||
+        dos.lfanew < sizeof(dos) || dos.lfanew >= 0x10000000u || base > UINT64_MAX - dos.lfanew)
+        return 0;
+    u64 header = base + dos.lfanew;
+    u32 signature;
+    return native_sync_read(&signature, header, sizeof(signature)) && signature == 0x00004550u ? header : 0;
+}
+
+/* ImageRvaToSection / ImageRvaToVa / ImageDirectoryEntryToData(Ex): RVA lookups on a PE that is either loaded or
+ * mapped as a plain file (raw section offsets). xtool walks the Oodle DLLs' export tables with these; the old
+ * NULL stub made it give up (exit 1) in FitGirl unpacks. Layout: IMAGE_NT_HEADERS = signature, FILE_HEADER (20),
+ * optional header; IMAGE_SECTION_HEADER is 40 bytes (VirtualSize +8, VirtualAddress +12, SizeOfRawData +16,
+ * PointerToRawData +20). */
+static u64 __attribute__((ms_abi)) impl_ImageRvaToSection(const u8 *nt, const void *base, u32 rva)
+{
+    (void)base;
+    if (!nt || *(const u32 *)nt != 0x00004550u) { g_last_error = 193; return 0; }   /* ERROR_BAD_EXE_FORMAT */
+    const u16 sections = *(const u16 *)(nt + 6), optional_size = *(const u16 *)(nt + 20);
+    const u8 *section = nt + 24 + optional_size;
+    for (u16 i = 0; i < sections; ++i, section += 40) {
+        const u32 va = *(const u32 *)(section + 12), vsize = *(const u32 *)(section + 8);
+        const u32 raw = *(const u32 *)(section + 16);
+        if (rva >= va && rva - va < (vsize > raw ? vsize : raw)) return (u64)(uintptr_t)section;
+    }
+    g_last_error = 87;                                           /* ERROR_INVALID_PARAMETER */
+    return 0;
+}
+static u64 __attribute__((ms_abi)) impl_ImageRvaToVa(const u8 *nt, const u8 *base, u32 rva, const u8 **last_section)
+{
+    const u8 *section = last_section ? *last_section : NULL;
+    if (section) {
+        const u32 va = *(const u32 *)(section + 12), vsize = *(const u32 *)(section + 8);
+        const u32 raw = *(const u32 *)(section + 16);
+        if (!(rva >= va && rva - va < (vsize > raw ? vsize : raw))) section = NULL;
+    }
+    if (!section) section = (const u8 *)(uintptr_t)impl_ImageRvaToSection(nt, base, rva);
+    if (!section || !base) return 0;
+    if (last_section) *last_section = section;
+    return (u64)(uintptr_t)(base + (rva - *(const u32 *)(section + 12)) + *(const u32 *)(section + 20));
+}
+static u64 __attribute__((ms_abi)) impl_ImageDirectoryEntryToDataEx(const u8 *base, u8 mapped_as_image, u16 entry,
+                                                                     u32 *size, const u8 **found_header)
+{
+    if (size) *size = 0;
+    if (found_header) *found_header = NULL;
+    const u8 *nt = (const u8 *)(uintptr_t)impl_ImageNtHeader(base);
+    if (!nt) return 0;
+    const u8 *optional = nt + 24;
+    const u16 magic = *(const u16 *)optional;
+    const u32 count = *(const u32 *)(optional + (magic == 0x20b ? 108 : 92));
+    const u8 *dirs = optional + (magic == 0x20b ? 112 : 96);
+    if (entry >= count) return 0;
+    const u32 rva = *(const u32 *)(dirs + entry * 8), length = *(const u32 *)(dirs + entry * 8 + 4);
+    if (!rva) return 0;
+    if (size) *size = length;
+    const u32 header_size = *(const u32 *)(optional + 60);       /* SizeOfHeaders (same offset in both forms) */
+    if (mapped_as_image || rva < header_size) return (u64)(uintptr_t)(base + rva);
+    const u8 *section = NULL;
+    const u64 va = impl_ImageRvaToVa(nt, base, rva, &section);
+    if (found_header) *found_header = section;
+    return va;
+}
+static u64 __attribute__((ms_abi)) impl_ImageDirectoryEntryToData(const u8 *base, u8 mapped_as_image, u16 entry,
+                                                                   u32 *size)
+{
+    return impl_ImageDirectoryEntryToDataEx(base, mapped_as_image, entry, size, NULL);
+}
+
 #include "platform/win32_uxtheme.inc"
 #include "platform/win32_user_misc.inc"
 #include "platform/win32_crypt32.inc"
@@ -31795,6 +32899,7 @@ static ImplEntry g_impls[] = {
     {"AlpcGetMessageAttribute",                 (ImplFn)impl_AlpcGetMessageAttribute},
     {"RtlGetNtVersionNumbers",                  (ImplFn)impl_RtlGetNtVersionNumbers},
     {"GetVersionExW",                           (ImplFn)impl_GetVersionExW},
+    {"GetProductInfo",                          (ImplFn)impl_GetProductInfo},
     {"GetVersionExA",                           (ImplFn)impl_GetVersionExA},
     {"WinHttpCheckPlatform",                    (ImplFn)impl_WinHttpCheckPlatform},
     {"WinHttpCrackUrl",                         (ImplFn)impl_WinHttpCrackUrl},
@@ -31828,6 +32933,7 @@ static ImplEntry g_impls[] = {
     {"ConvertInterfaceNameToLuidW",             (ImplFn)impl_ConvertInterfaceNameToLuidW},
     {"ConvertLengthToIpv4Mask",                 (ImplFn)impl_ConvertLengthToIpv4Mask},
     {"GetUnicastIpAddressTable",                (ImplFn)impl_GetUnicastIpAddressTable},
+    {"SendARP",                                 (ImplFn)impl_SendARP},
     {"GetAnycastIpAddressTable",                (ImplFn)impl_GetAnycastIpAddressTable},
     {"GetFriendlyIfIndex",                      (ImplFn)impl_GetFriendlyIfIndex},
     {"GetIpAddrTable",                          (ImplFn)impl_GetIpAddrTable},
@@ -31853,6 +32959,9 @@ static ImplEntry g_impls[] = {
     {"RtlAddFunctionTable",                   (ImplFn)impl_RtlAddFunctionTable},
     {"RtlDeleteFunctionTable",                (ImplFn)impl_RtlDeleteFunctionTable},
     {"RtlInstallFunctionTableCallback",       (ImplFn)impl_RtlInstallFunctionTableCallback},
+    {"RtlAddGrowableFunctionTable",           (ImplFn)impl_RtlAddGrowableFunctionTable},
+    {"RtlGrowFunctionTable",                  (ImplFn)impl_RtlGrowFunctionTable},
+    {"RtlDeleteGrowableFunctionTable",        (ImplFn)impl_RtlDeleteGrowableFunctionTable},
     {"RtlVirtualUnwind",                      (ImplFn)impl_RtlVirtualUnwind},
     {"RtlCaptureContext",                     (ImplFn)impl_RtlCaptureContext},
     /* Modules */
@@ -31901,6 +33010,10 @@ static ImplEntry g_impls[] = {
     {"ZwAllocateVirtualMemoryEx",             (ImplFn)impl_NtAllocateVirtualMemoryEx},
     {"NtAllocateVirtualMemory",               (ImplFn)impl_NtAllocateVirtualMemory},
     {"ZwAllocateVirtualMemory",               (ImplFn)impl_NtAllocateVirtualMemory},
+    {"NtGetWriteWatch",                        (ImplFn)impl_NtGetWriteWatch},
+    {"NtResetWriteWatch",                      (ImplFn)impl_NtResetWriteWatch},
+    {"GetWriteWatch",                          (ImplFn)impl_GetWriteWatch},
+    {"ResetWriteWatch",                        (ImplFn)impl_ResetWriteWatch},
     {"NtFreeVirtualMemory",                   (ImplFn)impl_NtFreeVirtualMemory},
     {"ZwFreeVirtualMemory",                   (ImplFn)impl_NtFreeVirtualMemory},
     {"GetNumaHighestNodeNumber",              (ImplFn)impl_GetNumaHighestNodeNumber},
@@ -31923,6 +33036,7 @@ static ImplEntry g_impls[] = {
     {"GetSystemTimeAsFileTime",               (ImplFn)impl_GetSystemTimeAsFileTime},
     {"QueryPerformanceCounter",               (ImplFn)impl_QueryPerformanceCounter},
     {"QueryPerformanceFrequency",             (ImplFn)impl_QueryPerformanceFrequency},
+    {"NtQueryPerformanceCounter",             (ImplFn)impl_NtQueryPerformanceCounter},
     /* Error */
     {"GetLastError",                          (ImplFn)impl_GetLastError},
     {"SetLastError",                          (ImplFn)impl_SetLastError},
@@ -31934,8 +33048,8 @@ static ImplEntry g_impls[] = {
     {"Wow64SetThreadContext",                 (ImplFn)impl_Wow64GetSetThreadContext},
     {"NtGetContextThread",                    (ImplFn)impl_NtGetContextThreadProbe},
     {"ZwGetContextThread",                    (ImplFn)impl_NtGetContextThreadProbe},
-    {"NtSetContextThread",                    (ImplFn)impl_NtSetContextThreadProbe},
-    {"ZwSetContextThread",                    (ImplFn)impl_NtSetContextThreadProbe},
+    {"NtSetContextThread",                    (ImplFn)impl_NtSetContextThreadDr},
+    {"ZwSetContextThread",                    (ImplFn)impl_NtSetContextThreadDr},
     {"NtSetInformationThread",                (ImplFn)impl_NtSetInformationThreadNative},
     {"ZwSetInformationThread",                (ImplFn)impl_NtSetInformationThreadNative},
     {"FatalAppExitA",                         (ImplFn)impl_FatalAppExitA},
@@ -32150,6 +33264,22 @@ static ImplEntry g_impls[] = {
     {"NtQueryInformationThread",              (ImplFn)impl_NtQueryInformationThread},
     {"ZwQueryInformationThread",              (ImplFn)impl_NtQueryInformationThread},
     {"NtCreateEvent",                         (ImplFn)impl_NtCreateEvent},
+    {"BaseGetNamedObjectDirectory",           (ImplFn)impl_BaseGetNamedObjectDirectory},
+    {"NtOpenDirectoryObject",                (ImplFn)impl_NtOpenDirectoryObject},
+    {"NtCreateMutant",                        (ImplFn)impl_NtCreateMutant},
+    {"NtOpenMutant",                          (ImplFn)impl_NtOpenMutant},
+    {"NtReleaseMutant",                       (ImplFn)impl_NtReleaseMutant},
+    {"NtCreateSemaphore",                     (ImplFn)impl_NtCreateSemaphore},
+    {"NtReleaseSemaphore",                    (ImplFn)impl_NtReleaseSemaphore},
+    {"NtWaitForSingleObject",                 (ImplFn)impl_NtWaitForSingleObject},
+    {"NtWaitForMultipleObjects",              (ImplFn)impl_NtWaitForMultipleObjects},
+    {"ZwWaitForMultipleObjects",              (ImplFn)impl_NtWaitForMultipleObjects},
+    {"ImageNtHeader",                          (ImplFn)impl_ImageNtHeader},
+    {"ImageRvaToSection",                      (ImplFn)impl_ImageRvaToSection},
+    {"ImageRvaToVa",                           (ImplFn)impl_ImageRvaToVa},
+    {"ImageDirectoryEntryToData",              (ImplFn)impl_ImageDirectoryEntryToData},
+    {"ImageDirectoryEntryToDataEx",            (ImplFn)impl_ImageDirectoryEntryToDataEx},
+    {"RtlGetCurrentDirectory_U",              (ImplFn)impl_RtlGetCurrentDirectory_U},
     {"ZwCreateEvent",                         (ImplFn)impl_NtCreateEvent},
     {"NtSetEvent",                            (ImplFn)impl_NtSetEvent},
     {"ZwSetEvent",                            (ImplFn)impl_NtSetEvent},
@@ -32159,6 +33289,14 @@ static ImplEntry g_impls[] = {
     {"ZwClearEvent",                          (ImplFn)impl_NtClearEvent},
     {"NtCreateThreadEx",                      (ImplFn)impl_NtCreateThreadEx},
     {"ZwCreateThreadEx",                      (ImplFn)impl_NtCreateThreadEx},
+    {"NtOpenThread",                          (ImplFn)impl_NtOpenThread},
+    {"ZwOpenThread",                          (ImplFn)impl_NtOpenThread},
+    {"NtSuspendThread",                       (ImplFn)impl_NtSuspendThread},
+    {"NtTerminateProcess",                    (ImplFn)impl_NtTerminateProcess},
+    {"ZwTerminateProcess",                    (ImplFn)impl_NtTerminateProcess},
+    {"ZwSuspendThread",                       (ImplFn)impl_NtSuspendThread},
+    {"NtResumeThread",                        (ImplFn)impl_NtResumeThread},
+    {"ZwResumeThread",                        (ImplFn)impl_NtResumeThread},
     {"NtQueryVirtualMemory",                  (ImplFn)impl_NtQueryVirtualMemory},
     {"ZwQueryVirtualMemory",                  (ImplFn)impl_NtQueryVirtualMemory},
     {"NtDelayExecution",                      (ImplFn)impl_NtDelayExecution},
@@ -32279,6 +33417,7 @@ static ImplEntry g_impls[] = {
     {"ZwOpenSection",                         (ImplFn)impl_NtOpenSection},
     {"GetLogicalProcessorInformation",        (ImplFn)impl_GetLogicalProcessorInformation},
     {"GetLogicalProcessorInformationEx",      (ImplFn)impl_GetLogicalProcessorInformationEx},
+    {"GetSystemCpuSetInformation",            (ImplFn)impl_GetSystemCpuSetInformation},
     {"CM_Locate_DevNodeA",                   (ImplFn)impl_CM_Locate_DevNodeA},
     {"CM_Locate_DevNodeW",                   (ImplFn)impl_CM_Locate_DevNodeW},
     {"CM_Locate_DevNode",                    (ImplFn)impl_CM_Locate_DevNodeW},
@@ -32305,6 +33444,7 @@ static ImplEntry g_impls[] = {
     {"SetupDiEnumDeviceInterfaces",           (ImplFn)impl_SetupDiEnumDeviceInterfaces},
     {"SetupDiGetDeviceRegistryPropertyA",     (ImplFn)impl_SetupDiGetDeviceRegistryPropertyA},
     {"SetupDiGetDeviceRegistryPropertyW",     (ImplFn)impl_SetupDiGetDeviceRegistryPropertyW},
+    {"SetupDiGetDevicePropertyW",             (ImplFn)impl_SetupDiGetDevicePropertyW},
     {"SetupDiDestroyDeviceInfoList",          (ImplFn)impl_SetupDiDestroyDeviceInfoList},
     {"GlobalMemoryStatusEx",                  (ImplFn)impl_GlobalMemoryStatusEx},
     {"Direct3DCreate9",                       (ImplFn)impl_Direct3DCreate9},
@@ -32366,6 +33506,7 @@ static ImplEntry g_impls[] = {
     {"GetDriveTypeW",                         (ImplFn)impl_GetDriveTypeW},
     {"GetDriveTypeA",                         (ImplFn)impl_GetDriveTypeA},
     /* User info */
+    {"GetCurrentHwProfileW",                  (ImplFn)impl_GetCurrentHwProfileW},
     {"GetUserNameW",                          (ImplFn)impl_GetUserNameW},
     {"GetUserNameA",                          (ImplFn)impl_GetUserNameA},
     /* Shell */
@@ -32392,6 +33533,8 @@ static ImplEntry g_impls[] = {
     {"CoCreateGuid",                          (ImplFn)impl_CoCreateGuid},
     {"D2D1CreateFactory",                     (ImplFn)impl_D2D1CreateFactory},
     {"CoCreateInstance",                      (ImplFn)impl_CoCreateInstance},
+    {"CoCreateInstanceEx",                    (ImplFn)impl_CoCreateInstanceEx},
+    {"CallNtPowerInformation",                (ImplFn)impl_CallNtPowerInformation},
     {"CoSetProxyBlanket",                         (ImplFn)impl_CoSetProxyBlanket},
     /* Media Foundation: typed, output-clearing boundaries. */
     {"MFStartup",                             (ImplFn)beer_mf_startup},
@@ -32499,6 +33642,10 @@ static ImplEntry g_impls[] = {
     {"GetCommandLineA",                       (ImplFn)impl_GetCommandLineA},
     {"GetVolumePathNameW",                    (ImplFn)impl_GetVolumePathNameW},
     {"GetVolumeNameForVolumeMountPointW",     (ImplFn)impl_GetVolumeNameForVolumeMountPointW},
+    {"FindFirstVolumeW",                       (ImplFn)impl_FindFirstVolumeW},
+    {"FindNextVolumeW",                        (ImplFn)impl_FindNextVolumeW},
+    {"FindVolumeClose",                        (ImplFn)impl_FindVolumeClose},
+    {"GetVolumePathNamesForVolumeNameW",       (ImplFn)impl_GetVolumePathNamesForVolumeNameW},
     {"GetVolumePathNameA",                    (ImplFn)impl_GetVolumePathNameA},
     {"GetCommandLineW",                       (ImplFn)impl_GetCommandLineW},
     {"GetStartupInfoW",                       (ImplFn)impl_GetStartupInfoW},
@@ -32563,6 +33710,7 @@ static ImplEntry g_impls[] = {
     {"CreateMutexExW",                        (ImplFn)impl_CreateMutexExW},
     {"ReleaseMutex",                          (ImplFn)impl_ReleaseMutex},
     {"OpenMutexA",                            (ImplFn)impl_OpenMutexA},
+    {"OpenMutexW",                            (ImplFn)impl_OpenMutexW},
     /* Sleep / timing */
     {"Sleep",                                 (ImplFn)impl_Sleep},
     {"SleepEx",                               (ImplFn)impl_SleepEx},
@@ -32610,6 +33758,7 @@ static ImplEntry g_impls[] = {
     {"RegisterSuspendResumeNotification",     (ImplFn)impl_RegisterSuspendResumeNotification},
     {"UnregisterSuspendResumeNotification",   (ImplFn)impl_UnregisterSuspendResumeNotification},
     {"GetDesktopWindow",                      (ImplFn)impl_GetDesktopWindow},
+    {"GetShellWindow",                        (ImplFn)impl_GetShellWindow},
     {"GetProcessWindowStation",               (ImplFn)impl_GetProcessWindowStation},
     {"GetThreadDesktop",                      (ImplFn)impl_GetThreadDesktop},
     {"GetUserObjectInformationW",             (ImplFn)impl_GetUserObjectInformationW},
@@ -32682,6 +33831,7 @@ static ImplEntry g_impls[] = {
     {"GetDiskFreeSpaceExW",                   (ImplFn)impl_GetDiskFreeSpaceExW},
     {"CreateFileA",                           (ImplFn)impl_CreateFileA},
     {"CreateFileW",                           (ImplFn)impl_CreateFileW},
+    {"CreateFile2",                           (ImplFn)impl_CreateFile2},
     {"CreateFileMappingW",                    (ImplFn)impl_CreateFileMappingW},
     {"MapViewOfFile",                         (ImplFn)impl_MapViewOfFile},
     {"UnmapViewOfFile",                       (ImplFn)impl_UnmapViewOfFile},
@@ -33845,6 +34995,18 @@ static void fake_pe_exports_build(void)
         qsort(module->exports, module->export_count, sizeof(*module->exports), fake_pe_name_cmp);
         u8 *p = (u8 *)module->base;
         if (mprotect(p, FAKE_PE_SIZE, PROT_READ | PROT_WRITE) != 0) continue;
+        if (module->base == HMOD_NTDLL) {
+            /* "jmp [rip+0]; dq beer_call_init_routine_return": TLS callbacks and DllMain return through ntdll,
+             * as on Windows. Protection code finds ntdll by rounding its return address down to 64 KiB and
+             * stepping back to the "MZ"; from Beer's host code that walk ran off the loader mapping
+             * (Phantom Blade Zero's TLS callback faulted at 0x555555550000). */
+            u8 *stub = p + FAKE_PE_NTDLL_INIT_RETURN_RVA;
+            static const u8 jump[6] = { 0xff, 0x25, 0, 0, 0, 0 };
+            memcpy(stub, jump, sizeof(jump));
+            const u64 target = (u64)(uintptr_t)beer_call_init_routine_return;
+            memcpy(stub + 6, &target, 8);
+            g_init_routine_ntdll_return = (u64)(uintptr_t)stub;
+        }
         u32 off = FAKE_PE_EDATA_RVA + 0x200;
         u32 funcs = off; off += (u32)(module->export_count * 4);
         u32 name_rvas = off; off += (u32)(module->export_count * 4);
@@ -33861,7 +35023,7 @@ static void fake_pe_exports_build(void)
         if (strings > stubs ||
             (size_t)stubs + (module->export_count +
                 (module->base == HMOD_NTDLL ? service_count : 0)) * FAKE_PE_STUB_SLOT >
-                (module->base == HMOD_NTDLL ? FAKE_PE_NTDLL_PRIVATE_RVA : FAKE_PE_SIZE)) {
+                (module->base == HMOD_NTDLL ? FAKE_PE_NTDLL_DATA_RVA : FAKE_PE_SIZE)) {
             fprintf(stderr, "[PE] synthetic %s export image exceeds section layout\n",
                     module->name);
             module->export_count = 0;
@@ -33980,6 +35142,12 @@ static void fake_pe_exports_build(void)
         mprotect(p, FAKE_PE_TEXT_RVA, PROT_READ);
         mprotect(p + FAKE_PE_TEXT_RVA, FAKE_PE_SIZE - FAKE_PE_TEXT_RVA,
                  PROT_READ | PROT_EXEC);
+        if (module->base == HMOD_NTDLL) {
+            mprotect(p + FAKE_PE_NTDLL_DATA_RVA, 0x1000, PROT_READ | PROT_WRITE);
+            void *lock = p + FAKE_PE_NTDLL_FAST_PEB_LOCK_RVA;
+            impl_InitializeCriticalSection(lock);
+            g_ntdll_fast_peb_lock = (u64)(uintptr_t)lock;      /* PEB->FastPebLock: set by setup_teb_peb / init_peb_loader_data */
+        }
         fprintf(stderr, "[PE] synthetic %s: %zu owned exports\n", module->name, emitted);
     }
     g_fake_pe_ready = 1;
@@ -34204,7 +35372,7 @@ static void pe_load(const char *path)
     g_delta = (u64)g_img - preferred;
 
     /* ── copy headers ── */
-    memcpy(g_img, file, nt->opt.sz_headers);
+    memcpy(g_img, file, pe_header_copy_size(nt->opt.sz_headers, (u64)st.st_size, imgsz));
 
     /* ── copy sections ── */
     SecHdr *secs = (SecHdr *)((u8 *)&nt->opt + nt->file.opthdr_sz);
@@ -34297,6 +35465,14 @@ guest_oodle_decompress_trace(const void *compressed, s64 compressed_size,
 }
 
 static u64 guest_dll_resolve_forwarder(GuestDll *from, const char *forwarder, int depth);
+static ImplFn find_builtin_ordinal(const char *module, u16 ordinal)
+{
+    for (size_t i = 0; i < BEER_MODULE_ORDINAL_COUNT; ++i)
+        if (beer_module_ordinals[i].ordinal == ordinal && !strcasecmp(beer_module_ordinals[i].module, module))
+            return find_impl(beer_module_ordinals[i].name);
+    return NULL;
+}
+
 static u64 guest_dll_export_by_ordinal(GuestDll *dll, u32 ordinal)
 {
     if (!dll || !dll->image) return 0;
@@ -34503,10 +35679,8 @@ static void guest_dll_resolve_imports(GuestDll *dll)
             if (!implementation && !function &&
                 !strcmp(dependency_lower, "wldap32.dll"))
                 implementation = wldap_ordinal_impl((u16)(ilt[i] & 0xffff));
-            for (size_t e = 0; !implementation && !function && e < BEER_MODULE_ORDINAL_COUNT; ++e)
-                if (beer_module_ordinals[e].ordinal == (u16)(ilt[i] & 0xffff) &&
-                    !strcmp(beer_module_ordinals[e].module, dependency_lower))
-                    implementation = find_impl(beer_module_ordinals[e].name);   /* Windows ordinal ABI */
+            if (!implementation && !function)
+                implementation = find_builtin_ordinal(dependency_lower, (u16)ilt[i]);
             int api_set_contract = !strncmp(dependency_lower, "api-ms-", 7) ||
                                    !strncmp(dependency_lower, "ext-ms-", 7);
             /* API-set DLLs are contracts forwarded into the Windows runtime,
@@ -34593,9 +35767,9 @@ static GuestDll *guest_dll_load_locked(const char *name);
 static GuestDll *guest_dll_load(const char *name)
 {
     if (!g_loader_critical_section_ready) return guest_dll_load_locked(name);
-    impl_EnterCriticalSection(&g_loader_critical_section);
+    impl_EnterCriticalSection(g_loader_critical_section);
     GuestDll *dll = guest_dll_load_locked(name);
-    impl_LeaveCriticalSection(&g_loader_critical_section);
+    impl_LeaveCriticalSection(g_loader_critical_section);
     return dll;
 }
 
@@ -34665,7 +35839,7 @@ static GuestDll *guest_dll_load_locked(const char *name)
         munmap(file, (size_t)st.st_size); return NULL;
     }
     dll->delta = (u64)dll->image - dll->preferred_base;
-    memcpy(dll->image, file, nt->opt.sz_headers);
+    memcpy(dll->image, file, pe_header_copy_size(nt->opt.sz_headers, (u64)st.st_size, dll->image_size));
     SecHdr *sections = (SecHdr *)((u8 *)&nt->opt + nt->file.opthdr_sz);
     for (u16 i = 0; i < nt->file.nsections; ++i) {
         SecHdr *section = &sections[i];
@@ -35107,6 +36281,7 @@ static volatile int g_exe_tls_attached;   /* set once the process-attach pass ov
 /* slot is what RAX holds at entry: for a TLS callback, the address of its entry in AddressOfCallBacks (the
  * loader walks that array; Wine leaves RAX there and the callback in R10, and RE9's protection consumes RAX). */
 extern u64 beer_call_init_routine(void *fn, void *image, u32 reason, u64 slot);
+
 /* ntdll code "jmp [rip+0]; dq beer_call_init_routine_return": the routine returns through it, so its return
  * address lies in ntdll as when the Windows loader (LdrpCallInitRoutine) calls it. Zero until ntdll is built. */
 __asm__(
@@ -35142,8 +36317,16 @@ __asm__(
     "    xor %edi, %edi\n"
     "    sub $0x20, %rsp\n"
     "    movb $1, %fs:beer_win32_syscall_selector@tpoff\n"   /* guest code: its system calls are served */
-    "    call *%r10\n"
-    "    movb $0, %fs:beer_win32_syscall_selector@tpoff\n"
+    "    mov g_init_routine_ntdll_return(%rip), %r11\n"
+    "    test %r11, %r11\n"
+    "    jz 1f\n"
+    "    push %r11\n"              /* return address in ntdll, as from LdrpCallInitRoutine: the same */
+    "    jmp *%r10\n"              /* frame a call makes; the stub jumps back to the label below */
+    ".global beer_call_init_routine_return\n"
+    "beer_call_init_routine_return:\n"
+    "    jmp 2f\n"
+    "1:  call *%r10\n"
+    "2:  movb $0, %fs:beer_win32_syscall_selector@tpoff\n"
     "    add $0x20, %rsp\n"
     "    pop %rsi\n"
     "    pop %rdi\n"
@@ -35286,9 +36469,9 @@ static void guest_dll_notify_loaded(GuestDll *dll)
 static void guest_dll_initialize_one(GuestDll *dll)
 {
     if (dll->entry_called || dll->initializing) return;
-    impl_EnterCriticalSection(&g_loader_critical_section);
+    impl_EnterCriticalSection(g_loader_critical_section);
     if (dll->entry_called || dll->initializing) {
-        impl_LeaveCriticalSection(&g_loader_critical_section);
+        impl_LeaveCriticalSection(g_loader_critical_section);
         return;
     }
     NtHdrs64 *nt = (NtHdrs64 *)(dll->image + ((DosHdr *)dll->image)->lfanew);
@@ -35298,7 +36481,7 @@ static void guest_dll_initialize_one(GuestDll *dll)
     if (!nt->opt.entry_rva) {
         dll->entry_called = 1;
         dll->initializing = 0;
-        impl_LeaveCriticalSection(&g_loader_critical_section);
+        impl_LeaveCriticalSection(g_loader_critical_section);
         return;
     }
     sigjmp_buf init_guard;
@@ -35365,7 +36548,7 @@ static void guest_dll_initialize_one(GuestDll *dll)
     if (!result)
         fprintf(stderr, "[PE DLL] warning: %s rejected DLL_PROCESS_ATTACH; exports may be unavailable\n",
                 dll->name);
-    impl_LeaveCriticalSection(&g_loader_critical_section);
+    impl_LeaveCriticalSection(g_loader_critical_section);
 }
 
 static void guest_dll_initialize_all(void)
@@ -35606,10 +36789,13 @@ static void pe_imports(void)
             GuestDll *guest = guest_dll_find(dll);
             char import_lower[64];
             lowercase_dll_basename(dll, import_lower, sizeof(import_lower));
+            if (!real && import_by_ordinal)
+                real = find_builtin_ordinal(import_lower, (u16)ilt[i]);
             int crt_api_set = !strncmp(import_lower, "api-ms-win-crt-", 15);
             if (!guest && crt_api_set)
                 guest = guest_dll_find("ucrtbase.dll");
-            u64 guest_export = (guest && fn_only) ? guest_dll_export(guest, fn_only) : 0;
+            u64 guest_export = !guest ? 0 : import_by_ordinal
+                ? guest_dll_export_by_ordinal(guest, (u16)ilt[i]) : guest_dll_export(guest, fn_only);
             if (!guest && fn_only && beer_is_vulkan_module(import_lower) && !getenv("BEER_ALLOW_GUEST_VULKAN"))
                 guest_export = (u64)beer_vkbridge_get_proc(fn_only);   /* statically linked vulkan-1.lib */
             /* Prefer the bundled UCRT for its API-set surface even when Beer
@@ -35861,8 +37047,37 @@ _Static_assert(offsetof(WinProcessParameters, CommandLine) == 0x70,
  * those threads to observe an invalid process environment. */
 static WinPEB *g_process_peb;
 
+/* The Windows path PEB->Ldr publishes for the module image containing address, or NULL. This covers
+ * Beer's built-in system modules (ntdll, kernel32, user32, ...) and compatibility modules, which have
+ * loader entries and PE images but no GuestDll record. Entries are append-only for the process lifetime. */
+static const char *peb_loader_file_name_at(u64 address)
+{
+    if (!g_process_peb || !g_process_peb->Ldr) return NULL;
+    WinPebLdrData *ldr = (WinPebLdrData *)(uintptr_t)g_process_peb->Ldr;
+    if (!ldr->Initialized) return NULL;
+    WinListEntry *head = &ldr->InLoadOrderModuleList;
+    WinListEntry *link = (WinListEntry *)(uintptr_t)head->Flink;
+    for (int guard = 0; link && link != head && guard < 4096;
+         ++guard, link = (WinListEntry *)(uintptr_t)link->Flink) {
+        const WinLdrDataTableEntry *entry = (const WinLdrDataTableEntry *)link;
+        if (!entry->DllBase || address < entry->DllBase || address - entry->DllBase >= entry->SizeOfImage) continue;
+        const u16 *text = (const u16 *)(uintptr_t)entry->FullDllName.Buffer;
+        const size_t chars = entry->FullDllName.Length / 2;
+        static __thread char name[PATH_MAX];
+        if (!text || !chars || chars >= sizeof(name)) return NULL;
+        for (size_t i = 0; i < chars; ++i) {
+            if (text[i] >= 0x80) return NULL;
+            name[i] = (char)text[i];
+        }
+        name[chars] = 0;
+        return name;
+    }
+    return NULL;
+}
+
 /* MemoryMappedFilenameInformation: a UNICODE_STRING followed by its text, the NT device path of the file
- * mapped at the address. File-backed views here are the executable and the guest DLL images. */
+ * mapped at the address. File-backed views are the executable, the guest DLL images, and the module
+ * images PEB->Ldr lists. */
 static u64 nt_query_mapped_file_name(u64 address, void *buffer, u64 length, u64 *returned)
 {
     u64 module = 0;
@@ -35870,7 +37085,7 @@ static u64 nt_query_mapped_file_name(u64 address, void *buffer, u64 length, u64 
     for (int i = 0; !module && i < g_guest_dll_count; ++i)
         if (address >= (u64)g_guest_dlls[i].image && address < (u64)g_guest_dlls[i].image + g_guest_dlls[i].image_size)
             module = (u64)g_guest_dlls[i].image;
-    const char *dos = module ? module_file_name(module) : NULL;
+    const char *dos = module ? module_file_name(module) : peb_loader_file_name_at(address);
     const char *device = dos && dos[0] && dos[1] == ':' && dos[2] == '\\' ? beer_dos_drive_device((u8)dos[0]) : NULL;
     if (!device) return 0xC0000141u;                                 /* STATUS_INVALID_ADDRESS: no mapped file */
     const size_t chars = strlen(device) + strlen(dos + 2);
@@ -35900,7 +37115,17 @@ impl_NtQueryVirtualMemory(u64 process, void *base, u32 info_class, void *buffer,
     if (info_class == 2) return nt_query_mapped_file_name((u64)(uintptr_t)base, buffer, length, returned);
     if (info_class != 0) return STATUS_INVALID_INFO_CLASS;
     if (length < sizeof(BeerMemoryBasicInformation)) return STATUS_INFO_LENGTH_MISMATCH;
+    /* Above MmHighestUserAddress (0x7FFFFFFEFFFF) there is nothing to describe. Protections walk the address space
+     * region by region until this fails; reporting the host's stack top and vsyscall page (and then succeeding at
+     * 0xFFFFFFFFFFFFFFFF forever) kept PBZ's walk looping. */
+    if ((u64)(uintptr_t)base > 0x00007FFFFFFEFFFFull) return 0xC000000Du;
     const u64 got = impl_VirtualQuery(base, buffer, length);
+    if (getenv("BEER_VQ_TRACE") && got) {
+        const u64 *m = buffer;   /* BaseAddress, AllocationBase, AllocationProtect(+PartitionId), RegionSize, State/Protect, Type */
+        fprintf(stderr, "[VQ] %p -> base %llx allocbase %llx allocprot %x size %llx state %x protect %x type %x\n", base,
+                (unsigned long long)m[0], (unsigned long long)m[1], (u32)m[2], (unsigned long long)m[3], (u32)m[4],
+                (u32)(m[4] >> 32), (u32)m[5]);
+    }
     if (!got) return 0xC000000Du;                  /* STATUS_INVALID_PARAMETER (address outside user space) */
     if (returned) *returned = got;
     return 0;
@@ -36369,6 +37594,7 @@ static void publish_static_import_identities(u8 *image)
 
 static void init_peb_loader_data(WinPebLdrData *ldr)
 {
+    if (g_process_peb && g_ntdll_fast_peb_lock) *(u64 *)((u8 *)g_process_peb + 0x38) = g_ntdll_fast_peb_lock;
     /* Custom import resolvers walk PEB->Ldr instead of calling
      * GetModuleHandle. Publish emulated system modules as well as file-backed
      * guest DLLs; omitting ntdll/kernel32 leaves their resolver targets NULL
@@ -36449,6 +37675,12 @@ static void init_peb_loader_data(WinPebLdrData *ldr)
         if (!base_name || (windows_base && windows_base > base_name)) base_name = windows_base;
         base_name = base_name ? base_name + 1 : full_name;
 
+        /* Windows lists only mapped images. A module without one (DllBase 0) sent native list walkers that
+         * check each base's "MZ" to address 0 (Phantom Blade Zero's protection, TLS callback 6). */
+        if (!image_base) {
+            fprintf(stderr, "[PEB] %s has no image: left out of the loader lists\n", base_name);
+            continue;
+        }
         entry->DllBase = image_base;
         entry->EntryPoint = entry_point;
         entry->Flags = index ? 0x000CC004u : 0x00004000u;   /* DLLs: IMAGE_DLL|ENTRY_PROCESSED|PROCESS_ATTACH_CALLED|...; exe: ENTRY_PROCESSED */
@@ -36479,15 +37711,19 @@ static void init_peb_loader_data(WinPebLdrData *ldr)
 static void setup_teb_peb(void)
 {
     WinTEB *teb = (WinTEB *)alloc_teb_for_thread();
+    g_main_teb = teb;
 
     WinPEB *peb = mmap(NULL, sizeof(WinPEB), PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (peb == MAP_FAILED) die("mmap(PEB): %s", strerror(errno));
     memset(peb, 0, sizeof(*peb));
     g_process_peb = peb;
-    impl_InitializeCriticalSection(&g_loader_critical_section);
+    /* The loader lock, PEB_LDR_DATA and the TLS bitmaps are ntdll data on Windows, and protection code walks from
+     * the PEB's pointers to them back to ntdll's "MZ" (Phantom Blade Zero). ntdll is built before this (pe_load). */
+    impl_InitializeCriticalSection(g_loader_critical_section);
     g_loader_critical_section_ready = 1;
-    peb->LoaderLock = (u64)(uintptr_t)&g_loader_critical_section;
+    peb->LoaderLock = (u64)(uintptr_t)g_loader_critical_section;
+    if (g_ntdll_fast_peb_lock) *(u64 *)((u8 *)peb + 0x38) = g_ntdll_fast_peb_lock;   /* PEB->FastPebLock (ntdll) */
 
     /* StackBase/StackLimit are already filled in by alloc_teb_for_thread()
      * with this (main) thread's real stack bounds — do NOT override them
@@ -36517,6 +37753,33 @@ static void setup_teb_peb(void)
     for (int i = 0; i < g_guest_dll_count; ++i)
         publish_static_import_identities(g_guest_dlls[i].image);
     init_peb_loader_data(ldr);
+    /* The loader lock, PEB_LDR_DATA and the TLS bitmaps are ntdll data on Windows; protection code walks from the
+     * PEB's pointers back to ntdll's "MZ" (Phantom Blade Zero). ntdll exists once the loader lists are built. */
+    u8 *ntdll_data = g_ntdll_fast_peb_lock ? (u8 *)(uintptr_t)(HMOD_NTDLL + FAKE_PE_NTDLL_DATA_RVA) : NULL;
+    if (ntdll_data) {
+        WinPebLdrData *moved = (WinPebLdrData *)(ntdll_data + 0x300);
+        memcpy(moved, ldr, sizeof(*ldr));
+        WinListEntry *heads[3][2] = {
+            { &ldr->InLoadOrderModuleList, &moved->InLoadOrderModuleList },
+            { &ldr->InMemoryOrderModuleList, &moved->InMemoryOrderModuleList },
+            { &ldr->InInitializationOrderModuleList, &moved->InInitializationOrderModuleList } };
+        for (int i = 0; i < 3; ++i) {
+            WinListEntry *old = heads[i][0], *now = heads[i][1];
+            if ((u64)(uintptr_t)old->Flink == (u64)(uintptr_t)old) {          /* empty list */
+                now->Flink = now->Blink = (u64)(uintptr_t)now;
+            } else {
+                ((WinListEntry *)(uintptr_t)old->Flink)->Blink = (u64)(uintptr_t)now;
+                ((WinListEntry *)(uintptr_t)old->Blink)->Flink = (u64)(uintptr_t)now;
+            }
+        }
+        peb->Ldr = (u64)(uintptr_t)moved;
+        munmap(ldr, sizeof(*ldr));
+        ldr = moved;
+        WIN_CS *lock = (WIN_CS *)(ntdll_data + 0x380);                 /* nothing holds it yet: single-threaded */
+        impl_InitializeCriticalSection(lock);
+        g_loader_critical_section = lock;
+        peb->LoaderLock = (u64)(uintptr_t)lock;
+    }
     fake_pe_rebind_imports(g_img);
     for (int i = 0; i < g_guest_dll_count; ++i) fake_pe_rebind_imports(g_guest_dlls[i].image);
     guest_dll_load_pending_dependencies();
@@ -36601,11 +37864,17 @@ static void setup_teb_peb(void)
          * too). Protection code compares parts of this state with what a normally started process has. */
         u8 *raw = (u8 *)peb;
         const OptHdr64 *opt = &((NtHdrs64 *)(g_img + ((DosHdr *)g_img)->lfanew))->opt;
-        static u32 tls_bitmap_bits[2];
-        static struct { u32 size; u32 pad; u64 buffer; } tls_bitmap;
-        tls_bitmap.size = 64;
-        tls_bitmap.buffer = (u64)(uintptr_t)tls_bitmap_bits;
-        *(u64 *)(raw + 0x078) = (u64)(uintptr_t)&tls_bitmap;              /* TlsBitmap */
+        /* RTL_BITMAPs in ntdll whose buffers are the PEB's own TlsBitmapBits / TlsExpansionBitmapBits, as on
+         * Windows (static fallback when ntdll is not built). */
+        static struct { u32 size; u32 pad; u64 buffer; } tls_bitmap_fallback[2];
+        typedef struct { u32 size; u32 pad; u64 buffer; } BeerRtlBitmap;
+        BeerRtlBitmap *tls_bitmap = ntdll_data ? (BeerRtlBitmap *)(ntdll_data + 0x200) : (BeerRtlBitmap *)tls_bitmap_fallback;
+        tls_bitmap[0].size = 64;
+        tls_bitmap[0].buffer = (u64)(uintptr_t)(raw + 0x080);                /* TlsBitmapBits[2] */
+        tls_bitmap[1].size = 1024;
+        tls_bitmap[1].buffer = (u64)(uintptr_t)(raw + 0x240);                /* TlsExpansionBitmapBits[32] */
+        *(u64 *)(raw + 0x078) = (u64)(uintptr_t)&tls_bitmap[0];            /* TlsBitmap */
+        *(u64 *)(raw + 0x238) = (u64)(uintptr_t)&tls_bitmap[1];            /* TlsExpansionBitmap */
         *(s64 *)(raw + 0x0c0) = -25920000000000LL;                         /* CriticalSectionTimeout: 30 days */
         *(u64 *)(raw + 0x0c8) = opt->heap_reserve ? opt->heap_reserve : 0x100000;   /* HeapSegmentReserve */
         *(u64 *)(raw + 0x0d0) = opt->heap_commit ? opt->heap_commit : 0x2000;       /* HeapSegmentCommit */
@@ -36826,14 +38095,30 @@ static void __attribute__((ms_abi)) executable_tls_process_attach(void)
                     (u64)g_executable_tls_fault_r13,
                     (u64)g_executable_tls_fault_r14,
                     (u64)g_executable_tls_fault_r15);
-            for (size_t stack_index = 0; stack_index < 8; ++stack_index) {
+            fprintf(stderr, "[TLS] fault stack capture: %ld bytes from rsp\n", (long)g_executable_tls_fault_stack_read);
+            if (getenv("BEER_TLS_FAULT_PEEK")) {   /* BEER_TLS_FAULT_PEEK=0xaddr,len: hex dump of guest memory */
+                unsigned long long at = 0, len = 0;
+                if (sscanf(getenv("BEER_TLS_FAULT_PEEK"), "%llx,%llx", &at, &len) == 2 && len && len <= 0x1000) {
+                    u8 bytes[0x1000];
+                    struct iovec local = { bytes, (size_t)len }, remote = { (void *)(uintptr_t)at, (size_t)len };
+                    long got = syscall(SYS_process_vm_readv, getpid(), &local, 1UL, &remote, 1UL, 0UL);
+                    fprintf(stderr, "[TLS] peek 0x%llx: %ld bytes\n", at, got);
+                    for (long i = 0; i + 16 <= got; i += 16) {
+                        fprintf(stderr, "[TLS] peek %llx:", at + (unsigned long long)i);
+                        for (int j = 0; j < 16; j += 8) fprintf(stderr, " %016llx", (unsigned long long)*(u64 *)(bytes + i + j));
+                        fprintf(stderr, "\n");
+                    }
+                }
+            }
+            for (size_t stack_index = 0; stack_index < 4096; ++stack_index) {
                 u64 value = (u64)g_executable_tls_fault_stack[stack_index];
                 if (!value) continue;
+                if (stack_index >= 8 && !getenv("BEER_TLS_FAULT_STACK_ALL")) break;
                 u64 value_rva = (g_img && value >= (u64)g_img &&
                                  value < (u64)g_img + g_img_size) ?
                                     value - (u64)g_img : value;
-                fprintf(stderr, "[TLS]   stack[%zu]=0x%lx (RVA 0x%lx)%s\n",
-                        stack_index, value, value_rva,
+                fprintf(stderr, "[TLS]   stack[%zu] (rsp+0x%zx)=0x%lx (RVA 0x%lx)%s\n",
+                        stack_index, stack_index * 8, value, value_rva,
                         image_addr_is_exec(value) ? " [exec]" : "");
             }
             g_executable_tls_callback_index = -1;
@@ -36927,6 +38212,9 @@ static void apply_section_perms(void)
         if (s->chars & SCN_WRITE) prot |= PROT_WRITE;
         if (s->chars & SCN_EXEC)  prot |= PROT_EXEC;
         size_t sz = ((size_t)s->vsz + 0xFFF) & ~(size_t)0xFFF;
+        if (getenv("BEER_WATCH_PROT"))
+            fprintf(stderr, "[SECPERM] %d %.8s rva %#x vsz %#x chars %#x prot %d (headers at %p, section table %p)\n", i,
+                    s->name, s->vrva, s->vsz, s->chars, prot, (void *)g_img, (void *)secs);
         if (mprotect(g_img + s->vrva, sz, prot) < 0)
             fprintf(stderr, "[WARN] mprotect(%.8s): %s\n", s->name, strerror(errno));
     }
@@ -38580,6 +39868,73 @@ beer_raise_exception_helper(u8 *ctx_in, u32 code, u32 flags, u32 nargs,
     if (getenv("BEER_EXCEPTION_DIAGNOSTICS"))
         fprintf(stderr, "[IMPL] RaiseException(code=0x%08x flags=0x%x nargs=%u)\n",
                 code, flags, nargs);
+    if (code == 0xE06D7363u && nargs >= 4 && args && args[2] && getenv("BEER_CXX_THROW_TRACE")) {
+        /* BEER_CXX_THROW_TRACE=1: MSVC C++ throw: args { magic, object, ThrowInfo*, image base }. Name the thrown type
+         * (ThrowInfo -> CatchableTypeArray -> first CatchableType -> TypeDescriptor) and std::exception::what(). */
+        const u64 base = args[3], throw_info = args[2], object = args[1];
+        u32 cta_rva = 0, first_ct_rva = 0, type_rva = 0;
+        char name[96] = "?", what[160] = "";
+        struct iovec local, remote;
+#define BEER_PEEK(dst, src, len) (local = (struct iovec){ (dst), (len) }, remote = (struct iovec){ (void *)(uintptr_t)(src), (len) }, \
+                                  process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == (ssize_t)(len))
+        if (BEER_PEEK(&cta_rva, throw_info + 12, 4) && cta_rva && BEER_PEEK(&first_ct_rva, base + cta_rva + 4, 4) &&
+            BEER_PEEK(&type_rva, base + first_ct_rva + 4, 4))
+            if (!BEER_PEEK(name, base + type_rva + 16, sizeof(name) - 1)) snprintf(name, sizeof(name), "?");
+        name[sizeof(name) - 1] = 0;
+        u64 what_ptr = 0;
+        if (object && BEER_PEEK(&what_ptr, object + 8, 8) && what_ptr && BEER_PEEK(what, what_ptr, sizeof(what) - 1)) {
+            what[sizeof(what) - 1] = 0;
+            for (char *c = what; *c; ++c) if ((u8)*c < 0x20 || (u8)*c > 0x7e) { *c = 0; break; }
+        } else what[0] = 0;
+#undef BEER_PEEK
+        fprintf(stderr, "[CXX] throw %s what=\"%s\" from 0x%llx tid %ld (object 0x%llx ThrowInfo 0x%llx base 0x%llx)\n",
+                name, what, (unsigned long long)*(u64 *)(ctx + 0xf8), (long)syscall(SYS_gettid),
+                (unsigned long long)object, (unsigned long long)throw_info, (unsigned long long)base);
+        {   /* the throwing code: return addresses into the executable on the guest stack */
+            u64 words[48];
+            struct iovec lw = { words, sizeof(words) }, rw = { (void *)(uintptr_t)*(u64 *)(ctx + 0x98), sizeof(words) };
+            if (process_vm_readv(getpid(), &lw, 1, &rw, 1, 0) == (ssize_t)sizeof(words) && g_img) {
+                fputs("[CXX]   image return addresses:", stderr);
+                for (int i = 0; i < 48; ++i)
+                    if (words[i] > (u64)g_img + 0x1000 && words[i] < (u64)g_img + g_img_size)
+                        fprintf(stderr, " %llx", (unsigned long long)words[i]);
+                fputc('\n', stderr);
+            }
+        }
+    }
+    if (code == 0x4000u && nargs >= 1 && args && args[0]) {
+        /* Unreal Engine's ReportAssert: the argument is FAssertInfo { const TCHAR *ErrorMessage; void *ProgramCounter; }.
+         * The message is otherwise only in the engine's (often encrypted) log. */
+        u64 info[2] = { 0, 0 };
+        struct iovec local = { info, sizeof(info) }, remote = { (void *)(uintptr_t)args[0], sizeof(info) };
+        if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == (ssize_t)sizeof(info) && info[0]) {
+            u16 text[1024] = { 0 };
+            local = (struct iovec){ text, sizeof(text) - 2 };
+            remote = (struct iovec){ (void *)(uintptr_t)info[0], sizeof(text) - 2 };
+            if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) > 0) {
+                char narrow[1024];
+                size_t n = 0;
+                for (; n + 1 < sizeof(narrow) && text[n]; ++n) narrow[n] = text[n] < 0x80 ? (char)text[n] : '?';
+                narrow[n] = 0;
+                fprintf(stderr, "[UE] assert (pc 0x%llx): %s\n", (unsigned long long)info[1], narrow);
+            }
+        }
+    }
+    if (getenv("BEER_DUMP_IMAGE_ON_RAISE") && g_img && code == (u32)strtoul(getenv("BEER_DUMP_IMAGE_ON_RAISE"), NULL, 16)) {
+        /* BEER_DUMP_IMAGE_ON_RAISE=<hex code> (+ BEER_DUMP_IMAGE_PATH): the executable image at the first RaiseException
+         * of that code, e.g. Unreal's assert (0x4000) whose message sits in a global buffer of the image. */
+        static int dumped;
+        const char *path = getenv("BEER_DUMP_IMAGE_PATH") ? getenv("BEER_DUMP_IMAGE_PATH") : "/tmp/beer-image-raise.bin";
+        const int fd = dumped ? -1 : open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        dumped = 1;
+        static u8 page[0x1000];
+        for (u64 off = 0; fd >= 0 && off < g_img_size; off += 0x1000) {
+            struct iovec local = { page, 0x1000 }, remote = { g_img + off, 0x1000 };
+            if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) != 0x1000) memset(page, 0, sizeof(page));
+            if (write(fd, page, 0x1000) != 0x1000) break;
+        }
+        if (fd >= 0) { close(fd); fprintf(stderr, "[IMPL] image at RaiseException 0x%x written to %s\n", code, path); }
+    }
     /* MSVC delay-load failures (VcppException(ERROR_SEVERITY_ERROR, ERROR_MOD_NOT_FOUND / ERROR_PROC_NOT_FOUND)):
      * the argument is a DelayLoadInfo { cb; pidd; ppfn; szDll; dlp { fImportByName; szProcName|dwOrdinal }; ... }.
      * Name the missing DLL or export, since the program's own report is usually a crash later on. */
@@ -38666,7 +40021,7 @@ static u32 beer_signal_exception_code(int sig)
     case SIGSEGV: case SIGBUS: return 0xc0000005u; /* STATUS_ACCESS_VIOLATION */
     case SIGILL: return 0xc000001du;               /* STATUS_ILLEGAL_INSTRUCTION */
     case SIGFPE: return 0xc0000094u;               /* STATUS_INTEGER_DIVIDE_BY_ZERO */
-    case SIGTRAP: return 0x80000003u;              /* STATUS_BREAKPOINT */
+    case SIGTRAP: return t_exception_code_override ? t_exception_code_override : 0x80000003u; /* STATUS_BREAKPOINT */
     default: return 0xc0000005u;
     }
 }
@@ -38691,7 +40046,13 @@ static void beer_access_violation_info(const siginfo_t *si, const ucontext_t *uc
 static void beer_context_from_ucontext(u8 *context, const ucontext_t *uc)
 {
     memset(context, 0, 0x4d0);
-    *(u32 *)(context + 0x30) = 0x0010001fu; /* CONTEXT_AMD64 | CONTROL | INTEGER */
+    *(u32 *)(context + 0x30) = 0x00100017u; /* AMD64 | CONTROL | INTEGER | SEGMENTS | DEBUG_REGISTERS */
+    if (uc->uc_mcontext.fpregs) {
+        /* Copy the x87, MXCSR and XMM state, not the Linux xstate metadata. */
+        memcpy(context + 0x100, uc->uc_mcontext.fpregs, 416);
+        memcpy(context + 0x34, context + 0x118, sizeof(u32));
+        *(u32 *)(context + 0x30) |= 8; /* CONTEXT_FLOATING_POINT */
+    }
     *(u32 *)(context + 0x44) = (u32)uc->uc_mcontext.gregs[REG_EFL];
     *(u64 *)(context + 0x78) = (u64)uc->uc_mcontext.gregs[REG_RAX];
     *(u64 *)(context + 0x80) = (u64)uc->uc_mcontext.gregs[REG_RCX];
@@ -38710,10 +40071,12 @@ static void beer_context_from_ucontext(u8 *context, const ucontext_t *uc)
     *(u64 *)(context + 0xe8) = (u64)uc->uc_mcontext.gregs[REG_R14];
     *(u64 *)(context + 0xf0) = (u64)uc->uc_mcontext.gregs[REG_R15];
     *(u64 *)(context + 0xf8) = (u64)uc->uc_mcontext.gregs[REG_RIP];
+    beer_dr_to_context(context);
 }
 
 static void beer_context_to_ucontext(ucontext_t *uc, const u8 *context)
 {
+    beer_dr_from_context(context);
     uc->uc_mcontext.gregs[REG_EFL] = (greg_t)*(const u32 *)(context + 0x44);
     uc->uc_mcontext.gregs[REG_RAX] = (greg_t)*(const u64 *)(context + 0x78);
     uc->uc_mcontext.gregs[REG_RCX] = (greg_t)*(const u64 *)(context + 0x80);
@@ -38732,6 +40095,7 @@ static void beer_context_to_ucontext(ucontext_t *uc, const u8 *context)
     uc->uc_mcontext.gregs[REG_R14] = (greg_t)*(const u64 *)(context + 0xe8);
     uc->uc_mcontext.gregs[REG_R15] = (greg_t)*(const u64 *)(context + 0xf0);
     uc->uc_mcontext.gregs[REG_RIP] = (greg_t)*(const u64 *)(context + 0xf8);
+    beer_dr_resume_flags(uc);
 }
 
 /* NtContinue reached through a guest SYSCALL: load the parts of the CONTEXT its ContextFlags select into the
@@ -38761,9 +40125,8 @@ static uint32_t beer_nt_continue_syscall(void *ucontext, uint64_t context_addres
     }
     if ((flags & 0x8u) && uc->uc_mcontext.fpregs)                  /* CONTEXT_FLOATING_POINT */
         memcpy(uc->uc_mcontext.fpregs, context + 0x100, 416);
-    if ((flags & 0x10u) && *(const u64 *)(context + 0x70) && getenv("BEER_EXCEPTION_DIAGNOSTICS"))
-        fprintf(stderr, "[SEH] NtContinue: Dr7=0x%llx not applied (no hardware breakpoints)\n",
-                (unsigned long long)*(const u64 *)(context + 0x70));
+    beer_dr_from_context(context);
+    beer_dr_resume_flags(uc);
     return 0;
 }
 
@@ -38787,23 +40150,48 @@ static int beer_decode_int_trap(const ucontext_t *uc, const siginfo_t *si, u32 *
  * directly, with the same result. Otherwise the exception is delivered the Windows way: the CONTEXT and
  * EXCEPTION_RECORD are placed
  * on the faulting thread's stack (record 0x4F0 bytes above the CONTEXT, then a machine frame) and the
- * thread resumes at the entry with RSP at the CONTEXT. Only faults in guest code on a guest stack are
- * delivered this way. */
+ * thread resumes at the entry with RSP at the CONTEXT. Only faults in guest code are delivered this way,
+ * on a guest stack or on this thread's host-call stack: guest callbacks Beer makes (DLL notifications,
+ * loader callbacks) run there, and on Windows that is simply the thread's stack. */
+static _Atomic int g_fault_dump_done;
 static int beer_dispatch_signal_to_ki_hook(int sig, siginfo_t *si, ucontext_t *uc)
 {
     if (!g_ki_dispatcher_stub || g_delivering_vectored_exception) return 0;
     u64 rip = (u64)uc->uc_mcontext.gregs[REG_RIP], rsp = (u64)uc->uc_mcontext.gregs[REG_RSP];
     const int hooked = memcmp(g_ki_dispatcher_stub, g_ki_dispatcher_original, BEER_KI_DISPATCHER_ENTRY_SIZE) != 0;
     const u64 prepare = *g_ki_wow64_prepare;
-    if (getenv("BEER_EXCEPTION_DIAGNOSTICS")) {
+    if (getenv("BEER_EXCEPTION_DIAGNOSTICS") || getenv("BEER_FAULT_DUMP_RIP")) {   /* the dump works alone too */
         static int reported;
-        if (!reported++)
+        if (!reported++ && getenv("BEER_EXCEPTION_DIAGNOSTICS"))
             fprintf(stderr, "[SEH] first fault: KiUserExceptionDispatcher %s, Wow64PrepareForException=0x%llx; "
                     "rip guest code=%d, rsp guest stack=%d (rip 0x%llx rsp 0x%llx address 0x%llx signal %d)\n",
                     hooked ? "hooked" : "unmodified", (unsigned long long)prepare,
                     is_in_image_exec_range(rip) || guest_dll_addr_is_exec(rip), is_guest_stack_rsp(rsp),
                     (unsigned long long)rip, (unsigned long long)rsp, (unsigned long long)(uintptr_t)si->si_addr, sig);
-        if (reported == 1 && getenv("BEER_FAULT_STACK_DUMP")) {
+        /* BEER_FAULT_DUMP_RIP=<hex>|av: the same dump for every fault at that address, or for every
+         * SIGSEGV (code there may be
+         * decrypted only at run time, so the bytes on disk do not show it). */
+        const char *dump_rip = getenv("BEER_FAULT_DUMP_RIP");
+        if ((reported == 1 && getenv("BEER_FAULT_STACK_DUMP")) ||
+            (dump_rip && (strtoull(dump_rip, NULL, 16) == rip ||
+                          (!strcmp(dump_rip, "av") && sig == SIGSEGV)) &&
+             !atomic_exchange(&g_fault_dump_done, 1))) {   /* first match only: threads fault together */
+            fprintf(stderr, "[SEH] fault dump rip=%llx rsp=%llx address=%llx signal=%d\n", (unsigned long long)rip,
+                    (unsigned long long)rsp, (unsigned long long)(uintptr_t)si->si_addr, sig);
+            const char *image_dir = getenv("BEER_FAULT_DUMP_IMAGE");   /* directory: the decrypted main image */
+            if (image_dir && g_img) {
+                char path[512];
+                snprintf(path, sizeof(path), "%s/beer-image-%d-%llx.bin", image_dir, (int)getpid(),
+                         (unsigned long long)(uintptr_t)g_img);
+                const int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+                for (u64 done = 0; fd >= 0 && done < g_img_size;) {
+                    const ssize_t n = write(fd, g_img + done, g_img_size - done);
+                    if (n <= 0) break;
+                    done += (u64)n;
+                }
+                if (fd >= 0) close(fd);
+                fprintf(stderr, "[SEH] main image written to %s\n", path);
+            }
             const greg_t *g = uc->uc_mcontext.gregs;
             fprintf(stderr, "[SEH] regs rax=%llx rbx=%llx rcx=%llx rdx=%llx rsi=%llx rdi=%llx rbp=%llx r8=%llx r9=%llx "
                     "r10=%llx r11=%llx r12=%llx r13=%llx r14=%llx r15=%llx host-stack %llx..%llx saved-guest-rsp %llx\n",
@@ -38819,14 +40207,19 @@ static int beer_dispatch_signal_to_ki_hook(int sig, siginfo_t *si, ucontext_t *u
                 fprintf(stderr, "[SEH] stack %llx: %llx %llx %llx %llx\n", (unsigned long long)(uintptr_t)(w + i),
                         (unsigned long long)w[i], (unsigned long long)w[i + 1], (unsigned long long)w[i + 2],
                         (unsigned long long)w[i + 3]);
-            const u8 *code = (const u8 *)(uintptr_t)(rip - 0x40);
-            fprintf(stderr, "[SEH] code %llx: ", (unsigned long long)(rip - 0x40));
-            for (int i = 0; i < 0x60; ++i) fprintf(stderr, "%02x", code[i]);
+            const char *span_text = getenv("BEER_FAULT_DUMP_SPAN");   /* bytes before rip (default 0x40) */
+            u64 span = span_text ? strtoull(span_text, NULL, 16) : 0x40;
+            if (span > 0x1000) span = 0x1000;
+            const u8 *code = (const u8 *)(uintptr_t)(rip - span);
+            fprintf(stderr, "[SEH] code %llx: ", (unsigned long long)(rip - span));
+            for (u64 i = 0; i < span + 0x20; ++i) fprintf(stderr, "%02x", code[i]);
             fputs("\n", stderr);
         }
     }
     if (!hooked && !prepare) return 0;
-    if (!(is_in_image_exec_range(rip) || guest_dll_addr_is_exec(rip)) || !is_guest_stack_rsp(rsp)) return 0;
+    const int on_host_call_stack = !is_guest_stack_rsp(rsp) && is_current_host_call_stack_rsp(rsp);
+    if (!(is_in_image_exec_range(rip) || guest_dll_addr_is_exec(rip)) ||
+        (!is_guest_stack_rsp(rsp) && !on_host_call_stack)) return 0;
 
     BeerExceptionRecord64 record;
     memset(&record, 0, sizeof(record));
@@ -38846,7 +40239,10 @@ static int beer_dispatch_signal_to_ki_hook(int sig, siginfo_t *si, ucontext_t *u
 
     enum { MACHINE_FRAME = 0x28 };
     u64 frame = (rsp - (BEER_KI_EXCEPTION_RECORD_OFFSET + sizeof(record) + MACHINE_FRAME) - 0x80) & ~(u64)15;
-    if (!is_guest_stack_rsp(frame)) { uc->uc_mcontext.gregs[REG_RIP] = original_rip; return 0; }
+    if (on_host_call_stack ? !is_current_host_call_stack_rsp(frame) : !is_guest_stack_rsp(frame)) {
+        uc->uc_mcontext.gregs[REG_RIP] = original_rip;
+        return 0;
+    }
     u8 *base = (u8 *)(uintptr_t)frame;
     memset(base, 0, BEER_KI_EXCEPTION_RECORD_OFFSET);
     beer_context_from_ucontext(base, uc);
@@ -38862,6 +40258,9 @@ static int beer_dispatch_signal_to_ki_hook(int sig, siginfo_t *si, ucontext_t *u
     if (getenv("BEER_EXCEPTION_DIAGNOSTICS"))
         fprintf(stderr, "[SEH] 0x%08x at 0x%llx delivered through the hooked KiUserExceptionDispatcher\n",
                 record.code, (unsigned long long)record.address);
+    /* A host syscall above (e.g. diagnostic output) may have opened the gate.
+     * Re-arm it after sigreturn but before the guest dispatcher runs. */
+    beer_win32_syscall_prepare_guest_resume(uc);
     return 1;
 }
 
@@ -38996,6 +40395,24 @@ static int beer_dispatch_signal_to_seh(int sig, siginfo_t *si, ucontext_t *uc)
 
     u8 context[0x4d0] __attribute__((aligned(16)));
     beer_context_from_ucontext(context, uc);
+    if (sig == SIGSEGV && g_img && getenv("BEER_DUMP_IMAGE_AT_FAULT")) {
+        /* BEER_DUMP_IMAGE_AT_FAULT=<path>: the executable image as it is in memory at the first guest access
+         * violation, page by page (unreadable pages as zeros), to compare with the file. */
+        static volatile sig_atomic_t dumped;
+        if (!dumped) {
+            dumped = 1;
+            const int fd = open(getenv("BEER_DUMP_IMAGE_AT_FAULT"), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            static u8 page[0x1000];
+            for (u64 off = 0; fd >= 0 && off < g_img_size; off += 0x1000) {
+                struct iovec local = { page, 0x1000 }, remote = { g_img + off, 0x1000 };
+                if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) != 0x1000) memset(page, 0, sizeof(page));
+                if (write(fd, page, 0x1000) != 0x1000) break;
+            }
+            if (fd >= 0) close(fd);
+            fprintf(stderr, "[CRASHCODE] executable image (0x%llx bytes) written to %s\n", (unsigned long long)g_img_size,
+                    getenv("BEER_DUMP_IMAGE_AT_FAULT"));
+        }
+    }
     if (getenv("BEER_CRASH_CODE") && guest_dll_addr_is_exec((*record_ptr).address)) {
         /* Before dispatch: a handler that never returns (an engine crash reporter that exits) would otherwise hide
          * the fault. The faulting DLL's image is written as it is in memory, so packed DLLs are seen unpacked. */
@@ -39057,6 +40474,27 @@ static int beer_dispatch_signal_to_seh(int sig, siginfo_t *si, ucontext_t *uc)
                 *(const u64 *)(context + 0x88), *(const u64 *)(context + 0xb8),
                 *(const u64 *)(context + 0xc0), *(const u64 *)(context + 0x90),
                 *(const u64 *)(context + 0xa8), *(const u64 *)(context + 0xb0));
+        {   /* host code (a driver or Beer itself): name the shared object and nearest symbol */
+            Dl_info where;
+            if (!guest_dll_addr_is_exec((*record_ptr).address) &&
+                dladdr((void *)(uintptr_t)(*record_ptr).address, &where) && where.dli_fname)
+            {
+                fprintf(stderr, " host=%s+0x%llx(%s)", where.dli_fname,
+                        (unsigned long long)((*record_ptr).address - (u64)(uintptr_t)where.dli_fbase),
+                        where.dli_sname ? where.dli_sname : "?");
+                /* the host frames above the fault (the signal frame unwinds into them): which call reached the driver */
+                const greg_t *g = uc->uc_mcontext.gregs;
+                fprintf(stderr, "\n[SEH] host fault stack (rbp chain from 0x%llx):", (unsigned long long)g[REG_RBP]);
+                void *frames[32];
+                const int n = backtrace(frames, 32);
+                for (int f = 0; f < n; ++f) {
+                    Dl_info fi;
+                    if (dladdr(frames[f], &fi) && fi.dli_fname)
+                        fprintf(stderr, "\n[SEH]   %s+0x%llx %s", strrchr(fi.dli_fname, '/') ? strrchr(fi.dli_fname, '/') + 1 : fi.dli_fname,
+                                (unsigned long long)((uintptr_t)frames[f] - (uintptr_t)fi.dli_fbase), fi.dli_sname ? fi.dli_sname : "");
+                }
+            }
+        }
         if (is_valid_resume_target((*record_ptr).address) ||
             guest_dll_addr_is_exec((*record_ptr).address)) {
             const u8 *code = (const u8 *)(uintptr_t)(*record_ptr).address;
@@ -39182,6 +40620,12 @@ static __thread int t_touch_pending[4];
 static __thread int t_touch_pending_count;
 static u64 g_touch_seen[1 << 16];
 static int g_touch_every;   /* read at arm time: the fault handler must not call getenv (it takes a lock) */
+/* BEER_TOUCH_STEP_FROM=<rip> (+ BEER_TOUCH_STEP_LIMIT, default 200000): when a traced access happens at <rip>, that
+ * thread keeps single-stepping and logs every instruction with its registers ("[STEP] ..."), to see where a value a
+ * protection later dereferences came from. Read at arm time like g_touch_every. */
+static u64 g_touch_step_from;
+static int g_touch_step_limit;
+static __thread int t_step_active, t_step_count;
 
 static int touch_page_index(u64 page)
 {
@@ -39232,6 +40676,8 @@ static void touch_trace_arm(void)
     const char *mode = getenv("BEER_TOUCH_TRACE");
     const int from_entry = mode && !strcmp(mode, "entry");   /* "entrycode": also the synthetic modules' code */
     g_touch_every = getenv("BEER_TOUCH_ALL") != NULL;
+    g_touch_step_from = getenv("BEER_TOUCH_STEP_FROM") ? strtoull(getenv("BEER_TOUCH_STEP_FROM"), NULL, 0) : 0;
+    g_touch_step_limit = getenv("BEER_TOUCH_STEP_LIMIT") ? atoi(getenv("BEER_TOUCH_STEP_LIMIT")) : 200000;
     if (!from_entry) touch_add_range(teb, 0x2000);
     u64 peb = *(u64 *)(uintptr_t)(teb + 0x60);
     touch_add_range(peb, 0x1000);
@@ -39370,15 +40816,77 @@ static int cpuid_trace_signal(int sig, ucontext_t *uc)
     return 0;
 }
 
+/* BEER_BP_STEP_RING=<n>: keep the last n stepped instructions (registers) in memory instead of logging each one; they
+ * are written out when the stepping thread takes a SIGSEGV (the fault being traced back) or the step budget ends. */
+typedef struct { u64 rip, regs[16]; int count; } BeerStepRecord;
+static BeerStepRecord *g_step_ring;
+static u32 g_step_ring_size;
+static __thread u64 t_step_ring_next;
+static void touch_step_ring_dump(const char *why)
+{
+    if (!g_step_ring) return;
+    char line[420];
+    int n = snprintf(line, sizeof(line), "[STEPRING] %s: last %llu of %llu steps\n", why,
+                     (unsigned long long)(t_step_ring_next < g_step_ring_size ? t_step_ring_next : g_step_ring_size),
+                     (unsigned long long)t_step_ring_next);
+    (void)!write(2, line, (size_t)n);
+    const u64 first = t_step_ring_next > g_step_ring_size ? t_step_ring_next - g_step_ring_size : 0;
+    for (u64 i = first; i < t_step_ring_next; ++i) {
+        const BeerStepRecord *e = &g_step_ring[i % g_step_ring_size];
+        n = snprintf(line, sizeof(line), "[STEP] %d rip=0x%llx rax=%llx rcx=%llx rdx=%llx rbx=%llx rsp=%llx rbp=%llx rsi=%llx "
+                     "rdi=%llx r8=%llx r9=%llx r10=%llx r11=%llx r12=%llx r13=%llx r14=%llx r15=%llx\n", e->count,
+                     (unsigned long long)e->rip, (unsigned long long)e->regs[0], (unsigned long long)e->regs[1],
+                     (unsigned long long)e->regs[2], (unsigned long long)e->regs[3], (unsigned long long)e->regs[4],
+                     (unsigned long long)e->regs[5], (unsigned long long)e->regs[6], (unsigned long long)e->regs[7],
+                     (unsigned long long)e->regs[8], (unsigned long long)e->regs[9], (unsigned long long)e->regs[10],
+                     (unsigned long long)e->regs[11], (unsigned long long)e->regs[12], (unsigned long long)e->regs[13],
+                     (unsigned long long)e->regs[14], (unsigned long long)e->regs[15]);
+        (void)!write(2, line, (size_t)n);
+    }
+    t_step_ring_next = 0;
+}
+static void touch_step_log(const ucontext_t *uc)
+{
+    const greg_t *r = uc->uc_mcontext.gregs;
+    if (g_step_ring) {
+        BeerStepRecord *e = &g_step_ring[t_step_ring_next++ % g_step_ring_size];
+        static const int order[16] = { REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI,
+                                       REG_R8, REG_R9, REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15 };
+        e->rip = (u64)r[REG_RIP];
+        e->count = t_step_count;
+        for (int i = 0; i < 16; ++i) e->regs[i] = (u64)r[order[i]];
+        return;
+    }
+    char line[400];
+    int n = snprintf(line, sizeof(line),
+                     "[STEP] %d rip=0x%llx rax=%llx rcx=%llx rdx=%llx rbx=%llx rsp=%llx rbp=%llx rsi=%llx rdi=%llx "
+                     "r8=%llx r9=%llx r10=%llx r11=%llx r12=%llx r13=%llx r14=%llx r15=%llx\n", t_step_count,
+                     (unsigned long long)r[REG_RIP], (unsigned long long)r[REG_RAX], (unsigned long long)r[REG_RCX],
+                     (unsigned long long)r[REG_RDX], (unsigned long long)r[REG_RBX], (unsigned long long)r[REG_RSP],
+                     (unsigned long long)r[REG_RBP], (unsigned long long)r[REG_RSI], (unsigned long long)r[REG_RDI],
+                     (unsigned long long)r[REG_R8], (unsigned long long)r[REG_R9], (unsigned long long)r[REG_R10],
+                     (unsigned long long)r[REG_R11], (unsigned long long)r[REG_R12], (unsigned long long)r[REG_R13],
+                     (unsigned long long)r[REG_R14], (unsigned long long)r[REG_R15]);
+    if (n > 0) (void)!write(2, line, (size_t)n);
+}
+
 static int touch_trace_signal(int sig, siginfo_t *si, ucontext_t *uc)
 {
     if (cpuid_trace_signal(sig, uc)) return 1;
-    if (sig == SIGTRAP && t_touch_pending_count) {
+    if (sig == SIGTRAP && (t_touch_pending_count || t_step_active)) {
         for (int i = 0; i < t_touch_pending_count; ++i)
             if (g_touch_armed)
                 mprotect((void *)(uintptr_t)g_touch_pages[t_touch_pending[i]].page, 0x1000, PROT_NONE);
         t_touch_pending_count = 0;
-        uc->uc_mcontext.gregs[REG_EFL] &= ~0x100LL;
+        if (t_step_active && t_step_count < g_touch_step_limit) {
+            ++t_step_count;
+            touch_step_log(uc);
+            uc->uc_mcontext.gregs[REG_EFL] |= 0x100LL;           /* keep stepping */
+        } else {
+            if (t_step_active) touch_step_ring_dump("step budget used");
+            t_step_active = 0;
+            uc->uc_mcontext.gregs[REG_EFL] &= ~0x100LL;
+        }
         return 1;
     }
     if (sig != SIGSEGV || !g_touch_armed || t_touch_pending_count >= 4) return 0;
@@ -39405,6 +40913,11 @@ static int touch_trace_signal(int sig, siginfo_t *si, ucontext_t *uc)
     }
     mprotect((void *)(uintptr_t)g_touch_pages[index].page, 0x1000, g_touch_pages[index].prot);
     t_touch_pending[t_touch_pending_count++] = index;
+    if (g_touch_step_from && rip == g_touch_step_from && !t_step_active) {
+        t_step_active = 1;
+        t_step_count = 0;
+        (void)!write(2, "[STEP] start\n", 13);
+    }
     uc->uc_mcontext.gregs[REG_EFL] |= 0x100LL;
     return 1;
 }
@@ -39415,6 +40928,7 @@ static int touch_trace_signal(int sig, siginfo_t *si, ucontext_t *uc)
 static struct { u64 address; u8 original; int armed; int expect; char module[48]; u64 offset; } g_breakpoints[16];
 static int g_breakpoint_count;
 static int g_breakpoint_memfd = -1;     /* /proc/self/mem: restores bytes in read-only (DLL text) pages */
+static int g_breakpoint_step;           /* BEER_BP_STEP, read at start (the trap handler must not call getenv) */
 static int beer_breakpoint_hit(ucontext_t *uc)
 {
     u64 at = (u64)uc->uc_mcontext.gregs[REG_RIP] - 1;
@@ -39436,6 +40950,18 @@ static int beer_breakpoint_hit(ucontext_t *uc)
                 fprintf(stderr, "[BP]   [%3d] 0x%llx\n", k, (unsigned long long)v);
                 ++shown;
             }
+        }
+        if (g_dr_watch_address && !t_dr_watch) {       /* BEER_DR_WATCH: arm the write watch on this thread */
+            t_dr_watch = 1;
+            memset(t_dr.armed_kind, 0xff, sizeof(t_dr.armed_kind));   /* force a rewrite */
+            beer_dr_apply();
+        }
+        if (g_breakpoint_step) {                       /* BEER_BP_STEP=<n>: single-step n instructions from here */
+            g_touch_step_limit = g_breakpoint_step;
+            t_step_active = 1;
+            t_step_count = 0;
+            (void)!write(2, "[STEP] start\n", 13);
+            uc->uc_mcontext.gregs[REG_EFL] |= 0x100LL;
         }
         return 1;
     }
@@ -39478,10 +41004,38 @@ static void *beer_breakpoint_thread(void *unused)
     }
     return NULL;
 }
+/* TMPDBG BEER_FORCE_THREAD="0xaddr@secs": after secs, start a guest thread whose entry is 0xaddr (hypothesis test only). */
+static void *beer_force_thread_main(void *arg)
+{
+    char *spec = (char *)arg;
+    char *at = strchr(spec, '@');
+    unsigned secs = at ? (unsigned)atoi(at + 1) : 30u;
+    u64 fn = strtoull(spec, NULL, 16);
+    sleep(secs);
+    u32 tid = 0;
+    u64 h = guest_create_thread(0, 0, fn, 0, 0, &tid, 0);
+    fprintf(stderr, "[FORCE] started fn=0x%llx handle=0x%llx tid=%u\n", (unsigned long long)fn, (unsigned long long)h, tid);
+    return NULL;
+}
+static void beer_force_thread_start(void)
+{
+    const char *spec = getenv("BEER_FORCE_THREAD");
+    if (!spec || !*spec) return;
+    pthread_t th;
+    if (pthread_create(&th, NULL, beer_force_thread_main, strdup(spec)) == 0) pthread_detach(th);
+}
 static void beer_breakpoints_start(void)
 {
+    beer_force_thread_start();
     const char *list = getenv("BEER_BP");
     if (!list || !*list) return;
+    g_breakpoint_step = getenv("BEER_BP_STEP") ? atoi(getenv("BEER_BP_STEP")) : 0;
+    g_dr_watch_address = getenv("BEER_DR_WATCH") ? strtoull(getenv("BEER_DR_WATCH"), NULL, 16) : 0;
+    if (getenv("BEER_BP_STEP_RING") && atoi(getenv("BEER_BP_STEP_RING")) > 0) {
+        g_step_ring_size = (u32)atoi(getenv("BEER_BP_STEP_RING"));
+        g_step_ring = calloc(g_step_ring_size, sizeof(*g_step_ring));
+        if (!g_step_ring) g_step_ring_size = 0;
+    }
     char copy[512]; snprintf(copy, sizeof(copy), "%s", list);
     for (char *tok = strtok(copy, ","); tok && g_breakpoint_count < 16; tok = strtok(NULL, ","))
     {
@@ -39719,11 +41273,72 @@ static void on_crash_impl(int sig, siginfo_t *si, void *uctx)
     u64 rsp0 = (u64)uc->uc_mcontext.gregs[REG_RSP];
     u64 rcx0 = (u64)uc->uc_mcontext.gregs[REG_RCX];
 
+    if (rip == beer_win32_syscall_handler_entry()) {
+        static _Atomic(int) entry_logged;
+        if (atomic_fetch_add(&entry_logged, 1) < 8)
+            fprintf(stderr, "[SIGSYS-ENTRY] signal %d code %d at the SIGSYS handler entry (eflags 0x%llx, rdi %llx rdx %llx) tid %ld\n",
+                    sig, si->si_code, (unsigned long long)uc->uc_mcontext.gregs[REG_EFL],
+                    (unsigned long long)uc->uc_mcontext.gregs[REG_RDI], (unsigned long long)uc->uc_mcontext.gregs[REG_RDX],
+                    (long)syscall(SYS_gettid));
+    }
+    /* BEER_FAULT_DUMP_RIP=av also logs the first access-violation signals on any path (diagnostic): a fault the game's
+     * own handler then mishandles may never reach the hooked dispatcher. */
+    if (sig == SIGSEGV && !(si->si_code == SI_KERNEL && !faultaddr)) {
+        static _Atomic(int) logged;
+        const char *dump = getenv("BEER_FAULT_DUMP_RIP");
+        if (dump && !strcmp(dump, "av") && atomic_fetch_add(&logged, 1) < 6) {
+            const greg_t *g = uc->uc_mcontext.gregs;
+            fprintf(stderr, "[FAULT] SIGSEGV rip=0x%llx addr=0x%llx rsp=0x%llx rax=%llx rbx=%llx rcx=%llx rdx=%llx "
+                    "rsi=%llx rdi=%llx r8=%llx r9=%llx tid=%ld\n", (unsigned long long)rip, (unsigned long long)faultaddr,
+                    (unsigned long long)rsp0, (unsigned long long)g[REG_RAX], (unsigned long long)g[REG_RBX],
+                    (unsigned long long)rcx0, (unsigned long long)g[REG_RDX], (unsigned long long)g[REG_RSI],
+                    (unsigned long long)g[REG_RDI], (unsigned long long)g[REG_R8], (unsigned long long)g[REG_R9],
+                    (long)syscall(SYS_gettid));
+        }
+    }
+
     if (touch_trace_signal(sig, si, uc)) return;
+    if (sig == SIGSEGV && t_step_active) {                 /* the fault a step trace was following */
+        touch_step_ring_dump("SIGSEGV");
+        t_step_active = 0;
+        uc->uc_mcontext.gregs[REG_EFL] &= ~0x100LL;
+    }
 
     /* Windows calls vectored handlers before frame-based/unhandled exception
      * processing. Give registered guest handlers the original machine context;
      * only use Beer's compatibility recovery when every handler searches on. */
+    if (sig == SIGTRAP && t_dr_watch && si->si_code == TRAP_HWBKPT && beer_dr_slot_of(si, uc) < 0) {
+        static _Atomic(int) watch_hits;
+        if (atomic_fetch_add(&watch_hits, 1) < 2000) {
+            const greg_t *r = uc->uc_mcontext.gregs;
+            char line[300];
+            const int n = snprintf(line, sizeof(line), "[DRWATCH] 0x%llx = 0x%016llx after rip 0x%llx (rsp 0x%llx rax %llx rcx %llx rdx %llx r8 %llx)\n",
+                                   (unsigned long long)(g_dr_watch_address & ~7ull),
+                                   (unsigned long long)*(const u64 *)(uintptr_t)(g_dr_watch_address & ~7ull),
+                                   (unsigned long long)r[REG_RIP], (unsigned long long)r[REG_RSP], (unsigned long long)r[REG_RAX],
+                                   (unsigned long long)r[REG_RCX], (unsigned long long)r[REG_RDX], (unsigned long long)r[REG_R8]);
+            (void)!write(2, line, (size_t)n);
+        }
+        return;
+    }
+    if (sig == SIGTRAP) {
+        const int slot = beer_dr_slot_of(si, uc);
+        if (slot >= 0) {                                   /* a guest hardware breakpoint: EXCEPTION_SINGLE_STEP */
+            static _Atomic(int) logged;
+            t_dr.dr6 = (t_dr.dr6 & ~0xfull) | 0xffff0ff0ull | (1ull << slot);
+            t_exception_code_override = 0x80000004u;
+            const u64 at = (u64)uc->uc_mcontext.gregs[REG_RIP];
+            const int handled = beer_dispatch_signal_to_ki_hook(sig, si, uc) || beer_dispatch_signal_to_veh(sig, si, uc) ||
+                                beer_dispatch_signal_to_seh(sig, si, uc);
+            t_exception_code_override = 0;
+            if (beer_dr_trace() || !handled || atomic_fetch_add(&logged, 1) < 8)
+                fprintf(stderr, "[DR] tid %ld slot %d hit at 0x%llx -> %s, resume 0x%llx\n", (long)syscall(SYS_gettid), slot,
+                        (unsigned long long)at, handled ? "handled" : "UNHANDLED (resumed)",
+                        (unsigned long long)uc->uc_mcontext.gregs[REG_RIP]);
+            beer_dr_resume_flags(uc);
+            return;
+        }
+    }
     if (sig == SIGTRAP && beer_hw_breakpoint_hit(si, uc)) return;
     if (sig == SIGTRAP && beer_breakpoint_hit(uc)) return;
     if (beer_dispatch_signal_to_ki_hook(sig, si, uc)) return;
@@ -39758,14 +41373,16 @@ static void on_crash_impl(int sig, siginfo_t *si, void *uctx)
         g_executable_tls_fault_r13 = (u64)uc->uc_mcontext.gregs[REG_R13];
         g_executable_tls_fault_r14 = (u64)uc->uc_mcontext.gregs[REG_R14];
         g_executable_tls_fault_r15 = (u64)uc->uc_mcontext.gregs[REG_R15];
-        if (is_guest_stack_rsp(rsp0)) {
-            for (size_t index = 0; index < 8; ++index) {
-                u64 address = rsp0 + index * sizeof(u64);
-                if (!is_guest_stack_rsp(address) ||
-                    !is_guest_stack_rsp(address + sizeof(u64) - 1))
-                    break;
-                g_executable_tls_fault_stack[index] =
-                    *(const u64 *)(uintptr_t)address;
+        {   /* The guest stack bounds are recorded only at the entry handoff, after the TLS callbacks: read the
+             * words above RSP with process_vm_readv (a plain system call; an unreadable range just fails). */
+            struct iovec local = { (void *)g_executable_tls_fault_stack, sizeof(g_executable_tls_fault_stack) };
+            struct iovec remote = { (void *)(uintptr_t)rsp0, sizeof(g_executable_tls_fault_stack) };
+            long got = syscall(SYS_process_vm_readv, getpid(), &local, 1UL, &remote, 1UL, 0UL);
+            g_executable_tls_fault_stack_read = got < 0 ? -errno : got;
+            if (got < 0) {
+                remote.iov_len = local.iov_len = 0x1000 - (rsp0 & 0xfff);   /* up to the page end */
+                if (remote.iov_len > sizeof(g_executable_tls_fault_stack)) remote.iov_len = local.iov_len = sizeof(g_executable_tls_fault_stack);
+                syscall(SYS_process_vm_readv, getpid(), &local, 1UL, &remote, 1UL, 0UL);
             }
         }
         g_executable_tls_callback_active = 0;
@@ -39779,6 +41396,40 @@ static void on_crash_impl(int sig, siginfo_t *si, void *uctx)
         g_total_sigsegv_count++;
         fprintf(stderr, "[CRASH] SIGSEGV #%u at RIP=0x%lx FA=0x%lx (thread %ld)\n",
                 g_total_sigsegv_count, rip, faultaddr, (long)syscall(SYS_gettid));
+        if (g_total_sigsegv_count <= 2) {                  /* the mapping (and protection) holding the fault address */
+            char maps[8192];
+            const int fd = open("/proc/self/maps", O_RDONLY);
+            ssize_t got = 0, n;
+            int found = 0;
+            char carry[256] = "";
+            while (fd >= 0 && (n = read(fd, maps, sizeof(maps) - 1)) > 0 && !found) {
+                maps[n] = 0;
+                char *line = maps;
+                if (carry[0]) {                            /* finish a line split across reads */
+                    char *nl = strchr(maps, '\n');
+                    if (!nl) break;
+                    *nl = 0;
+                    char joined[512];
+                    snprintf(joined, sizeof(joined), "%s%s", carry, maps);
+                    unsigned long lo, hi;
+                    if (sscanf(joined, "%lx-%lx", &lo, &hi) == 2 && faultaddr >= lo && faultaddr < hi) {
+                        fprintf(stderr, "[CRASH]   map: %s\n", joined); found = 1;
+                    }
+                    line = nl + 1; carry[0] = 0;
+                }
+                for (char *nl; !found && (nl = strchr(line, '\n')); line = nl + 1) {
+                    *nl = 0;
+                    unsigned long lo, hi;
+                    if (sscanf(line, "%lx-%lx", &lo, &hi) == 2 && faultaddr >= lo && faultaddr < hi) {
+                        fprintf(stderr, "[CRASH]   map: %s\n", line); found = 1;
+                    }
+                }
+                if (!found) snprintf(carry, sizeof(carry), "%s", line);
+                got += n;
+            }
+            if (fd >= 0) close(fd);
+            if (!found) fprintf(stderr, "[CRASH]   map: fault address not mapped (%zd bytes of maps read)\n", got);
+        }
         static volatile sig_atomic_t guest_dll_code_dumped;
         const int guest_dll_fault = guest_dll_addr_is_exec(rip);
         if (getenv("BEER_CRASH_CODE") &&
@@ -42190,8 +43841,93 @@ static void on_dump_stacks(int sig, siginfo_t *info, void *uctx)
                 fprintf(stderr, "[STACKS] image 0x%llx size 0x%x written to %s\n", (unsigned long long)(uintptr_t)base, size, image_dump);
             }
         }
+        /* BEER_DUMP_GUEST_PTR=<rva>:<len>[,<off>]: follow the pointer stored at main-image RVA, print <len> bytes
+         * from pointee+<off> as 32-bit words (diagnostic). */
+        const char *guest_ptr = getenv("BEER_DUMP_GUEST_PTR");
+        if (guest_ptr && g_img) {
+            char *end = NULL;
+            const u64 rva = strtoull(guest_ptr, &end, 16);
+            const size_t len = end && *end == ':' ? (size_t)strtoull(end + 1, &end, 16) : 0x100;
+            const u64 off = end && *end == ',' ? strtoull(end + 1, NULL, 16) : 0;
+            u64 target = 0;
+            struct iovec l0 = { &target, 8 }, r0 = { (void *)((u64)g_img + rva), 8 };
+            if (len && len <= 0x10000 && process_vm_readv(getpid(), &l0, 1, &r0, 1, 0) == 8) {
+                u32 *buf = malloc(len);
+                struct iovec l1 = { buf, len }, r1 = { (void *)(target + off), len };
+                if (buf && process_vm_readv(getpid(), &l1, 1, &r1, 1, 0) == (ssize_t)len) {
+                    fprintf(stderr, "[GUESTMEM] *(img+0x%llx) = 0x%llx, +0x%llx..:", (unsigned long long)rva, (unsigned long long)target, (unsigned long long)off);
+                    for (size_t i = 0; i < len / 4; ++i) fprintf(stderr, "%s%x", i % 8 ? " " : "\n[GUESTMEM] ", buf[i]);
+                    fprintf(stderr, "\n");
+                }
+                free(buf);
+            }
+        }
+        const char *guest_abs = getenv("BEER_DUMP_GUEST_ABS");   /* <addr>:<len> absolute guest address (diagnostic) */
+        if (getenv("BEER_DUMP_SCHED_Q") && g_img) {   /* TMPDBG: walk FH6 scheduler queue trees */
+            u64 sched = 0;
+            struct iovec ls = { &sched, 8 }, rs = { (void *)((u64)g_img + 0xa936be8), 8 };
+            if (process_vm_readv(getpid(), &ls, 1, &rs, 1, 0) == 8 && sched) {
+                u64 qoffs[80]; qoffs[0] = 0x90; qoffs[1] = 0x108;
+                for (int k = 0; k < 78; ++k) qoffs[2 + k] = 0x1f0 + (u64)k * 0x78;
+                for (int qi = 0; qi < 80; ++qi) {
+                    u64 sentinel = 0, size = 0;
+                    struct iovec a = { &sentinel, 8 }, ar = { (void *)(sched + qoffs[qi] + 0x68), 8 };
+                    struct iovec b = { &size, 8 }, br = { (void *)(sched + qoffs[qi] + 0x70), 8 };
+                    process_vm_readv(getpid(), &a, 1, &ar, 1, 0);
+                    process_vm_readv(getpid(), &b, 1, &br, 1, 0);
+                    if (!size) continue;
+                    fprintf(stderr, "[SCHEDQ] queue%d (lane %d) sentinel=%llx size=%llu\n", qi, qi - 2, (unsigned long long)sentinel, (unsigned long long)size);
+                    u64 stack[256]; int sp = 0; u64 node = 0;
+                    u64 root = 0; struct iovec rr = { &root, 8 }, rrr = { (void *)(sentinel + 8), 8 };
+                    process_vm_readv(getpid(), &rr, 1, &rrr, 1, 0);
+                    node = root;
+                    int visited = 0, omitted = 0;
+                    while ((sp > 0 || (node && node != sentinel)) && visited < 4096) {
+                        while (node && node != sentinel && sp < 255) {
+                            stack[sp++] = node;
+                            u64 left = 0; struct iovec l = { &left, 8 }, r = { (void *)node, 8 };
+                            process_vm_readv(getpid(), &l, 1, &r, 1, 0);
+                            node = left;
+                        }
+                        if (!sp) break;
+                        u64 cur = stack[--sp];
+                        u64 nd[8]; struct iovec l = { nd, sizeof(nd) }, r = { (void *)cur, sizeof(nd) };
+                        if (process_vm_readv(getpid(), &l, 1, &r, 1, 0) != (ssize_t)sizeof(nd)) break;
+                        u64 task = nd[4], prio = nd[5];
+                        u64 t[16] = {0}; struct iovec lt = { t, sizeof(t) }, rt = { (void *)task, sizeof(t) };
+                        process_vm_readv(getpid(), &lt, 1, &rt, 1, 0);
+                        /* Keep later runnable tasks visible even behind a large parked-task backlog. */
+                        const u8 state = (u8)(t[6] >> 32), phase = (u8)(t[6] >> 40);
+                        if (visited < 64 || (phase == 4 && (state == 0 || state == 3))) {
+                            fprintf(stderr, "[SCHEDQ]  node=%llx task=%llx prio=%llx vt_rva=%llx +0x30=%016llx +0x38=%016llx +0x68=%llx +0x90..\n",
+                                    (unsigned long long)cur, (unsigned long long)task, (unsigned long long)prio,
+                                    (unsigned long long)(t[0] - (u64)g_img), (unsigned long long)t[6], (unsigned long long)t[7], (unsigned long long)t[13]);
+                        } else ++omitted;
+                        ++visited;
+                        node = nd[2];
+                    }
+                    if (omitted || (u64)visited < size)
+                        fprintf(stderr, "[SCHEDQ] queue%d scanned=%d omitted=%d reported_size=%llu\n",
+                                qi, visited, omitted, (unsigned long long)size);
+                }
+            }
+        }
+        if (guest_abs) {
+            char *end = NULL;
+            const u64 addr = strtoull(guest_abs, &end, 16);
+            const size_t len = end && *end == ':' ? (size_t)strtoull(end + 1, &end, 16) : 0x100;
+            u32 *buf = len && len <= 0x10000 ? malloc(len) : NULL;
+            struct iovec l1 = { buf, len }, r1 = { (void *)addr, len };
+            if (buf && process_vm_readv(getpid(), &l1, 1, &r1, 1, 0) == (ssize_t)len) {
+                fprintf(stderr, "[GUESTABS] 0x%llx:", (unsigned long long)addr);
+                for (size_t i = 0; i < len / 4; ++i) fprintf(stderr, "%s%x", i % 8 ? " " : "\n[GUESTABS] ", buf[i]);
+                fprintf(stderr, "\n");
+            }
+            free(buf);
+        }
         if (getenv("BEER_DUMP_MEMORY")) {   /* host allocator and shader-cache totals (not async-signal-safe; diagnostic) */
             beer_d3d12_translator_stats();
+            { extern void bd12_pipeline_cache_stats(void) __attribute__((weak)); if (bd12_pipeline_cache_stats) bd12_pipeline_cache_stats(); }
             fprintf(stderr, "[MEM] guest HeapAlloc (host malloc): %zu live blocks, %zu MB\n",
                     __atomic_load_n(&g_heap_guard_live_count, __ATOMIC_RELAXED),
                     __atomic_load_n(&g_heap_guard_live_bytes, __ATOMIC_RELAXED) >> 20);
@@ -42216,6 +43952,13 @@ static void on_dump_stacks(int sig, siginfo_t *info, void *uctx)
                              g_dbg_wait_kind == 1 ? "Sleep" : g_dbg_wait_kind == 2 ? "WaitForSingleObject" : "-",
                              (unsigned long long)g_dbg_wait_handle, g_dbg_wait_ms);
     if (g_dbg_wait_kind == 2) {
+        const int sid = sem_id_from_handle(g_dbg_wait_handle);
+        if (sid > 0)
+            used += (size_t)snprintf(out + used, sizeof(out) - used,
+                                     "[STACKS]   semaphore%d value=%d created@rva=0x%llx last-release@rva=0x%llx releases=%u\n", sid, (int)g_sem_val[sid],
+                                     (unsigned long long)(g_sem_creator_rip[sid] >= (u64)g_img ? g_sem_creator_rip[sid] - (u64)g_img : 0),
+                                     (unsigned long long)(g_sem_release_rip[sid] >= (u64)g_img ? g_sem_release_rip[sid] - (u64)g_img : 0),
+                                     (unsigned)g_sem_release_count[sid]);
         const int eid = event_id_from_handle(g_dbg_wait_handle);
         if (eid > 0) {
             const WinEvent *ev = &g_events[eid];
@@ -42255,6 +43998,107 @@ static void on_dump_stacks(int sig, siginfo_t *info, void *uctx)
                                  "[STACKS]   blocked on SRWLOCK %p: state=0x%x (bit0 held, bit2 exclusive, shared=%u) "
                                  "writers waiting=%u\n", (void *)g_dbg_srw_wait, ((const u32 *)g_dbg_srw_wait)[0],
                                  ((const u32 *)g_dbg_srw_wait)[0] >> 4, ((const u32 *)g_dbg_srw_wait)[1]);
+    if (g_img && g_dispatch_incoming_rsp) {
+        /* Guest return addresses (main-image RVAs) above the RSP of the import call this thread is blocked in. */
+        u64 words[512];
+        struct iovec local = { words, sizeof(words) }, remote = { (void *)g_dispatch_incoming_rsp, sizeof(words) };
+        const ssize_t got = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+        const u32 lfanew = *(const u32 *)((const u8 *)g_img + 0x3c);
+        const u32 image_size = *(const u32 *)((const u8 *)g_img + lfanew + 0x50);
+        if (got > 0 && used + 200 < sizeof(out)) {
+            used += (size_t)snprintf(out + used, sizeof(out) - used, "[STACKS]   guest-rvas:");
+            int shown = 0;
+            for (ssize_t i = 0; i < got / 8 && shown < 24 && used + 24 < sizeof(out); ++i)
+                if (words[i] > (u64)g_img + 0x1000 && words[i] < (u64)g_img + image_size) {
+                    used += (size_t)snprintf(out + used, sizeof(out) - used, " %llx", (unsigned long long)(words[i] - (u64)g_img));
+                    ++shown;
+                }
+            used += (size_t)snprintf(out + used, sizeof(out) - used, "\n");
+        }
+        /* TMPDBG BEER_STACKS_FIND=<hex vtable rva,...>: report stack words that point at objects with one of these vtables. */
+        {
+            const char *find = getenv("BEER_STACKS_FIND");
+            static u64 findwords[16384];
+            struct iovec lw = { findwords, sizeof(findwords) }, rw = { (void *)g_dispatch_incoming_rsp, sizeof(findwords) };
+            const ssize_t gotf = find ? process_vm_readv(getpid(), &lw, 1, &rw, 1, 0) : 0;
+            if (find && gotf > 0) {
+                u64 want[8]; int nw = 0;
+                for (const char *p = find; *p && nw < 8; ) {
+                    want[nw++] = (u64)g_img + strtoull(p, (char **)&p, 16);
+                    if (*p == ',') ++p;
+                }
+                for (ssize_t i = 0; i < gotf / 8; ++i) {
+                    if (findwords[i] < 0x10000 || findwords[i] >= 0x7fffffffffffULL) continue;
+                    u64 obj[14];
+                    struct iovec lf = { obj, sizeof(obj) }, rf = { (void *)findwords[i], sizeof(obj) };
+                    if (process_vm_readv(getpid(), &lf, 1, &rf, 1, 0) != (ssize_t)sizeof(obj)) continue;
+                    for (int k = 0; k < nw; ++k)
+                        if (obj[0] == want[k])
+                            fprintf(stderr, "[FIND] wtid=%u obj=%llx vt=%llx rsp+0x%zx +0x30=%016llx +0x38=%016llx +0x68=%llx\n",
+                                    (unsigned)g_cached_windows_thread_id, (unsigned long long)findwords[i],
+                                    (unsigned long long)(obj[0] - (u64)g_img), (size_t)i * 8, (unsigned long long)obj[6],
+                                    (unsigned long long)obj[7], (unsigned long long)obj[13]);
+                }
+            }
+        }
+        /* BEER_STACKS_RAW=<windows tid>: raw guest stack words of that thread plus 0x50 bytes behind every word that
+         * looks like a heap pointer (diagnostic, not async-signal-safe). */
+        const char *raw = getenv("BEER_STACKS_RAW");
+        const char *raw_ret = getenv("BEER_STACKS_RAW_RET");   /* hex guest return address at rsp+0 instead of a tid */
+        int raw_match = 0;   /* TMPDBG: BEER_STACKS_RAW accepts a comma-separated tid list */
+        if (raw) {
+            for (const char *p = raw; *p;) {
+                if ((u32)atoi(p) == g_cached_windows_thread_id) raw_match = 1;
+                while (*p && *p != ',') ++p;
+                if (*p == ',') ++p;
+            }
+        }
+        if (got > 0 && ((raw_match) ||
+                        (raw_ret && words[0] == (u64)g_img + strtoull(raw_ret, NULL, 16)))) {
+            if (write(2, out, used) < 0) return;
+            used = 0;
+            for (ssize_t i = 0; i < 80 && i < got / 8; ++i) {
+                fprintf(stderr, "[RAW] wtid=%u rsp+0x%zx = 0x%llx", (unsigned)g_cached_windows_thread_id, (size_t)i * 8, (unsigned long long)words[i]);
+                if (words[i] > (u64)g_img + 0x1000 && words[i] < (u64)g_img + image_size)
+                    fprintf(stderr, " (rva 0x%llx)", (unsigned long long)(words[i] - (u64)g_img));
+                fprintf(stderr, "\n");
+                if (words[i] >= 0x10000 && words[i] < 0x7fffffffffffULL && (words[i] < (u64)g_img || words[i] >= (u64)g_img + image_size)) {
+                    u64 mem[10];
+                    struct iovec l2 = { mem, sizeof(mem) }, r2 = { (void *)words[i], sizeof(mem) };
+                    if (process_vm_readv(getpid(), &l2, 1, &r2, 1, 0) == (ssize_t)sizeof(mem)) {
+                        if (i < 40 && mem[0] > (u64)g_img + 0x1000 && mem[0] < (u64)g_img + image_size) {   /* object with a vtable: dump it */
+                            u64 obj[48];
+                            struct iovec l3 = { obj, sizeof(obj) }, r3 = { (void *)words[i], sizeof(obj) };
+                            if (process_vm_readv(getpid(), &l3, 1, &r3, 1, 0) == (ssize_t)sizeof(obj))
+                            {
+                                for (int k = 0; k < 48; k += 4)
+                                    fprintf(stderr, "[RAWOBJ] %llx+0x%x: %llx %llx %llx %llx\n", (unsigned long long)words[i], k * 8,
+                                            (unsigned long long)obj[k], (unsigned long long)obj[k + 1], (unsigned long long)obj[k + 2], (unsigned long long)obj[k + 3]);
+                                /* TMPDBG: follow the +0x68 inner pointer (task proxies) */
+                                u64 inner_addr = obj[13];
+                                for (int depth = 0; depth < 3 && inner_addr > 0x10000 && inner_addr < 0x7fffffffffffULL; ++depth) {
+                                    u64 inner[48];
+                                    struct iovec l4 = { inner, sizeof(inner) }, r4 = { (void *)inner_addr, sizeof(inner) };
+                                    if (process_vm_readv(getpid(), &l4, 1, &r4, 1, 0) != (ssize_t)sizeof(inner)) break;
+                                    for (int k = 0; k < 48; k += 4)
+                                        fprintf(stderr, "[RAWINNER%d] %llx+0x%x: %llx %llx %llx %llx\n", depth, (unsigned long long)inner_addr, k * 8,
+                                                (unsigned long long)inner[k], (unsigned long long)inner[k + 1], (unsigned long long)inner[k + 2], (unsigned long long)inner[k + 3]);
+                                    inner_addr = inner[13];
+                                }
+                            }
+                        }
+                        fprintf(stderr, "[RAW]     ->");
+                        for (int k = 0; k < 10; ++k) {
+                            if (mem[k] > (u64)g_img + 0x1000 && mem[k] < (u64)g_img + image_size)
+                                fprintf(stderr, " rva:%llx", (unsigned long long)(mem[k] - (u64)g_img));
+                            else fprintf(stderr, " %llx", (unsigned long long)mem[k]);
+                        }
+                        fprintf(stderr, "\n");
+                    }
+                }
+            }
+        }
+    }
     void *frames[20];
     const int depth = backtrace(frames, 20);
     for (int f = 0; f < depth && used + 100 < sizeof(out); ++f) {
@@ -42279,7 +44123,23 @@ static void on_crash(int sig, siginfo_t *si, void *uctx)
         if (tsc_trapped) prctl(PR_SET_TSC, PR_TSC_SIGSEGV, 0, 0, 0);
         return;
     }
+    /* Nesting depth of fault signals on this thread (diagnostic, BEER_SIGNAL_DEPTH_LOG): guest handlers that run inside
+     * the signal handler and fault again stack frames on the 256 KiB alternate stack; when it runs out the kernel
+     * kills the process with SIGSEGV and nothing is logged. */
+    static __thread int t_signal_depth;
+    const int depth = ++t_signal_depth;
+    static int depth_log = -1;
+    if (depth_log < 0) depth_log = getenv("BEER_SIGNAL_DEPTH_LOG") != NULL;
+    if (depth_log && (depth == 4 || depth == 8 || depth == 16 || depth == 24 || depth == 32)) {
+        const ucontext_t *duc = uctx;
+        u64 here;
+        __asm__ volatile("mov %%rsp, %0" : "=r"(here));
+        fprintf(stderr, "[SIGDEPTH] depth %d sig %d rip 0x%llx addr %p rsp 0x%llx handler-rsp 0x%llx tid %ld\n", depth, sig,
+                (unsigned long long)duc->uc_mcontext.gregs[REG_RIP], si->si_addr,
+                (unsigned long long)duc->uc_mcontext.gregs[REG_RSP], (unsigned long long)here, (long)syscall(SYS_gettid));
+    }
     on_crash_impl(sig, si, uctx);
+    --t_signal_depth;
     if (tsc_trapped) prctl(PR_SET_TSC, PR_TSC_SIGSEGV, 0, 0, 0);
 
     ucontext_t *uc  = (ucontext_t *)uctx;
@@ -43212,4 +45072,30 @@ int main(int argc, char **argv)
      * only after ResumeThread. */
     if (!beer_child_pre_entry()) _exit(2);
     beer_guest_enter(g_entry_rsp, executable_tls_process_attach, entry);
+}
+
+/* BEER_WATCH_PROT=<hex address>: report (with a host backtrace) every mprotect / mmap / munmap from the loader whose
+ * range covers that address. These definitions take the place of libc's for calls made from the loader. */
+static u64 beer_watch_prot_address(void)
+{
+    static u64 address = 1;
+    if (address == 1) { const char *v = getenv("BEER_WATCH_PROT"); address = v && *v ? strtoull(v, NULL, 16) : 0; }
+    return address;
+}
+static void beer_watch_prot_report(const char *what, void *addr, size_t len, int prot)
+{
+    const u64 w = beer_watch_prot_address();
+    if (!w || w < (u64)(uintptr_t)addr || w - (u64)(uintptr_t)addr >= len) return;
+    char line[160];
+    const int n = snprintf(line, sizeof(line), "[WATCHPROT] %s(%p, %#zx, prot %d) tid %ld\n", what, addr, len, prot,
+                           (long)syscall(SYS_gettid));
+    if (write(2, line, (size_t)n) < 0) {}
+    void *frames[24];
+    const int count = backtrace(frames, 24);
+    backtrace_symbols_fd(frames, count, 2);
+}
+int mprotect(void *addr, size_t len, int prot)
+{
+    beer_watch_prot_report("mprotect", addr, len, prot);
+    return (int)syscall(SYS_mprotect, addr, len, prot);
 }

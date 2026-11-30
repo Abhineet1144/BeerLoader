@@ -164,8 +164,42 @@ static u64 __attribute__((ms_abi)) impl_EnumCalendarInfoW(void *callback, u32 lo
     g_last_error = 120;                                      /* ERROR_CALL_NOT_IMPLEMENTED */
     return 0;
 }
-/* NetApiBufferFree: Beer implements no NetApi call that allocates a buffer, so there is nothing to release. */
-static u64 __attribute__((ms_abi)) impl_NetApiBufferFree(void *buffer) { (void)buffer; return 0; }   /* NERR_Success */
+/* NetApiBufferFree releases what NetWkstaGetInfo allocated (malloc; one block per call). */
+static u64 __attribute__((ms_abi)) impl_NetApiBufferFree(void *buffer) { free(buffer); return 0; }   /* NERR_Success */
+/* NetWkstaGetInfo levels 100/101/102 for the local machine: a stand-alone Windows 10 workstation in WORKGROUP.
+ * UPX-packed DLLs resolve it in their unpack stub and refuse DLL_PROCESS_ATTACH when it is missing (RAZOR's razor.dll,
+ * which redirects $stdio$ to the standard handles in FitGirl repacks). */
+static u64 __attribute__((ms_abi)) impl_NetWkstaGetInfo(const u16 *server, u32 level, void **out)
+{
+    if (!out) return 87;                                         /* ERROR_INVALID_PARAMETER */
+    *out = NULL;
+    if (server && server[0]) return 53;                          /* ERROR_BAD_NETPATH: no remote machines */
+    if (level != 100 && level != 101 && level != 102) return 124; /* ERROR_INVALID_LEVEL */
+    /* WKSTA_INFO_10x: DWORD platform_id; LPWSTR computername, langroup; DWORD ver_major, ver_minor;
+     * 101 adds LPWSTR lanroot, 102 also DWORD logged_on_users. Strings follow the struct in the same block. */
+    const size_t head = 48;
+    const char *strings[3] = { beer_computer_name, "WORKGROUP", "" };
+    size_t total = head;
+    for (int i = 0; i < 3; ++i) total += (strlen(strings[i]) + 1) * 2;
+    u8 *block = calloc(1, total);
+    if (!block) return 8;                                        /* ERROR_NOT_ENOUGH_MEMORY */
+    u16 *text = (u16 *)(block + head);
+    u16 *ptrs[3];
+    for (int i = 0; i < 3; ++i) {
+        ptrs[i] = text;
+        for (const char *c = strings[i]; *c; ++c) *text++ = (u8)*c;
+        *text++ = 0;
+    }
+    *(u32 *)(block + 0) = 500;                                   /* PLATFORM_ID_NT */
+    *(u16 **)(block + 8) = ptrs[0];
+    *(u16 **)(block + 16) = ptrs[1];
+    *(u32 *)(block + 24) = 10;                                   /* Windows 10 */
+    *(u32 *)(block + 28) = 0;
+    if (level >= 101) *(u16 **)(block + 32) = ptrs[2];
+    if (level == 102) *(u32 *)(block + 40) = 1;
+    *out = block;
+    return 0;                                                    /* NERR_Success */
+}
 /* OLE Automation VARIANT arithmetic and string conversions: not implemented; they fail as a type mismatch. */
 static u64 __attribute__((ms_abi)) impl_VarUnsupported(void) { return 0x80020005u; }   /* DISP_E_TYPEMISMATCH */
 
@@ -494,7 +528,7 @@ static size_t beer_build_smbios(u8 *t, size_t room)
 {
     size_t n = 0;
     #define SMB_STR(field, fb) do { size_t k = beer_smbios_string((char *)t + n, room - n, field, fb); if (!k) return 0; n += k; } while (0)
-    if (room < 512) return 0;
+    if (room < 1024) return 0;
     /* Type 0: BIOS information */
     u8 *h = t + n; memset(h, 0, 0x18); h[0] = 0; h[1] = 0x18; h[4] = 1; h[5] = 2; h[8] = 3; h[9] = 0xFF;
     h[10] = 0x08; h[0x14] = 0x03; h[0x15] = 0x0D; n += 0x18;
@@ -507,12 +541,91 @@ static size_t beer_build_smbios(u8 *t, size_t room)
     SMB_STR("product_sku", "Default string"); SMB_STR("product_family", "Default string"); t[n++] = 0;
     /* Type 2: baseboard */
     h = t + n; memset(h, 0, 0x0F); h[0] = 2; h[1] = 0x0F; h[2] = 2; h[4] = 1; h[5] = 2; h[6] = 3; h[7] = 4; h[8] = 5;
-    h[9] = 0x09; h[0x0D] = 0x0A; n += 0x0F;
+    h[9] = 0x09; h[0x0B] = 3; h[0x0D] = 0x0A; n += 0x0F;   /* chassis handle 3 (type 3 below) */
     SMB_STR("board_vendor", "Default string"); SMB_STR("board_name", "Default string"); SMB_STR("board_version", "1.0");
     SMB_STR("board_serial", "Default string"); SMB_STR("board_asset_tag", "Default string"); t[n++] = 0;
+    /* Type 3: chassis (SMBIOS 2.7 layout, no contained elements, SKU string). Windows machines always carry it, as
+     * does Wine's table; PBZ's protection walks the structures and failed on a table without it. */
+    if (room - n < 0x16 + 256) return 0;
+    h = t + n; memset(h, 0, 0x16); h[0] = 3; h[1] = 0x16; h[2] = 3; h[4] = 1;
+    {
+        char type_text[16] = "";
+        FILE *f = fopen("/sys/class/dmi/id/chassis_type", "r");
+        if (f) { if (!fgets(type_text, sizeof(type_text), f)) type_text[0] = 0; fclose(f); }
+        const int chassis_type = atoi(type_text);
+        h[5] = (u8)(chassis_type > 0 && chassis_type < 0x80 ? chassis_type : 3);  /* 3: desktop */
+    }
+    h[6] = 2; h[7] = 3; h[8] = 4;                         /* version, serial, asset tag strings */
+    h[9] = h[10] = h[11] = 3;                             /* boot-up, power supply, thermal: safe */
+    h[12] = 3;                                            /* security status: none */
+    h[0x15] = 5;                                          /* SKU number string */
+    n += 0x16;
+    SMB_STR("chassis_vendor", "Default string"); SMB_STR("chassis_version", "Default string");
+    SMB_STR("chassis_serial", "Default string"); SMB_STR("chassis_asset_tag", "Default string");
+    SMB_STR("product_sku", "Default string"); t[n++] = 0;
+    /* Type 4: processor (SMBIOS 2.6+ layout, 0x2A bytes): the CPUID signature and brand string, speeds from cpufreq,
+     * core and thread counts. Protections fingerprint the machine with its ProcessorId. */
+    if (room - n < 0x2A + 128) return 0;
+    h = t + n; memset(h, 0, 0x2A); h[0] = 4; h[1] = 0x2A; h[2] = 4;
+    {
+        unsigned a = 0, b = 0, c = 0, d = 0;
+        char vendor[13] = "", brand[49] = "";
+        __cpuid(0, a, b, c, d);
+        memcpy(vendor, &b, 4); memcpy(vendor + 4, &d, 4); memcpy(vendor + 8, &c, 4);
+        unsigned sig = 0, features = 0;
+        __cpuid(1, sig, b, c, features);
+        for (unsigned leaf = 0; leaf < 3; ++leaf) {
+            unsigned r[4];
+            __cpuid(0x80000002u + leaf, r[0], r[1], r[2], r[3]);
+            memcpy(brand + 16 * leaf, r, 16);
+        }
+        brand[48] = 0;
+        char *trimmed = brand;
+        while (*trimmed == ' ') ++trimmed;
+        const int amd = !strcmp(vendor, "AuthenticAMD");
+        h[4] = 1;                                         /* socket designation */
+        h[5] = 3;                                         /* central processor */
+        h[6] = 0xFE;                                      /* family: see Processor Family 2 */
+        h[7] = 2;                                         /* manufacturer */
+        memcpy(h + 8, &sig, 4); memcpy(h + 12, &features, 4);   /* ProcessorId: CPUID(1) EAX, EDX */
+        h[16] = 3;                                        /* version: the brand string */
+        h[17] = 0x80 | 12;                                /* voltage 1.2 V */
+        u16 external = 100, max_speed = 0, current = 0;
+        FILE *f = fopen("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq", "r");
+        unsigned long khz = 0;
+        if (f) { if (fscanf(f, "%lu", &khz) != 1) khz = 0; fclose(f); }
+        max_speed = khz ? (u16)(khz / 1000) : 3000;
+        current = max_speed;
+        memcpy(h + 18, &external, 2); memcpy(h + 20, &max_speed, 2); memcpy(h + 22, &current, 2);
+        h[24] = 0x41;                                     /* socket populated, CPU enabled */
+        h[25] = 0x01;                                     /* upgrade: other */
+        memset(h + 26, 0xFF, 6);                          /* no cache structures */
+        long threads = sysconf(_SC_NPROCESSORS_ONLN);
+        if (threads < 1) threads = 1;
+        long cores = threads;
+        f = fopen("/proc/cpuinfo", "r");
+        if (f) {
+            char line[256];
+            while (fgets(line, sizeof(line), f))
+                if (!strncmp(line, "cpu cores", 9)) { const char *colon = strchr(line, ':'); if (colon) cores = atol(colon + 1); break; }
+            fclose(f);
+        }
+        if (cores < 1 || cores > threads) cores = threads;
+        h[35] = (u8)(cores > 255 ? 255 : cores); h[36] = h[35]; h[37] = (u8)(threads > 255 ? 255 : threads);
+        const u16 characteristics = 0x00FC;               /* 64-bit, multi-core, HT, NX, VT, power control */
+        memcpy(h + 38, &characteristics, 2);
+        const u16 family2 = amd ? 0x6B : 0xC6;            /* AMD Zen / Intel Core i7 */
+        memcpy(h + 40, &family2, 2);
+        n += 0x2A;
+        size_t k;
+        if (!(k = (size_t)snprintf((char *)t + n, room - n, "CPU0") + 1) || k > room - n) return 0; n += k;
+        if (!(k = (size_t)snprintf((char *)t + n, room - n, "%s", amd ? "Advanced Micro Devices, Inc." : "Intel(R) Corporation") + 1) || k > room - n) return 0; n += k;
+        if (!(k = (size_t)snprintf((char *)t + n, room - n, "%s", trimmed[0] ? trimmed : vendor) + 1) || k > room - n) return 0; n += k;
+        t[n++] = 0;
+    }
     /* Type 127: end of table */
     if (room - n < 6) return 0;
-    h = t + n; h[0] = 127; h[1] = 4; h[2] = 3; h[3] = 0; h[4] = 0; h[5] = 0; n += 6;
+    h = t + n; h[0] = 127; h[1] = 4; h[2] = 5; h[3] = 0; h[4] = 0; h[5] = 0; n += 6;   /* handle 5: unique */
     #undef SMB_STR
     return n;
 }

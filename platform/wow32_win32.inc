@@ -132,7 +132,7 @@ static const struct { const char *name; u32 handle; } g_w32_system_modules[] = {
     {"ole32", 0xFF090000u}, {"comctl32", 0xFF0D0000u}, {"gdi32", 0xFF110000u}, {"version", 0xFF150000u},
     {"shlwapi", 0xFF190000u}, {"comdlg32", 0xFF1D0000u}, {"uxtheme", 0xFF210000u}, {"winmm", 0xFF250000u},
     {"imm32", 0xFF290000u}, {"userenv", 0xFF2D0000u}, {"mpr", 0xFF310000u}, {"netapi32", 0xFF350000u},
-    {"dwmapi", 0xFF390000u}, {"setupapi", 0xFF3D0000u}, {"crypt32", 0xFF410000u}, {"wintrust", 0xFF450000u}, {"wininet", 0xFF490000u}, {"msacm32", 0xFF4D0000u},
+    {"dwmapi", 0xFF390000u}, {"setupapi", 0xFF3D0000u}, {"crypt32", 0xFF410000u}, {"wintrust", 0xFF450000u}, {"wininet", 0xFF490000u}, {"msacm32", 0xFF4D0000u}, {"dsound", 0xFF510000u},
 };
 
 static int w32_is_system_module(u32 handle)
@@ -358,6 +358,7 @@ static u64 w32_InitializeCriticalSection(const u32 *args)
     W32CritSec *cs = W32_PTR(0);
     if (!cs) return 0;
     memset(cs, 0, sizeof(*cs));
+    cs->debug = UINT32_MAX;           /* (PVOID)-1: initialized, no debug block (Windows 8+) */
     cs->lock_count = -1;
     return 1;
 }
@@ -1759,6 +1760,35 @@ static u64 w32_IsBadWritePtr(const u32 *args)
 
 /* ---- guest threads: a Beer thread whose body creates the TEB32 and runs the 32-bit start routine ---- */
 typedef struct { u32 start, param; size_t stack; } W32ThreadStart;
+/* Thread-table ID (what CreateThread's handle resolves to) -> the host thread ID the 32-bit thread runs under, so
+ * QueueUserAPC on a thread handle lands in the queue that thread's alertable waits check. */
+static struct { u32 table, host; } g_w32_tid_map[256];
+static pthread_mutex_t g_w32_tid_map_lock = PTHREAD_MUTEX_INITIALIZER;
+static u32 w32_apc_tid_map(u32 tid)
+{
+    u32 host = tid;
+    pthread_mutex_lock(&g_w32_tid_map_lock);
+    for (size_t i = 0; i < sizeof(g_w32_tid_map) / sizeof(*g_w32_tid_map); ++i)
+        if (g_w32_tid_map[i].table == tid) { host = g_w32_tid_map[i].host; break; }
+    pthread_mutex_unlock(&g_w32_tid_map_lock);
+    return host;
+}
+static void w32_tid_map_set(u32 table, u32 host)
+{
+    if (!table) return;
+    const size_t n = sizeof(g_w32_tid_map) / sizeof(*g_w32_tid_map);
+    pthread_mutex_lock(&g_w32_tid_map_lock);
+    size_t slot = n;
+    for (size_t i = 0; i < n && slot == n; ++i) if (g_w32_tid_map[i].table == table) slot = i;   /* reused ID */
+    for (size_t i = 0; i < n && slot == n; ++i) if (!g_w32_tid_map[i].table) slot = i;          /* first free */
+    if (slot < n) { g_w32_tid_map[slot].table = table; g_w32_tid_map[slot].host = host; }
+    pthread_mutex_unlock(&g_w32_tid_map_lock);
+    g_apc_tid_map = w32_apc_tid_map;
+    beer_apc_retarget(table, host);                          /* queued before this thread got here */
+    if (getenv("BEER_APC_DIAGNOSTICS")) fprintf(stderr, "[APC] 32-bit thread: table tid %u = host tid %u\n", table, host);
+    g_apc_tid_map = w32_apc_tid_map;
+}
+
 static u64 __attribute__((ms_abi)) w32_thread_body(u64 ctx_pointer)
 {
     W32ThreadStart ctx = *(W32ThreadStart *)(uintptr_t)ctx_pointer;
@@ -1766,6 +1796,14 @@ static u64 __attribute__((ms_abi)) w32_thread_body(u64 ctx_pointer)
     u64 beer_teb;
     __asm__ volatile("mov %%gs:0x30, %0" : "=r"(beer_teb));
     w32_thread_init(ctx.stack);                             /* TEB64+TEB32 below 4 GiB, GS now points at them */
+    /* This thread's thread-table entry, found by pthread (its creator stores `pt` right after pthread_create). */
+    u32 table_tid = 0;
+    for (int attempt = 0; attempt < 200 && !table_tid; ++attempt) {
+        for (int i = 1; i < MAX_THREADS; ++i)
+            if (g_threads[i].used && pthread_equal(g_threads[i].pt, pthread_self())) { table_tid = g_threads[i].tid; break; }
+        if (!table_tid) { struct timespec ts = { 0, 1000000L }; nanosleep(&ts, NULL); }
+    }
+    w32_tid_map_set(table_tid, (u32)syscall(SYS_gettid));
     const u32 code = w32_call(ctx.start, 1, &ctx.param);
     syscall(SYS_arch_prctl, ARCH_SET_GS, beer_teb);         /* the thread wrapper's own cleanup needs its TEB */
     return code;

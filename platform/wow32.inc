@@ -85,6 +85,7 @@ static u32 w32_dll_proc(u32 module, uintptr_t name);
 static int w32_dll_free(u32 module);
 static const char *w32_dll_path(u32 module);
 static void w32_sysmod_ensure_image(u32 handle);
+static const char *w32_ordinal_name(const char *dll, u32 ordinal);   /* wow32_7zip.inc */
 static int w32_dll_image_range(u32 address, u32 *base, u32 *size);
 
 extern char beer_w32_api_entry[], beer_w32_return_entry[];
@@ -725,6 +726,16 @@ static u64 w32_ReadFile(const u32 *args)
     return impl_ReadFile(W32_ARG(0), W32_PTR(1), args[2], W32_PTR(3), W32_PTR(4));
 }
 static u64 w32_ExitProcess(const u32 *args) { impl_ExitProcess(args[0]); return 0; }
+/* QueueUserAPC(routine, thread, data): queued like the 64-bit call; the thread runs it (as 32-bit code, through
+ * g_apc_call32) in its next alertable wait, which the forwarded 64-bit waits already implement. */
+static u32 w32_call(u32 fn, u32 argc, const u32 *argv);
+static u64 w32_QueueUserAPC(const u32 *args)
+{
+    if (!args[0]) { g_last_error = 87; return 0; }
+    g_apc_call32 = w32_call;
+    if (!beer_apc_queue(w32_widen(args[1]), args[0], args[2], 0, 0, 2)) { g_last_error = 6; return 0; }
+    return 1;
+}
 static u64 w32_TerminateProcess(const u32 *args) { return impl_TerminateProcess(W32_ARG(0), args[1]); }
 static u64 w32_GetLastError(const u32 *args) { (void)args; return g_last_error; }
 static u64 w32_SetLastError(const u32 *args) { g_last_error = args[0]; return 0; }
@@ -866,6 +877,10 @@ static u64 w32_GetProcAddress(const u32 *args)
         return address;
     }
     const char *name = W32_PTR(1);
+    if (args[1] < 0x10000 && args[0] == 0xFF050000u) {        /* OLEAUT32 by ordinal */
+        const char *named = w32_ordinal_name("oleaut32", args[1]);
+        if (named && w32_find_api(named)) return w32_thunk_for("oleaut32.dll", named);
+    }
     if (args[1] >= 0x10000) {                       /* a bad name pointer fails the call instead of faulting */
         char probe[2];
         struct iovec local = { probe, 1 }, remote = { (void *)(uintptr_t)args[1], 1 };
@@ -1533,6 +1548,19 @@ static int w32_child_std_fd(int i)
     pthread_mutex_unlock(&g_w32_std_lock);
     return fd;                                               /* -2 (never touched) and -1 (closed): the loader's own */
 }
+/* A private duplicate of the guest's redirected standard descriptor i (caller closes it), taken under the lock _dup2
+ * uses. CreateProcess hands the child this copy: the fd number itself can be closed and reused by another guest
+ * thread (unarc restores its stdin and opens the next stage's pipe) before posix_spawn performs the dup2, and the
+ * child then read some other pipe or EOF -- rtool exited 0 at once and the unpack failed "archive data corrupted". */
+static int w32_child_std_dup(int i)
+{
+    if (i < 0 || i > 2) return -1;
+    pthread_mutex_lock(&g_w32_std_lock);
+    const int fd = g_w32_std[i];
+    const int copy = fd >= 0 ? fcntl(fd, F_DUPFD_CLOEXEC, 3) : -1;
+    pthread_mutex_unlock(&g_w32_std_lock);
+    return copy;
+}
 static u64 w32_close(const u32 *args)
 {
     const int fd = (int)args[0];
@@ -1676,6 +1704,8 @@ static u64 w32_VirtualQueryEx(const u32 *args);
 #include "wow32_math.h"
 #include "wow32_crt.inc"
 #include "wow32_shelllink.inc"
+#include "wow32_dsound.inc"
+#include "wow32_7zip.inc"
 #include "wow32_signatures.inc"
 static const W32Api g_w32_apis[] = {
     /* kernel32 (platform/wow32_win32.inc) */
@@ -1870,7 +1900,7 @@ static const W32Api g_w32_apis[] = {
     {"TrackMouseEvent", w32_TrackMouseEvent, 4}, {"mixerOpen", w32_mmsys_nodriver, 20},
     {"acmStreamSize", w32_acm_notpossible, 16}, {"ExtCreateRegion", w32_unsupported, 12},
     {"GetObjectA", w32_unsupported, 12}, {"UpdateLayeredWindow", w32_unsupported, 36},
-    {"QueueUserAPC", w32_unsupported, 12},
+    {"QueueUserAPC", w32_QueueUserAPC, 12},
     {"AreFileApisANSI", w32_AreFileApisANSI, 0}, {"GetDiskFreeSpaceExA", w32_GetDiskFreeSpaceExA, 16},
     {"SetThreadAffinityMask", w32_SetThreadAffinityMask, 8},
     {"FreeLibraryAndExitThread", w32_FreeLibraryAndExitThread, 8},
@@ -2046,6 +2076,8 @@ static const W32Api g_w32_apis[] = {
     {"GetNamedSecurityInfoW", w32_unsupported, 32}, {"SetNamedSecurityInfoW", w32_zero, 28},
     {"RegDeleteKeyExA", w32_RegDeleteNotSupported, 16}, {"RegDeleteKeyExW", w32_RegDeleteNotSupported, 16},
     W32_SL_API_ENTRIES
+    W32_DS_API_ENTRIES
+    W32_7ZIP_API_ENTRIES
     {"CoCreateInstance", w32_CoCreateInstance, 20},
     /* msvcrt stdio/low-level/time (cdecl) */
     {"atof", w32_crt_atof, 0}, {"clock", w32_crt_clock, 0}, {"exit", w32_crt_exit, 0}, {"_assert", w32_crt_assert, 0},
@@ -2356,8 +2388,11 @@ static u8 *w32_image_load(const char *path)
             char ordinal_name[24];
             const char *name;
             if (names[k] & 0x80000000u) {
-                snprintf(ordinal_name, sizeof(ordinal_name), "#%u", names[k] & 0xffffu);
-                name = ordinal_name;
+                name = w32_ordinal_name(dll, names[k] & 0xffffu);       /* OLEAUT32 by number */
+                if (!name) {
+                    snprintf(ordinal_name, sizeof(ordinal_name), "#%u", names[k] & 0xffffu);
+                    name = ordinal_name;
+                }
             } else {
                 name = (const char *)image + names[k] + 2;
             }
@@ -2419,6 +2454,9 @@ static void __attribute__((noreturn)) beer_wow32_main(const char *path)
     sigaction(SIGILL, &sa, NULL);
     sigaction(SIGFPE, &sa, NULL);
     sigaction(SIGTRAP, &sa, NULL);
+    /* Writing to a pipe whose reader exited is ERROR_NO_DATA on Windows, not a kill. The 64-bit path sets this in
+     * beer_proc_register, which 32-bit programs never reach: unarc fed a finished RAZOR child and SIGPIPE ended setup.tmp. */
+    signal(SIGPIPE, SIG_IGN);
     w32_thunks_init();
     /* PEB32: the fields CRT start-up reads. */
     u8 *peb = w32_map(0x7ffd0000, 0x10000, PROT_READ | PROT_WRITE);

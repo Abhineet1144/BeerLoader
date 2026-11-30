@@ -2,6 +2,7 @@
 #include "win32_syscall.h"
 
 #include <fcntl.h>
+#include <errno.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stddef.h>
@@ -40,6 +41,28 @@ __asm__(
 
 static BeerWin32ContinueFn g_continue;
 static _Atomic uint64_t g_instrumentation_callback;
+static int g_installed;
+
+static void arm_guest_resume(greg_t *regs, uint64_t rip)
+{
+    beer_win32_syscall_resume_rip = rip;
+    regs[REG_RIP] = (greg_t)(uintptr_t)beer_win32_syscall_resume;
+}
+
+/* The SIGSYS handler's entry address: a trap delivered there interrupted the kernel's entry into the handler (for
+ * example the single-step trap of a SYSCALL executed with EFLAGS.TF), not guest code. */
+static void beer_win32_syscall_signal(int sig, siginfo_t *info, void *context);
+uint64_t beer_win32_syscall_handler_entry(void)
+{
+    return (uint64_t)(uintptr_t)beer_win32_syscall_signal;
+}
+
+void beer_win32_syscall_prepare_guest_resume(void *ucontext)
+{
+    if (!g_installed) return;
+    greg_t *regs = ((ucontext_t *)ucontext)->uc_mcontext.gregs;
+    arm_guest_resume(regs, (uint64_t)regs[REG_RIP]);
+}
 
 void beer_win32_syscall_set_instrumentation_callback(uint64_t callback)
 {
@@ -57,8 +80,7 @@ static void resume_guest(greg_t *regs, uint64_t rip)
         regs[REG_RCX] = (greg_t)callback;
         rip = callback;
     }
-    beer_win32_syscall_resume_rip = rip;
-    regs[REG_RIP] = (greg_t)(uintptr_t)beer_win32_syscall_resume;
+    arm_guest_resume(regs, rip);
 }
 
 void beer_win32_syscall_set_continue(BeerWin32ContinueFn fn) { g_continue = fn; }
@@ -71,7 +93,6 @@ typedef struct {
 
 static BeerWin32Service g_services[BEER_WIN32_SYSCALL_CAPACITY];
 static unsigned g_next_extra = BEER_WIN32_SYSCALL_EXTRA_BASE;
-static int g_installed;
 static int g_trace = -1;
 
 /* System-service numbers of Windows 10 build 19045 (22H2, x64), complete: every Nt/Zw stub Beer exports
@@ -438,17 +459,141 @@ static void trace_object_name(const char *service, greg_t *regs, char *line, siz
     if (length > 0) (void)!write(2, line, (size_t)length);
 }
 
+/* Performs a host system call from the SIGSYS handler for the interrupted host code: registers as the kernel ABI
+ * (rax result, rdi rsi rdx r10 r8 r9 arguments). rt_sigprocmask is applied to the mask restored at sigreturn. Returns 0
+ * for calls that must not run here (they change the process, the thread's signal frame or its alternate stack). */
+static int host_syscall_in_handler(long number, ucontext_t *uc)
+{
+    greg_t *regs = uc->uc_mcontext.gregs;
+    switch (number) {
+    case SYS_rt_sigreturn: case SYS_clone: case SYS_fork: case SYS_vfork: case SYS_execve: case SYS_exit:
+    case SYS_sigaltstack: case SYS_rt_sigsuspend:
+#ifdef SYS_clone3
+    case SYS_clone3:
+#endif
+#ifdef SYS_execveat
+    case SYS_execveat:
+#endif
+        return 0;
+    case SYS_rt_sigprocmask: {
+        const int how = (int)regs[REG_RDI];
+        const uint64_t *set = (const uint64_t *)(uintptr_t)regs[REG_RSI];
+        uint64_t *old = (uint64_t *)(uintptr_t)regs[REG_RDX];
+        uint64_t mask;
+        memcpy(&mask, &uc->uc_sigmask, sizeof(mask));
+        if ((size_t)regs[REG_R10] != sizeof(mask) || (set && how != SIG_BLOCK && how != SIG_UNBLOCK && how != SIG_SETMASK)) {
+            regs[REG_RAX] = -EINVAL;
+            return 1;
+        }
+        if (old) *old = mask;
+        if (set) {
+            /* SIGSYS stays deliverable: this code runs with guest calls blocked, so its next system call raises
+             * SIGSYS, and a blocked SIGSYS kills the process (pthread_create blocks every signal around clone). */
+            const uint64_t value = *set & ~((1ull << (SIGKILL - 1)) | (1ull << (SIGSTOP - 1)) | (1ull << (SIGSYS - 1)));
+            mask = how == SIG_BLOCK ? mask | value : how == SIG_UNBLOCK ? mask & ~value : value;
+            memcpy(&uc->uc_sigmask, &mask, sizeof(mask));
+        }
+        regs[REG_RAX] = 0;
+        return 1;
+    }
+    default: {
+        long result;
+        register long r10 __asm__("r10") = (long)regs[REG_R10];
+        register long r8 __asm__("r8") = (long)regs[REG_R8];
+        register long r9 __asm__("r9") = (long)regs[REG_R9];
+        __asm__ volatile("syscall"
+                         : "=a"(result)
+                         : "a"(number), "D"(regs[REG_RDI]), "S"(regs[REG_RSI]), "d"(regs[REG_RDX]),
+                           "r"(r10), "r"(r8), "r"(r9)
+                         : "rcx", "r11", "memory");
+        regs[REG_RAX] = (greg_t)result;
+        return 1;
+    }
+    }
+}
+
 static void beer_win32_syscall_signal(int sig, siginfo_t *info, void *context)
 {
     (void)sig;
     beer_win32_syscall_selector = 0;        /* host code below may make system calls */
+    if ((uintptr_t)context < 0x10000) {     /* not entered by the kernel: report how, then stop */
+        uint64_t sp;
+        __asm__ volatile("mov %%rsp, %0" : "=r"(sp));
+        char text[256];
+        int n = snprintf(text, sizeof(text), "[SYSCALL] FATAL: SIGSYS handler entered with sig=%d info=%p context=%p "
+                         "return=%p rsp=0x%llx resume_rip=0x%llx\n", sig, (void *)info, context,
+                         __builtin_return_address(0), (unsigned long long)sp,
+                         (unsigned long long)beer_win32_syscall_resume_rip);
+        if (n > 0) { ssize_t w = write(2, text, (size_t)n); (void)w; }
+        const uint64_t *words = (const uint64_t *)(uintptr_t)(sp + 0x500);
+        n = snprintf(text, sizeof(text), "[SYSCALL]   stack above: %llx %llx %llx %llx %llx %llx\n",
+                     (unsigned long long)words[0], (unsigned long long)words[1], (unsigned long long)words[2],
+                     (unsigned long long)words[3], (unsigned long long)words[4], (unsigned long long)words[5]);
+        if (n > 0) { ssize_t w = write(2, text, (size_t)n); (void)w; }
+        _exit(3);
+    }
     ucontext_t *uc = (ucontext_t *)context;
     greg_t *regs = uc->uc_mcontext.gregs;
     uint64_t rip = (uint64_t)regs[REG_RIP];
 
-    /* Host code reached without the import trampoline (a COM method, a signal
-     * handler) while guest calls were blocked: allow and run the call again. */
+    /* Host code reached without the import trampoline (a COM method called through its vtable, a host signal
+     * handler) while guest calls were blocked. The call is made here on its behalf and the code continues with guest
+     * calls still blocked: re-running it natively left the selector off until some later trampoline return, and guest
+     * code running meanwhile had its raw SYSCALLs executed as Linux system calls (FH6: NtClose 0xF became
+     * rt_sigreturn, "bad frame in rt_sigreturn", killed). Calls that cannot run inside a signal handler (process and
+     * signal-frame changes) are still re-run natively as before. */
     if (address_is_host((uintptr_t)rip)) {
+        const long number = (long)info->si_syscall;
+        static int legacy = -1;   /* BEER_SYSCALL_LEGACY_HOST=1: the previous re-run-natively behaviour (bisection) */
+        if (legacy < 0) { const char *v = getenv("BEER_SYSCALL_LEGACY_HOST"); legacy = v && !strcmp(v, "1"); }
+        if (legacy) {
+            regs[REG_RAX] = (greg_t)(unsigned)info->si_syscall;
+            regs[REG_RIP] = (greg_t)(rip - 2);
+            return;
+        }
+        static int stats = -1;   /* BEER_SYSCALL_HOST_STATS: how often host code reaches here, by Linux number */
+        if (stats < 0) stats = getenv("BEER_SYSCALL_HOST_STATS") != NULL;
+        if (stats) {
+            static _Atomic uint64_t total, by_number[512];
+            if (number >= 0 && number < 512) atomic_fetch_add(&by_number[number], 1);
+            if (atomic_fetch_add(&total, 1) % 100000 == 99999) {
+                char line[512];
+                int n = snprintf(line, sizeof(line), "[SYSCALL] host calls served in the handler: %llu; top:",
+                                 (unsigned long long)atomic_load(&total));
+                for (int k = 0; k < 6; ++k) {
+                    int best = -1; uint64_t most = 0;
+                    for (int i = 0; i < 512; ++i) {
+                        uint64_t v = atomic_load(&by_number[i]);
+                        int taken = 0;
+                        for (int j = 0; j < k; ++j) (void)j;
+                        if (v > most && !taken) { most = v; best = i; }
+                    }
+                    if (best < 0) break;
+                    n += snprintf(line + n, sizeof(line) - (size_t)n, " %d=%llu", best, (unsigned long long)most);
+                    atomic_store(&by_number[best], 0);    /* report-and-reset keeps this simple */
+                }
+                n += snprintf(line + n, sizeof(line) - (size_t)n, "\n");
+                (void)!write(2, line, (size_t)n);
+            }
+        }
+        if (host_syscall_in_handler(number, uc)) {
+            arm_guest_resume(regs, rip);          /* the resume stub blocks guest calls again after sigreturn */
+            return;
+        }
+        if (number == SYS_rt_sigreturn) {
+            /* A handler that blocked guest calls for its return (beer_prepare_direct_guest_resume) traps on its own
+             * rt_sigreturn. Re-running it natively used to resume the guest with its calls allowed, every guest
+             * exception return: guest SYSCALLs then ran as Linux system calls. The frame it restores is at RSP
+             * (rt_sigframe.uc, the return address already popped): send a guest resumption through the resume stub,
+             * which blocks guest calls again once that context is back. */
+            ucontext_t *outer = (ucontext_t *)(uintptr_t)regs[REG_RSP];
+            if (outer && !((uintptr_t)outer & 7)) {
+                greg_t *outer_regs = outer->uc_mcontext.gregs;
+                const uint64_t outer_rip = (uint64_t)outer_regs[REG_RIP];
+                if (outer_rip && !address_is_host((uintptr_t)outer_rip))
+                    arm_guest_resume(outer_regs, outer_rip);
+            }
+        }
         regs[REG_RAX] = (greg_t)(unsigned)info->si_syscall;
         regs[REG_RIP] = (greg_t)(rip - 2);
         return;
@@ -562,6 +707,50 @@ static void beer_win32_syscall_signal(int sig, siginfo_t *info, void *context)
     resume_guest(regs, rip);
 }
 
+/* A second net under syscall user dispatch: a seccomp filter that traps (SIGSYS, served by the same handler) every
+ * x86-64 system call made from guest code addresses, so a guest SYSCALL is never executed by Linux even when some
+ * path left the selector off (guest code entered from Beer without re-blocking: a callback, an init routine, a
+ * handler). FH6's xgameruntime called ntdll!NtClose there; service 0xF ran as rt_sigreturn and the kernel killed the
+ * process ("bad frame in rt_sigreturn"). Guest code lives below 4 GiB (Beer's system modules, protector stubs) and in
+ * the executable's range 0x100000000..0x17fffffff; Beer's own code and libraries are at 0x55.. and 0x7f... Syscall
+ * user dispatch is checked first, so with the selector on nothing changes. Opt-in: BEER_GUEST_SECCOMP=1. */
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <linux/audit.h>
+#include <stddef.h>
+static void install_guest_seccomp(void)
+{
+    /* Opt-in (BEER_GUEST_SECCOMP=1): on by default it broke RE8's protection start-up ("Internal error 0x0A:
+     * Protection initialization failed"), whose code in those ranges makes calls this filter must not take. */
+    const char *opt = getenv("BEER_GUEST_SECCOMP");
+    if (!opt || strcmp(opt, "1")) return;
+    enum { ARCH = offsetof(struct seccomp_data, arch), IP_LO = offsetof(struct seccomp_data, instruction_pointer),
+           IP_HI = offsetof(struct seccomp_data, instruction_pointer) + 4 };
+    /* Jumps are relative to the next instruction.
+     *  0 ld arch            1 jeq x86_64 ? 2 : 10   2 ld ip.hi          3 jeq 0 ? 4 : 6
+     *  4 ld ip.lo           5 jge 0x10000 ? 9 : 10  6 jeq 1 ? 7 : 10    7 ld ip.lo
+     *  8 jge 0x80000000 ? 10 : 9                    9 trap              10 allow */
+    struct sock_filter program[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, ARCH),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 0, 8),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, IP_HI),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 2),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, IP_LO),
+        BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x10000, 3, 4),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 1, 0, 3),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, IP_LO),
+        BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x80000000u, 1, 0),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog fprog = { (unsigned short)(sizeof(program) / sizeof(program[0])), program };
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||
+        syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &fprog) != 0) {
+        static int reported;
+        if (!reported++) perror("[SYSCALL] guest seccomp filter");
+    }
+}
+
 void beer_win32_syscall_thread_init(void)
 {
     if (!g_installed) return;
@@ -600,5 +789,6 @@ int beer_win32_syscall_install(void)
         return 0;
     g_installed = 1;
     ranges_refresh();
+    install_guest_seccomp();
     return 1;
 }

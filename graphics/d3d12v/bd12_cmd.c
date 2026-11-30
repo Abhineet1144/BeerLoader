@@ -629,7 +629,8 @@ BD12ComputePipeline *bd12_compute_pipeline_build(
         .layout = pipeline->layout
     };
     VkResult result = device->vk.CreateComputePipelines(
-        device->device, device->pipeline_cache, 1, &info, NULL, &pipeline->pipeline);
+        device->device, bd12_pipeline_cache_acquire(device), 1, &info, NULL, &pipeline->pipeline);
+    bd12_pipeline_cache_release();
     if (result == VK_SUCCESS) bd12_pipeline_cache_note_new(device);
     device->vk.DestroyShaderModule(device->device, module, NULL);
     if (result != VK_SUCCESS) goto fail;
@@ -677,7 +678,8 @@ BD12ComputePipeline *bd12_compute_pipeline_build_db(BD12Device *device, const ui
         .layout = pipeline->layout
     };
     VkResult result = device->vk.CreateComputePipelines(
-        device->device, device->pipeline_cache, 1, &info, NULL, &pipeline->pipeline);
+        device->device, bd12_pipeline_cache_acquire(device), 1, &info, NULL, &pipeline->pipeline);
+    bd12_pipeline_cache_release();
     if (result == VK_SUCCESS) bd12_pipeline_cache_note_new(device);
     device->vk.DestroyShaderModule(device->device, module, NULL);
     if (result != VK_SUCCESS) {

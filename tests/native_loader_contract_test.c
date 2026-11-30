@@ -223,7 +223,7 @@ static void critical_section_layout_test(void)
     WIN_CS *cs = &object.cs;
     assert(impl_InitializeCriticalSectionAndSpinCount(cs, 250));
     assert(cs->LockCount == -1 && !cs->RecursionCount && !cs->OwningThread);
-    assert(!cs->DebugInfo && !cs->LockSemaphore && cs->SpinCount == 250);
+    assert(cs->DebugInfo == UINT64_MAX && !cs->LockSemaphore && cs->SpinCount == 250);   /* (PVOID)-1, as Windows 8+ */
     impl_EnterCriticalSection(cs);
     u64 owner;
     memcpy(&owner, (u8 *)cs + 16, 8);
@@ -564,6 +564,23 @@ static u64 __attribute__((ms_abi)) init_once_host_entry(void)
     return context;
 }
 
+static int32_t __attribute__((ms_abi)) monitor_stack_probe(u64 monitor, u64 hdc, s32 *rect, u64 data)
+{
+    u64 local;
+    WinTEB *teb;
+    __asm__ volatile("mov %%gs:0x30, %0" : "=r"(teb));
+    assert((u64)(uintptr_t)&local >= callback_test_low && (u64)(uintptr_t)&local < callback_test_high);
+    assert(teb->StackLimit == callback_test_low && teb->StackBase == callback_test_high);
+    assert(monitor == 0xd0000002u && hdc == (u64)FAKE_HDC && data == 0x1234567887654321ull);
+    assert(!rect[0] && !rect[1] && rect[2] > 0 && rect[3] > 0);
+    return 17;
+}
+
+static u64 __attribute__((ms_abi)) monitor_host_entry(void)
+{
+    return impl_EnumDisplayMonitors(0, NULL, monitor_stack_probe, 0x1234567887654321ull);
+}
+
 static void window_callback_stack_test(void)
 {
     u64 old_gs;
@@ -593,6 +610,8 @@ static void window_callback_stack_test(void)
     assert(callback_test_visits == 2 && g_host_call_stack_top == top && g_saved_guest_rsp == saved);
     assert(call_guest_callback_on_stack((u64)(uintptr_t)init_once_host_entry,
                                        0, 0, 0, 0, 0, 0, top - 256) == 0x8765432112345678ull);
+    assert(call_guest_callback_on_stack((u64)(uintptr_t)monitor_host_entry,
+                                       0, 0, 0, 0, 0, 0, top - 256) == 1);
     assert(g_host_call_stack_top == top && g_saved_guest_rsp == saved);
     assert(teb.StackLimit == g_host_call_stack_base && teb.StackBase == top + 256);
     assert(!syscall(SYS_arch_prctl, ARCH_SET_GS, old_gs));
@@ -1971,8 +1990,348 @@ static void ilonly_pe32_contract_test(void)
     assert(!beer_map_ilonly_pe32(file, sizeof(file) - 1, &length));
 }
 
-int main(void)
+static void native_cpu_sets_and_create_file2_contract_test(void)
 {
+    typedef u64 (__attribute__((ms_abi)) *QueryCpuSets)(void *, u32, u32 *, u64, u32);
+    QueryCpuSets query = (QueryCpuSets)find_impl("GetSystemCpuSetInformation");
+    assert(query);
+    u32 needed = 0;
+    assert(!query(NULL, 0, &needed, 0, 0) && g_last_error == 122);
+    assert(needed == 32 * win_processor_count() && needed <= 32 * 64);
+    u8 sets[32 * 64 + 1];
+    memset(sets, 0xa5, sizeof(sets));
+    assert(!query(sets, needed - 1, &needed, 0, 0) && g_last_error == 122 && sets[0] == 0xa5);
+    assert(query(sets, needed, &needed, UINT64_MAX, 0));
+    for (u32 off = 0; off < needed; off += 32) {
+        u32 header[3];
+        memcpy(header, sets + off, sizeof(header));
+        assert(header[0] == 32 && !header[1] && header[2] == 0x100 + off / 32);
+        assert(!sets[off + 12] && !sets[off + 13] && sets[off + 14] == off / 32);
+    }
+    assert(sets[needed] == 0xa5);
+
+    typedef u64 (__attribute__((ms_abi)) *CreateFile2Fn)(const u16 *, u32, u32, u32, const BeerCreateFile2Parameters *);
+    CreateFile2Fn open_file = (CreateFile2Fn)find_impl("CreateFile2");
+    assert(open_file);
+    char host[] = "/tmp/beer-createfile2-XXXXXX";
+    int fd = mkstemp(host);
+    assert(fd >= 0 && !close(fd));
+    u16 path[sizeof(host)];
+    for (size_t i = 0; i < sizeof(host); ++i) path[i] = (u8)host[i];
+    u64 handle = open_file(path, 0x80000000u, 1, 3, NULL);
+    assert(handle != INVALID_HANDLE_VALUE64 && fh_close(handle));
+    BeerCreateFile2Parameters params = {.size = sizeof(params), .attributes = 0x80u, .flags = 0x40000000u};
+    handle = open_file(path, 0x80000000u, 1, 3, &params);
+    assert(handle != INVALID_HANDLE_VALUE64 && fh_close(handle));
+    --params.size;
+    assert(open_file(path, 0x80000000u, 1, 3, &params) == INVALID_HANDLE_VALUE64 && g_last_error == 87);
+    assert(!unlink(host));
+    assert(open_file(path, 0x80000000u, 1, 3, NULL) == INVALID_HANDLE_VALUE64 && g_last_error == 2);
+}
+
+static void native_signal_fp_context_contract_test(void)
+{
+    ucontext_t signal_context = {0};
+    struct _libc_fpstate fp = {0};
+    signal_context.uc_mcontext.fpregs = &fp;
+    fp.mxcsr = 0x1f80;
+    fp.cwd = 0x37f;
+    fp._xmm[6].element[0] = 0x12345678;
+    _Alignas(16) u8 guest_context[0x4d0];
+    beer_context_from_ucontext(guest_context, &signal_context);
+    assert(*(u32 *)(guest_context + 0x30) & 8);
+    assert(*(u32 *)(guest_context + 0x34) == 0x1f80);
+    assert(!memcmp(guest_context + 0x100, &fp, 416));
+    struct _libc_fpstate resumed = {0};
+    ((u8 *)&resumed)[464] = 0x5a; /* Linux extended-state marker area */
+    signal_context.uc_mcontext.fpregs = &resumed;
+    assert(!beer_nt_continue_syscall(&signal_context, (uintptr_t)guest_context, 0));
+    assert(resumed.mxcsr == 0x1f80 && resumed.cwd == 0x37f);
+    assert(resumed._xmm[6].element[0] == 0x12345678);
+    assert(((const u8 *)&resumed)[464] == 0x5a);
+    signal_context.uc_mcontext.fpregs = NULL;
+    beer_context_from_ucontext(guest_context, &signal_context);
+    assert(!(*(u32 *)(guest_context + 0x30) & 8));
+}
+
+static void native_file_basic_information_contract_test(void)
+{
+    typedef u64 (__attribute__((ms_abi)) *QueryFile)(u64, void *, u8 *, u32, u32);
+    QueryFile query = (QueryFile)find_impl("NtQueryInformationFile");
+    assert(query);
+    char path[] = "/tmp/beer-native-file-basic-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0 && !unlink(path));
+    const struct timespec times[2] = {{1700000000, 123456700}, {1700000100, 234567800}};
+    assert(!futimens(fd, times) && !fchmod(fd, 0444));
+    struct stat st;
+    assert(!fstat(fd, &st));
+    u64 handle = fh_alloc(fd, "fixture", path);
+    assert(handle != UINT64_MAX && fh_get(handle) == fd);
+    u64 iosb[2] = {UINT64_MAX, UINT64_MAX};
+    u64 output[6];
+    memset(output, 0xa5, sizeof(output));
+    assert(query(handle, iosb, (u8 *)output, 40, 4) == 0);
+    assert(iosb[0] == 0 && iosb[1] == 40);
+    assert(output[0] != 0);
+    assert(output[1] == beer_unix_to_filetime(st.st_atim.tv_sec, st.st_atim.tv_nsec));
+    assert(output[2] == beer_unix_to_filetime(st.st_mtim.tv_sec, st.st_mtim.tv_nsec));
+    assert(output[3] == beer_unix_to_filetime(st.st_ctim.tv_sec, st.st_ctim.tv_nsec));
+    assert((u32)output[4] == 1 && output[5] == 0xa5a5a5a5a5a5a5a5ull);
+    assert(query(handle, iosb, (u8 *)output, 39, 4) == 0xC0000004u);
+    assert(output[5] == 0xa5a5a5a5a5a5a5a5ull);
+    assert(fh_close(handle));
+    assert(query(handle, iosb, (u8 *)output, 40, 4) == 0xC0000008u);
+}
+
+static void native_volume_enumeration_contract_test(void)
+{
+    u16 name[50], root[6] = {0, 0, 0, 0, 0, 0xa5a5};
+    u32 needed = 0;
+    assert(impl_FindFirstVolumeW(name, 49) == INVALID_HANDLE_VALUE64 && g_last_error == 111);
+    u64 search = impl_FindFirstVolumeW(name, 50);
+    assert(search != INVALID_HANDLE_VALUE64);
+    assert(!impl_GetVolumePathNamesForVolumeNameW(name, NULL, 0, &needed) && g_last_error == 234 && needed == 5);
+    assert(impl_GetVolumePathNamesForVolumeNameW(name, root, 6, &needed));
+    assert(root[0] == 'C' && root[1] == ':' && root[2] == '\\' && !root[3] && !root[4] && root[5] == 0xa5a5);
+    assert(!impl_FindNextVolumeW(search, name, 49) && g_last_error == 111);
+    assert(impl_FindNextVolumeW(search, name, 50));
+    assert(impl_GetVolumePathNamesForVolumeNameW(name, root, 5, &needed) && root[0] == 'Z');
+    assert(!impl_FindNextVolumeW(search, name, 50) && g_last_error == 18);
+    assert(impl_FindVolumeClose(search));
+    assert(!impl_FindVolumeClose(search) && g_last_error == 6);
+}
+
+static void native_hw_profile_contract_test(void)
+{
+    static const char config[] = "hklm\\system\\currentcontrolset\\control\\idconfigdb";
+    static const char key[] = "hklm\\system\\currentcontrolset\\control\\idconfigdb\\hardware profiles\\0001";
+    struct { BeerHwProfileInfoW profile; u32 canary; } out = { .canary = 0xa5a5a5a5 };
+    out.profile.dock_info = 0x1234;
+    assert(!impl_GetCurrentHwProfileW(&out.profile) && g_last_error == 2);
+    assert(out.profile.dock_info == 0x1234);
+    assert(!impl_GetCurrentHwProfileW(NULL) && g_last_error == 87);
+
+    int saved_values = g_reg_value_count;
+    reg_add_dword(config, "currentconfig", 1);
+    reg_add_sz(key, "hwprofileguid", "{01234567-89ab-cdef-0123-456789abcdef}");
+    reg_add_sz(key, "friendlyname", "Test profile");
+    assert(impl_GetCurrentHwProfileW(&out.profile) && out.profile.dock_info == 3);
+    reg_add_dword(key, "dockstate", 2);
+    assert(impl_GetCurrentHwProfileW(&out.profile) && out.profile.dock_info == 2);
+    assert(out.profile.guid[1] == '0' && out.profile.guid[37] == '}' && !out.profile.guid[38]);
+    assert(out.profile.name[0] == 'T' && !out.profile.name[12] && out.canary == 0xa5a5a5a5);
+    g_reg_value_count = saved_values;
+}
+
+static void native_object_contract_test(void)
+{
+    const u16 local_name[] = {'B','e','e','r','T','e','s','t',0};
+    const u16 absolute_global[] = {
+        '\\','B','a','s','e','N','a','m','e','d','O','b','j','e','c','t','s',0
+    };
+    u64 local = 0, global = 0, mutex = 0, alias = 0;
+    assert(!impl_BaseGetNamedObjectDirectory(&local));
+    assert(beer_object_directory_scope(local) == BEER_OBJECT_LOCAL);
+    assert(beer_NtClose(local) == 0xC0000235u);
+    BeerProcessUnicodeString string = {
+        .Length = sizeof(absolute_global) - 2, .MaximumLength = sizeof(absolute_global),
+        .Buffer = (u64)(uintptr_t)absolute_global,
+    };
+    BeerSyncObjectAttributes attrs = {
+        .Length = sizeof(attrs), .ObjectName = (u64)(uintptr_t)&string,
+    };
+    assert(!impl_NtOpenDirectoryObject(&global, 0xF, &attrs));
+    assert(beer_object_directory_scope(global) == BEER_OBJECT_GLOBAL);
+    string.Length = sizeof(local_name) - 2;
+    string.MaximumLength = sizeof(local_name);
+    string.Buffer = (u64)(uintptr_t)local_name;
+    attrs.RootDirectory = local;
+    assert(!impl_NtCreateMutant(&mutex, 0x1f0001u, &attrs, 1));
+    assert(impl_NtCreateMutant(&alias, 0x1f0001u, &attrs, 1) == 0xC0000035u && !alias);
+    attrs.Attributes = 0x80;
+    assert(impl_NtCreateMutant(&alias, 0x1f0001u, &attrs, 1) == 0x40000000u && alias == mutex);
+    assert(!beer_NtClose(alias));
+    attrs.RootDirectory = global;
+    assert(impl_NtOpenMutant(&alias, 0x1f0001u, &attrs) == 0xC0000034u);
+    assert(!beer_NtClose(global) && beer_NtClose(global) == NT_STATUS_INVALID_HANDLE);
+    assert(impl_NtOpenMutant(&alias, 0x1f0001u, &attrs) == NT_STATUS_INVALID_HANDLE);
+    alias = impl_OpenMutexW(0x1f0001u, 0, local_name);
+    assert(alias == mutex);
+    s64 no_wait = 0;
+    assert(!impl_NtWaitForSingleObject(alias, 0, &no_wait));
+    s32 previous = 7;
+    assert(!impl_NtReleaseMutant(mutex, &previous) && previous == -1);
+    assert(!impl_NtReleaseMutant(alias, &previous) && previous == 0);
+    assert(impl_NtReleaseMutant(alias, &previous) == 0xC0000046u);
+    assert(impl_CloseHandle(alias) && !beer_NtClose(mutex));
+    assert(!impl_OpenMutexW(0x1f0001u, 0, local_name) && g_last_error == 2);
+
+    u64 semaphore = 0;
+    assert(!impl_NtCreateSemaphore(&semaphore, 0x1f0003, NULL, 0, 1));
+    assert(impl_NtWaitForSingleObject(semaphore, 0, &no_wait) == 0x102);
+    assert(!impl_NtReleaseSemaphore(semaphore, 1, &previous) && previous == 0);
+    assert(impl_NtReleaseSemaphore(semaphore, 1, &previous) == 0xC0000047u);
+    assert(!impl_NtWaitForSingleObject(semaphore, 0, &no_wait));
+    assert(!beer_NtClose(semaphore));
+
+    struct { DosHdr dos; NtHdrs64 nt; } image = {0};
+    image.dos.magic = MZ_MAGIC;
+    image.dos.lfanew = (u32)((const u8 *)&image.nt - (const u8 *)&image);
+    assert(!impl_ImageNtHeader(&image));
+    image.nt.sig = 0x4550;
+    assert(impl_ImageNtHeader(&image) == (u64)(uintptr_t)&image.nt);
+    assert(!impl_ImageNtHeader((const void *)1));
+
+    u16 path[PATH_MAX + 3], expected[PATH_MAX + 3];
+    u64 chars = impl_GetCurrentDirectoryW(PATH_MAX + 3, expected);
+    assert(chars && chars < PATH_MAX + 2);
+    assert(impl_RtlGetCurrentDirectory_U(0, NULL) == (chars + 1) * 2);
+    assert(impl_RtlGetCurrentDirectory_U((u32)chars * 2, path) == (chars + 1) * 2);
+    assert(impl_RtlGetCurrentDirectory_U(sizeof(path), path) == chars * 2);
+    assert(!memcmp(path, expected, (chars + 1) * 2));
+}
+
+static void native_process_snapshot_contract_test(void)
+{
+    const char *saved_path = g_exe_host_path;
+    g_exe_host_path = "/tmp/Test-\xc3\xa9.exe";
+    const u16 expected[] = {'T','e','s','t','-',0xe9,'.','e','x','e',0};
+    const u32 self = (u32)getpid();
+    u32 worker_tid = 0;
+    const u64 worker = impl_CreateThread(0, 0, 1, 0, 4, &worker_tid); /* never resumed */
+    const u32 unknown_tid = UINT32_MAX;
+    const u64 stand_in = impl_OpenThread(0, 0, unknown_tid);
+    assert(worker && worker_tid && worker_tid != self && stand_in);
+
+    /* A second live process with a same-loader record forces a linked entry. */
+    int alive[2];
+    assert(!pipe(alive));
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        char unused;
+        close(alive[1]);
+        (void)read(alive[0], &unused, 1);
+        _exit(0);
+    }
+    close(alive[0]);
+    char record[320];
+    snprintf(record, sizeof(record), "%s/%ld.proc", beer_runtime_dir(), (long)child);
+    FILE *f = fopen(record, "w");
+    assert(f);
+    assert(fprintf(f, "%u\nWorker.exe\n", self) > 0);
+    assert(!fclose(f));
+
+    u32 required = 0;
+    assert(impl_NtQuerySystemInformation(5, NULL, 0, &required) == 0xC0000004u);
+    assert(required >= 2 * 0x100 + 2 * 0x50);
+    _Alignas(8) u8 short_buffer[64];
+    memset(short_buffer, 0xa5, sizeof(short_buffer));
+    assert(impl_NtQuerySystemInformation(5, short_buffer, sizeof(short_buffer), &required) == 0xC0000004u);
+    for (size_t i = 0; i < sizeof(short_buffer); ++i) assert(short_buffer[i] == 0xa5);
+    assert(impl_NtQuerySystemInformation(5, NULL, 0, (u32 *)(uintptr_t)4) == NT_STATUS_ACCESS_VIOLATION);
+    assert(impl_NtQuerySystemInformation(5, (void *)(uintptr_t)8, required, NULL) == NT_STATUS_ACCESS_VIOLATION);
+
+    const u32 capacity = 256 * 1024;
+    u8 *buffer = malloc(capacity);
+    assert(buffer);
+    memset(buffer, 0xa5, capacity);
+    assert(!impl_NtQuerySystemInformation(5, buffer, capacity, &required));
+    assert(required < capacity && buffer[required] == 0xa5);
+    u32 offset = 0, seen = 0;
+    for (;;) {
+        assert(required - offset >= 0x100);
+        const BeerSystemProcessInfo *info = (const void *)(buffer + offset);
+        const u32 length = info->next ? info->next : required - offset;
+        assert(!(length & 7) && length >= 0x100 && length <= required - offset);
+        assert(info->thread_count <= (length - 0x100) / 0x50);
+        uintptr_t name_floor = (uintptr_t)info + 0x100 + info->thread_count * 0x50;
+        if (info->image_name.Length) {
+            const uintptr_t name = info->image_name.Buffer, end = (uintptr_t)info + length;
+            assert(!(info->image_name.Length & 1) && !(name & 1));
+            assert(info->image_name.MaximumLength == info->image_name.Length + 2);
+            assert(name >= name_floor && name <= end && info->image_name.MaximumLength <= end - name);
+            assert(!*(const u16 *)(name + info->image_name.Length));
+        }
+        if (info->pid == self) {
+            assert(!(seen & 1) && info->thread_count == 2 && info->session_id == 1);
+            assert(info->image_name.Length == sizeof(expected) - 2);
+            assert(!memcmp((const void *)(uintptr_t)info->image_name.Buffer, expected, sizeof(expected)));
+            const BeerSystemThreadInfo *threads = (const void *)((const u8 *)info + 0x100);
+            assert(threads[0].pid == self && threads[0].tid == self);
+            assert(threads[1].pid == self && threads[1].tid == worker_tid);
+            seen |= 1;
+        } else if (info->pid == (u32)child) {
+            assert(!(seen & 2) && info->parent_pid == self && !info->thread_count);
+            seen |= 2;
+        }
+        if (!info->next) break;
+        offset += info->next;
+    }
+    assert(seen == 3);
+    free(buffer);
+    assert(impl_TerminateThread(worker, 0) && impl_CloseHandle(worker));
+    assert(impl_CloseHandle(stand_in));
+    assert(!unlink(record));
+    close(alive[1]);
+    int child_status;
+    assert(waitpid(child, &child_status, 0) == child && WIFEXITED(child_status));
+    g_exe_host_path = saved_path;
+}
+
+static void native_startup_contract_tests(void)
+{
+    native_process_snapshot_contract_test();
+    native_object_contract_test();
+    u16 computer_name[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0xa5a5};
+    u32 name_chars = 0;
+    assert(!beer_GetComputerNameExW(7, NULL, &name_chars) && g_last_error == 234 && name_chars == 8);
+    assert(!beer_GetComputerNameExW(7, NULL, &name_chars) && g_last_error == 87 && name_chars == 8);
+    assert(beer_GetComputerNameExW(7, computer_name, &name_chars) && name_chars == 7);
+    assert(computer_name[0] == 'B' && !computer_name[7] && computer_name[8] == 0xa5a5);
+    assert(beer_GetComputerNameExW(6, computer_name, &name_chars) && !name_chars && !computer_name[0]);
+    u32 product = 0;
+    assert(impl_GetProductInfo(6, 0, 0, 0, &product) && product == 0x06);
+    assert(impl_GetProductInfo(10, 0, 0, 0, &product) && product == 0x30);
+    assert(!impl_GetProductInfo(5, 1, 0, 0, &product));
+    assert(!impl_GetProductInfo(6, 0, 0, 0, NULL));
+    native_hw_profile_contract_test();
+    u64 before, counter = 0, after, win32_frequency, frequency = 0;
+    impl_QueryPerformanceCounter(&before);
+    assert(!impl_NtQueryPerformanceCounter(&counter, &frequency));
+    impl_QueryPerformanceCounter(&after);
+    impl_QueryPerformanceFrequency(&win32_frequency);
+    assert(before <= counter && counter <= after && frequency == win32_frequency);
+    assert(!impl_NtQueryPerformanceCounter(&after, NULL) && after >= counter);
+    assert(impl_NtQueryPerformanceCounter(NULL, &frequency) == 0xc0000005u);
+    native_volume_enumeration_contract_test();
+    assert(find_impl("SendARP") == (ImplFn)impl_SendARP);
+    u32 mac_length = 5;
+    u8 mac[8];
+    memset(mac, 0xa5, sizeof(mac));
+    assert(impl_SendARP(0, 0, mac, &mac_length) == 111 && !mac_length);
+    assert(mac[0] == 0xa5 && mac[7] == 0xa5);
+    assert(find_builtin_ordinal("D3D12.dll", 101) == find_impl("D3D12CreateDevice"));
+    assert(find_builtin_ordinal("D3D12.dll", 101));
+    assert(!find_builtin_ordinal("fixture.dll", 101));
+    native_cpu_sets_and_create_file2_contract_test();
+    native_signal_fp_context_contract_test();
+    native_file_basic_information_contract_test();
+}
+
+int main(int argc, char **argv)
+{
+    native_startup_contract_tests();
+    if (argc == 2 && !strcmp(argv[1], "--startup-contracts")) {
+        g_tramp = mmap(NULL, (size_t)MAX_STUBS * THUNK_SZ, PROT_READ | PROT_WRITE | PROT_EXEC,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        assert(g_tramp != MAP_FAILED);
+        window_callback_stack_test();
+        munmap(g_tramp, (size_t)MAX_STUBS * THUNK_SZ);
+        puts("native startup contracts: PASS");
+        return 0;
+    }
     crypt_binary_to_string_contract_test();
     unwind_register_locations_contract_test();
     ilonly_pe32_contract_test();

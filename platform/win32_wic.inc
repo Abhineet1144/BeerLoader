@@ -31,7 +31,7 @@
 #define WIC_E_ALREADYLOCKED      UINT64_C(0x88982f0d)
 
 typedef struct { _Atomic(u32) refs; u32 width, height; u8 *bgra; } WicImage;      /* top-down, 4 bytes/pixel */
-enum { WIC_FACTORY, WIC_DECODER, WIC_FRAME, WIC_CONVERTER, WIC_BITMAP, WIC_LOCK };
+enum { WIC_FACTORY, WIC_DECODER, WIC_FRAME, WIC_CONVERTER, WIC_BITMAP, WIC_LOCK, WIC_STREAM };
 typedef struct WicObject {
     void **vtbl;
     _Atomic(u32) refs;
@@ -44,6 +44,9 @@ typedef struct WicObject {
     struct WicObject *parent;      /* lock retains the owning bitmap */
     s32 rect[4];                   /* locked rectangle */
     u32 lock_flags;
+    const u8 *stream_data;         /* IWICStream: the memory it reads (caller's, or stream_owned) */
+    u8 *stream_owned;              /* InitializeFromFilename's copy of the file */
+    u64 stream_size, stream_pos;
 } WicObject;
 
 static void wic_image_release(WicImage *image)
@@ -148,6 +151,7 @@ static void *g_wic_frame_vtbl[11];
 static void *g_wic_converter_vtbl[10];
 static void *g_wic_bitmap_vtbl[11];
 static void *g_wic_lock_vtbl[7];
+static void *g_wic_stream_vtbl[18];
 
 static WicObject *wic_new(int kind, void **vtbl, WicImage *image)
 {
@@ -171,6 +175,7 @@ static u64 __attribute__((ms_abi)) wic_Release(WicObject *o)
             wic_Release(parent);
         }
         if (o->kind == WIC_BITMAP) pthread_mutex_destroy(&o->bitmap_mutex);
+        free(o->stream_owned);
         wic_image_release(o->image);
         free(o);
     }
@@ -205,6 +210,11 @@ static u64 __attribute__((ms_abi)) wic_QI(WicObject *o, const u8 *iid, void **ou
     case WIC_BITMAP:       /* IWICBitmap also inherits IWICBitmapSource */
         ok |= wic_iid_is_source(iid) ||
               beer_wmi_guid_is(iid, 0x00000121, 0xa8f2, 0x4877, 0xba, 0x0a, 0xfd, 0x2b, 0x66, 0x45, 0xfb, 0x94);
+        break;
+    case WIC_STREAM:       /* IWICStream {135ff860-22b7-4ddf-b0f6-218f4f299a43}, ISequentialStream, IStream */
+        ok |= beer_wmi_guid_is(iid, 0x135ff860, 0x22b7, 0x4ddf, 0xb0, 0xf6, 0x21, 0x8f, 0x4f, 0x29, 0x9a, 0x43) ||
+              beer_wmi_guid_is(iid, 0x0c733a30, 0x2a1c, 0x11ce, 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d) ||
+              beer_wmi_guid_is(iid, 0x0000000c, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
         break;
     case WIC_LOCK:         /* IWICBitmapLock is not a bitmap source */
         ok |= beer_wmi_guid_is(iid, 0x00000123, 0xa8f2, 0x4877, 0xba, 0x0a, 0xfd, 0x2b, 0x66, 0x45, 0xfb, 0x94);
@@ -469,6 +479,127 @@ wic_factory_CreateDecoderFromFilename(WicObject *o, const u16 *name, const u8 *v
     *decoder = d;
     return 0;
 }
+/* ---- IWICStream over memory (InitializeFromMemory: the caller's buffer, not copied, as on Windows) or a file
+ * (InitializeFromFilename: read whole). IStream: Read, Write (E_ACCESSDENIED), Seek, Stat; the rest E_NOTIMPL. ---- */
+static u64 __attribute__((ms_abi)) wic_factory_CreateStream(WicObject *o, void **stream)
+{
+    (void)o;
+    if (!stream) return WIC_E_INVALIDARG;
+    *stream = wic_new(WIC_STREAM, g_wic_stream_vtbl, NULL);
+    return *stream ? 0 : WIC_E_OUTOFMEMORY;
+}
+static u64 __attribute__((ms_abi)) wic_stream_InitializeFromMemory(WicObject *o, const u8 *buffer, u32 size)
+{
+    if (!buffer) return WIC_E_INVALIDARG;
+    if (o->stream_data) return UINT64_C(0x88982f0f);                    /* WINCODEC_ERR_WRONGSTATE */
+    o->stream_data = buffer; o->stream_size = size; o->stream_pos = 0;
+    return 0;
+}
+static u64 __attribute__((ms_abi)) wic_stream_InitializeFromFilename(WicObject *o, const u16 *name, u32 access)
+{
+    (void)access;
+    if (!name) return WIC_E_INVALIDARG;
+    if (o->stream_data) return UINT64_C(0x88982f0f);
+    char guest[4096], host[PATH_MAX];
+    wic_wide_to_utf8(name, guest, sizeof(guest));
+    if (!resolve_windows_host_path(guest, host, sizeof(host))) return WIC_E_FILENOTFOUND;
+    FILE *file = fopen(host, "rb");
+    if (!file) return WIC_E_FILENOTFOUND;
+    long size = 0;
+    u8 *data = NULL;
+    if (fseek(file, 0, SEEK_END) == 0 && (size = ftell(file)) >= 0 && size < (256L << 20) && fseek(file, 0, SEEK_SET) == 0) {
+        data = malloc(size ? (size_t)size : 1);
+        if (data && size && fread(data, 1, (size_t)size, file) != (size_t)size) { free(data); data = NULL; }
+    }
+    fclose(file);
+    if (!data) return WIC_E_BADIMAGE;
+    o->stream_owned = data; o->stream_data = data; o->stream_size = (u64)size; o->stream_pos = 0;
+    return 0;
+}
+static u64 __attribute__((ms_abi)) wic_stream_Read(WicObject *o, void *buffer, u32 count, u32 *read)
+{
+    if (!buffer && count) return WIC_E_POINTER;
+    if (!o->stream_data) return WIC_E_NOTINITIALIZED;
+    u64 left = o->stream_pos < o->stream_size ? o->stream_size - o->stream_pos : 0;
+    u32 n = count < left ? count : (u32)left;
+    if (n) memcpy(buffer, o->stream_data + o->stream_pos, n);
+    o->stream_pos += n;
+    if (read) *read = n;
+    return n == count ? 0 : 1;                                        /* S_FALSE at the end */
+}
+static u64 __attribute__((ms_abi)) wic_stream_Write(WicObject *o, const void *buffer, u32 count, u32 *written)
+{
+    (void)o; (void)buffer; (void)count;
+    if (written) *written = 0;
+    return UINT64_C(0x80030005);                                      /* STG_E_ACCESSDENIED: read-only memory */
+}
+static u64 __attribute__((ms_abi)) wic_stream_Seek(WicObject *o, s64 move, u32 origin, u64 *position)
+{
+    if (!o->stream_data) return WIC_E_NOTINITIALIZED;
+    s64 base = origin == 0 ? 0 : origin == 1 ? (s64)o->stream_pos : origin == 2 ? (s64)o->stream_size : -1;
+    if (base < 0 || origin > 2) return UINT64_C(0x80030001);          /* STG_E_INVALIDFUNCTION */
+    s64 at = base + move;
+    if (at < 0 || (u64)at > o->stream_size) return UINT64_C(0x80030019);   /* STG_E_SEEKERROR */
+    o->stream_pos = (u64)at;
+    if (position) *position = o->stream_pos;
+    return 0;
+}
+static u64 __attribute__((ms_abi)) wic_stream_Stat(WicObject *o, u8 *stat, u32 flags)
+{
+    (void)flags;
+    if (!stat) return WIC_E_POINTER;
+    memset(stat, 0, 80);                                              /* STATSTG */
+    *(u32 *)(stat + 8) = 2;                                           /* STGTY_STREAM */
+    *(u64 *)(stat + 16) = o->stream_size;                             /* cbSize */
+    return 0;
+}
+/* The whole content of a stream to decode: ours directly, any other IStream through Seek/Read. *owned is set when the
+ * bytes were copied (the caller frees it). */
+static const u8 *wic_stream_bytes(void *stream, size_t *size, u8 **owned)
+{
+    *owned = NULL;
+    WicObject *w = stream;
+    if (w->vtbl == g_wic_stream_vtbl) {
+        *size = (size_t)w->stream_size;
+        return w->stream_data;
+    }
+    typedef u64 (__attribute__((ms_abi)) *SeekFn)(void *, s64, u32, u64 *);
+    typedef u64 (__attribute__((ms_abi)) *ReadFn)(void *, void *, u32, u32 *);
+    void *const *vt = *(void *const **)stream;
+    u64 end = 0;
+    if (((SeekFn)vt[5])(stream, 0, 2, &end) & 0x80000000u || end > (256u << 20)) return NULL;
+    if (((SeekFn)vt[5])(stream, 0, 0, NULL) & 0x80000000u) return NULL;
+    u8 *data = malloc(end ? (size_t)end : 1);
+    if (!data) return NULL;
+    u32 got = 0;
+    if (end && (((ReadFn)vt[3])(stream, data, (u32)end, &got) & 0x80000000u || got != end)) { free(data); return NULL; }
+    *owned = data;
+    *size = (size_t)end;
+    return data;
+}
+static u64 __attribute__((ms_abi))
+wic_factory_CreateDecoderFromStream(WicObject *o, void *stream, const u8 *vendor, u32 options, void **decoder)
+{
+    (void)o; (void)vendor; (void)options;
+    if (!stream || !decoder) return WIC_E_INVALIDARG;
+    *decoder = NULL;
+    size_t size = 0;
+    u8 *owned = NULL;
+    const u8 *data = wic_stream_bytes(stream, &size, &owned);
+    if (!data) return WIC_E_BADIMAGE;
+    WicImage *image = NULL;
+    u64 hr = wic_decode_bmp(data, size, &image);
+    fprintf(stderr, "[WIC] CreateDecoderFromStream(%zu bytes, magic %02x %02x %02x %02x) -> 0x%llx (%ux%u)\n", size,
+            size > 0 ? data[0] : 0, size > 1 ? data[1] : 0, size > 2 ? data[2] : 0, size > 3 ? data[3] : 0,
+            (unsigned long long)hr, image ? image->width : 0, image ? image->height : 0);
+    free(owned);
+    if (hr) return hr;
+    WicObject *d = wic_new(WIC_DECODER, g_wic_decoder_vtbl, image);
+    wic_image_release(image);
+    if (!d) return WIC_E_OUTOFMEMORY;
+    *decoder = d;
+    return 0;
+}
 static u64 __attribute__((ms_abi)) wic_factory_CreateFormatConverter(WicObject *o, void **converter)
 {
     (void)o;
@@ -511,13 +642,22 @@ wic_factory_CreateBitmap(WicObject *o, u32 width, u32 height, const u8 *format, 
 static void wic_vtables_init_once(void)
 {
     void **tables[] = { g_wic_factory_vtbl, g_wic_decoder_vtbl, g_wic_frame_vtbl, g_wic_converter_vtbl,
-                       g_wic_bitmap_vtbl, g_wic_lock_vtbl };
-    const size_t sizes[] = { 28, 14, 11, 10, 11, 7 };
-    for (size_t t = 0; t < 6; ++t) {
+                       g_wic_bitmap_vtbl, g_wic_lock_vtbl, g_wic_stream_vtbl };
+    const size_t sizes[] = { 28, 14, 11, 10, 11, 7, 18 };
+    for (size_t t = 0; t < 7; ++t) {
         for (size_t i = 0; i < sizes[t]; ++i) tables[t][i] = (void *)wmi_NotImpl;
         tables[t][0] = (void *)wic_QI; tables[t][1] = (void *)wic_AddRef; tables[t][2] = (void *)wic_Release;
     }
     g_wic_factory_vtbl[3] = (void *)wic_factory_CreateDecoderFromFilename;
+    g_wic_factory_vtbl[4] = (void *)wic_factory_CreateDecoderFromStream;
+    g_wic_factory_vtbl[14] = (void *)wic_factory_CreateStream;
+    /* IWICStream: IStream Read 3, Write 4, Seek 5, Stat 12; InitializeFromFilename 15, InitializeFromMemory 16. */
+    g_wic_stream_vtbl[3] = (void *)wic_stream_Read;
+    g_wic_stream_vtbl[4] = (void *)wic_stream_Write;
+    g_wic_stream_vtbl[5] = (void *)wic_stream_Seek;
+    g_wic_stream_vtbl[12] = (void *)wic_stream_Stat;
+    g_wic_stream_vtbl[15] = (void *)wic_stream_InitializeFromFilename;
+    g_wic_stream_vtbl[16] = (void *)wic_stream_InitializeFromMemory;
     g_wic_factory_vtbl[10] = (void *)wic_factory_CreateFormatConverter;
     g_wic_factory_vtbl[17] = (void *)wic_factory_CreateBitmap;
     g_wic_decoder_vtbl[5] = (void *)wic_decoder_GetContainerFormat;

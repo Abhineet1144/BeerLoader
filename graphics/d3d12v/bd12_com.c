@@ -41,6 +41,8 @@ static const uint8_t iid_device5[16] = IID(0x3b, 0x17, 0x4f, 0x8b, 0xea, 0x2f,
 static const uint8_t iid_device6[16] = IID(0x1b, 0x22, 0x0b, 0xc7, 0xe4, 0x40, 0x17, 0x4a, 0x89, 0xaf, 0x02, 0x5a, 0x07, 0x27, 0xa6, 0xdc);
 static const uint8_t iid_device7[16] = IID(0x53, 0x4b, 0x01, 0x5c, 0xa1, 0x68, 0x9b, 0x4b, 0x8b, 0xd1, 0xdd, 0x60, 0x46, 0xb9, 0x35, 0x8b);
 static const uint8_t iid_device8[16] = IID(0xbb, 0xe6, 0x18, 0x92, 0x44, 0xf9, 0x7e, 0x4f, 0xa7, 0x5c, 0xb1, 0xb2, 0xc7, 0xb7, 0x01, 0xf3);
+/* ID3D12Device10 {517f8718-aa66-49f9-b02b-a7ab89c06031}: resources created in an enhanced-barrier layout. */
+static const uint8_t iid_device10[16] = IID(0x18, 0x87, 0x7f, 0x51, 0x66, 0xaa, 0xf9, 0x49, 0xb0, 0x2b, 0xa7, 0xab, 0x89, 0xc0, 0x60, 0x31);
 static const uint8_t iid_device9[16] = IID(0x62, 0xe9, 0x80, 0x4c, 0x32, 0xf0, 0x60, 0x4f, 0xbc, 0x9e, 0xeb, 0xc2, 0xcf, 0xa1, 0xd8, 0x3c);
 static const uint8_t iid_device_downlevel[16] = IID(0x3f, 0xee, 0xea, 0x74,
     0x4b, 0x2f, 0x6d, 0x47, 0x82, 0xba, 0x2b, 0x85, 0xcb, 0x49, 0xe3, 0x10);
@@ -1987,6 +1989,77 @@ static void *root_sig_vtable[8] = {
 
 static VkSamplerCreateInfo sampler_from_desc(const uint8_t *d, int is_static);
 
+/* Root signatures serialized by Microsoft's tools (dxc, D3D12SerializeRootSignature on Windows, or embedded in shader
+ * bytecode) are DXBC containers with an RTS0 part. Precompiled middleware passes them straight to CreateRootSignature
+ * (Intel XeSS does; refusing them made its pipelines throw and PBZ aborted). RTS0's ranges, root descriptors and static
+ * samplers have the same layouts as the D3D12 structures the BEERRSIG blob stores, so the part is rewritten into a
+ * BEERRSIG blob, offsets resolved; every offset and count is bounds-checked against the part. */
+static uint8_t *rts0_to_beer_blob(const uint8_t *blob, size_t size, size_t *out_size)
+{
+    if (size < 32 || memcmp(blob, "DXBC", 4) != 0) return NULL;
+    const uint32_t chunk_count = rd32(blob + 28);
+    if (chunk_count > 4096 || 32 + (size_t)chunk_count * 4 > size) return NULL;
+    const uint8_t *part = NULL;
+    size_t part_size = 0;
+    for (uint32_t i = 0; i < chunk_count && !part; ++i) {
+        const size_t offset = rd32(blob + 32 + (size_t)i * 4);
+        if (offset + 8 > size) continue;
+        const size_t length = rd32(blob + offset + 4);
+        if (!memcmp(blob + offset, "RTS0", 4) && length <= size - offset - 8) { part = blob + offset + 8; part_size = length; }
+    }
+    if (!part || part_size < 24) return NULL;
+    const uint32_t version = rd32(part), param_count = rd32(part + 4), param_offset = rd32(part + 8);
+    const uint32_t sampler_count = rd32(part + 12), sampler_offset = rd32(part + 16), flags = rd32(part + 20);
+    if (version < 1 || version > 3 || param_count > BD12_MAX_ROOT_PARAMETERS || sampler_count > 4096) return NULL;
+    if ((size_t)param_offset + (size_t)param_count * 12 > part_size) return NULL;
+    const size_t range_size = version == 1 ? 20 : 24, descriptor_size = version == 1 ? 8 : 12;
+    const size_t sampler_size = version >= 3 ? 56 : 52;
+    if (sampler_count && (size_t)sampler_offset + (size_t)sampler_count * sampler_size > part_size) return NULL;
+    /* Upper bound of the output: header, per parameter type/visibility/count, all ranges, samplers. */
+    size_t capacity = 24 + (size_t)param_count * 24 + (size_t)sampler_count * sampler_size;
+    for (uint32_t i = 0; i < param_count; ++i) {
+        const uint8_t *header = part + param_offset + (size_t)i * 12;
+        if (rd32(header) != 0) continue;
+        const size_t payload = rd32(header + 8);
+        if (payload + 8 > part_size) return NULL;
+        const size_t ranges = rd32(part + payload);
+        if (ranges > 65536) return NULL;
+        capacity += ranges * range_size;
+    }
+    uint8_t *out = malloc(capacity), *w = out;
+    if (!out) return NULL;
+#define PUT32(v) do { const uint32_t value_ = (v); memcpy(w, &value_, 4); w += 4; } while (0)
+    memcpy(w, "BEERRSIG", 8); w += 8;
+    PUT32(version); PUT32(param_count); PUT32(sampler_count); PUT32(flags);
+    for (uint32_t i = 0; i < param_count; ++i) {
+        const uint8_t *header = part + param_offset + (size_t)i * 12;
+        const uint32_t type = rd32(header), visibility = rd32(header + 4);
+        const size_t payload = rd32(header + 8);
+        PUT32(type); PUT32(visibility);
+        if (type == 0) {
+            const uint32_t ranges = rd32(part + payload);
+            const size_t ranges_offset = rd32(part + payload + 4);
+            if (ranges_offset + (size_t)ranges * range_size > part_size) goto fail;
+            PUT32(ranges);
+            memcpy(w, part + ranges_offset, (size_t)ranges * range_size);
+            w += (size_t)ranges * range_size;
+        } else if (type == 1) {
+            if (payload + 12 > part_size) goto fail;
+            memcpy(w, part + payload, 12); w += 12;
+        } else if (type >= 2 && type <= 4) {
+            if (payload + descriptor_size > part_size) goto fail;
+            memcpy(w, part + payload, descriptor_size); w += descriptor_size;
+        } else goto fail;
+    }
+    if (sampler_count) { memcpy(w, part + sampler_offset, (size_t)sampler_count * sampler_size); w += (size_t)sampler_count * sampler_size; }
+#undef PUT32
+    *out_size = (size_t)(w - out);
+    return out;
+fail:
+    free(out);
+    return NULL;
+}
+
 /* Parses the BEERRSIG blob written by the compat serializer. */
 static HR create_root_signature(ComDevice *dev, const uint8_t *blob,
                                 size_t size, const uint8_t *riid, void **out)
@@ -1996,6 +2069,17 @@ static HR create_root_signature(ComDevice *dev, const uint8_t *blob,
     if (!com_iid_equal(riid, iid_root_signature) &&
         !com_iid_equal(riid, com_iid_iunknown))
         return HR_E_NOINTERFACE;
+    if (!memcmp(blob, "DXBC", 4)) {                    /* a Microsoft-serialized root signature (RTS0 part) */
+        size_t converted_size = 0;
+        uint8_t *converted = rts0_to_beer_blob(blob, size, &converted_size);
+        if (!converted) {
+            fprintf(stderr, "[BD12] CreateRootSignature: DXBC blob (%zu bytes) without a usable RTS0 part\n", size);
+            return HR_E_INVALIDARG;
+        }
+        const HR hr = create_root_signature(dev, converted, converted_size, riid, out);
+        free(converted);
+        return hr;
+    }
     if (memcmp(blob, "BEERRSIG", 8) != 0) return HR_E_INVALIDARG;
     uint32_t version = rd32(blob + 8), param_count = rd32(blob + 12);
     uint32_t sampler_count = rd32(blob + 16);
@@ -2189,7 +2273,7 @@ static HR MS dev_query(ComDevice *self, const uint8_t *riid, void **out)
                   !com_iid_equal(riid, iid_device3) && !com_iid_equal(riid, iid_device4) &&
                   !com_iid_equal(riid, iid_device5) && !com_iid_equal(riid, iid_device6) &&
                   !com_iid_equal(riid, iid_device7) && !com_iid_equal(riid, iid_device8) &&
-                  !com_iid_equal(riid, iid_device9))) {
+                  !com_iid_equal(riid, iid_device9) && !com_iid_equal(riid, iid_device10))) {
         static unsigned logged;
         if (riid && logged++ < 32)
             fprintf(stderr, "[BD12] ID3D12Device::QueryInterface %02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-"
@@ -2352,12 +2436,18 @@ static int fake_feature(ComDevice *self, uint32_t feature, void *data, uint32_t 
     case 37: FILL(24, 1, 1, 1, 1, 1, 10);           /* OPTIONS9: mesh stats/RT index, int64 atomics, WaveMMA tier 1 */
     case 39: FILL(8, 1, 1);                         /* OPTIONS10: VRS sum combiner, per-primitive rate in MS */
     case 40: FILL(4, 1);                            /* OPTIONS11: int64 atomics on descriptor-heap resources */
-    case 41: FILL(12, 1, 0, 0);                     /* OPTIONS12: culled-primitive stats; no enhanced barriers or
+    case 41:                                        /* OPTIONS12: culled-primitive stats; no enhanced barriers or
                                                      * relaxed casting (they need ID3D12Device10 / List7) */
+        /* BEER_FAKE_OPTIONS12=barriers: claim enhanced barriers (diagnostic: whether a game's support check needs
+         * them; BD12 has no ID3D12GraphicsCommandList7::Barrier, so rendering with it is not expected to work). */
+        if (getenv("BEER_FAKE_OPTIONS12")) FILL(12, 1, 1, 1);
+        FILL(12, 1, 1, 0);
     case 42: FILL(24, 1, 1, 1, 1, 1, 1);            /* OPTIONS13 */
     case 43: FILL(12, 1, 1, 1);                     /* OPTIONS14 */
     case 44: FILL(8, 1, 1);                         /* OPTIONS15: triangle fans, dynamic strip cut */
-    case 45: FILL(8, 1, 0);                         /* OPTIONS16: dynamic depth bias; no GPU upload heaps */
+    case 45:                                        /* OPTIONS16: dynamic depth bias; no GPU upload heaps */
+        if (getenv("BEER_FAKE_OPTIONS16")) FILL(8, 1, 1);   /* diagnostic: claim GPU upload heaps */
+        FILL(8, 1, 0);
     default: return 0;
     }
 #undef FILL
@@ -2525,6 +2615,11 @@ static HR dev_check_feature_impl(ComDevice *self, uint32_t feature, void *data, 
         uint32_t *f = data;
         memset(data, 0, size);
         f[3] = dxil && self->bd->modern && self->bd->modern->shared_int64_atomics;   /* AtomicInt64OnGroupShared */
+        /* AtomicInt64OnTypedResourceSupported: SM 6.6 64-bit atomics on R32G32_UINT/SINT UAVs, which dxil-spirv
+         * declares as R64ui storage images (VK_EXT_shader_image_atomic_int64; textures are MUTABLE_FORMAT, so the
+         * R64 alias is allowed). Like vkd3d-proton, only offered together with descriptor-heap (buffer) 64-bit
+         * atomics. UE5 treats its absence as "SM6 atomic64 not supported": PBZ refused to start (SM6-DRV). */
+        f[2] = dxil && self->bd->modern && self->bd->modern->image_int64_atomics && self->bd->modern->buffer_int64_atomics;
         return HR_OK;
     }
     if (feature == 40 && size >= 4) {                              /* OPTIONS11 */
@@ -2678,6 +2773,11 @@ static HR dev_check_feature_impl(ComDevice *self, uint32_t feature, void *data, 
     case 7: case 12: case 18:
     case 21: case 23: case 27:
         memset(data, 0, size);
+        return HR_OK;
+    case 41:                                        /* OPTIONS12: enhanced barriers (ID3D12Device10, List7::Barrier) */
+        if (size < 12) return HR_E_INVALIDARG;
+        memset(data, 0, size);                      /* culled-primitive stats FALSE, no relaxed format casting */
+        ((uint32_t *)data)[1] = 1;                  /* EnhancedBarriersSupported */
         return HR_OK;
     default:
         /* Every other defined D3D12_FEATURE answers "not supported" (all-zero data) with success, as a driver
@@ -3286,6 +3386,9 @@ static void MS dev_get_footprints(ComDevice *self, const uint8_t *desc,
             if (!depth) depth = 1;
             width = (uint32_t)w;
             nrows = block ? (height + 3) / 4 : height;
+            /* Block-compressed footprints cover whole 4x4 blocks, as D3D12 reports them (UE5 checks this; a raw 2x2
+             * mip size failed its "aligned to block size" checks on every small-mip upload). */
+            if (block) { width = (width + 3) & ~3u; height = (height + 3) & ~3u; }
             row_size = block ? (w + 3) / 4 * bytes : w * bytes;
             pitch = align_up(row_size, 256);
         }
@@ -3908,6 +4011,40 @@ fail:
     return beer_fake_caps() ? inert_state_object(self, riid, out) : HR_E_FAIL;
 }
 
+/* ID3D12Device7::AddToStateObject(desc, parent, riid, out): a new state object holding the parent's contents plus the
+ * added subobjects, built as CreateStateObject builds one with the parent as an existing collection (UE5 grows its ray
+ * tracing pipelines this way; E_NOTIMPL was fatal for PBZ). D3D12 keeps the parent's shader identifiers valid in the
+ * result; here the result has its own identifiers, which UE queries from the grown object. */
+static HR MS dev_add_to_state_object(ComDevice *self, const uint8_t *desc, ComObj *parent, const uint8_t *riid, void **out)
+{
+    if (out) *out = NULL;
+    if (!desc || !parent || !out) return HR_E_INVALIDARG;
+    const uint32_t count = rd32(desc + 4);
+    const uint8_t *subs = (const uint8_t *)(uintptr_t)rd64(desc + 8);
+    uint8_t *merged = calloc((size_t)count + 1, 16);
+    if (!merged) return HR_E_OUTOFMEMORY;
+    if (count && subs) memcpy(merged, subs, (size_t)count * 16);
+    struct { uint64_t collection; uint32_t export_count, pad; uint64_t exports; } existing = {
+        (uint64_t)(uintptr_t)parent, 0, 0, 0 };
+    const uint32_t existing_type = 6;                     /* D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION */
+    memcpy(merged + (size_t)count * 16, &existing_type, 4);
+    const uint64_t existing_ptr = (uint64_t)(uintptr_t)&existing;
+    memcpy(merged + (size_t)count * 16 + 8, &existing_ptr, 8);
+    uint8_t merged_desc[16];
+    memcpy(merged_desc, desc, 4);                         /* the type of the result (a pipeline, as its parent) */
+    const uint32_t merged_count = count + 1;
+    memcpy(merged_desc + 4, &merged_count, 4);
+    const uint64_t merged_ptr = (uint64_t)(uintptr_t)merged;
+    memcpy(merged_desc + 8, &merged_ptr, 8);
+    const HR hr = dev_create_state_object(self, merged_desc, riid, out);
+    free(merged);
+    {   static unsigned grown;
+        if (grown++ < 5 || getenv("BEER_DXR_PROBE"))
+            fprintf(stderr, "[DXR] AddToStateObject #%u (+%u subobjects) -> 0x%x\n", grown, count, (unsigned)hr);
+    }
+    return hr;
+}
+
 /* The description of a state object the application passes back as an existing collection: either of its two
  * interfaces (ID3D12StateObject or ID3D12StateObjectProperties). */
 static const BD12RtDesc *collection_desc(const void *object)
@@ -4035,6 +4172,32 @@ static void MS dev_get_footprints1(ComDevice *self, const uint8_t *desc1, uint32
     dev_get_footprints(self, desc1, first, count, base, layouts, rows, row_sizes, total);
     t_desc1 = NULL;
 }
+/* Device10: the Device8 creation calls with an initial enhanced-barrier layout in place of a resource state (buffers
+ * are created UNDEFINED, i.e. COMMON). Castable formats need nothing more: textures are created MUTABLE_FORMAT (no
+ * relaxed casting between block-compressed and uncompressed formats is offered, see OPTIONS12). */
+static HR MS dev_create_committed3(ComDevice *self, const uint8_t *props, uint32_t flags, const uint8_t *desc1,
+                                   uint32_t layout, const void *clear, const void *session, uint32_t castable_count,
+                                   const uint32_t *castable, const uint8_t *riid, void **out)
+{
+    (void)castable_count; (void)castable;
+    return dev_create_committed2(self, props, flags, desc1, bd12_state_for_barrier_layout(layout), clear, session,
+                                 riid, out);
+}
+static HR MS dev_create_placed2(ComDevice *self, ComHeap *heap, uint64_t offset, const uint8_t *desc1, uint32_t layout,
+                                const void *clear, uint32_t castable_count, const uint32_t *castable,
+                                const uint8_t *riid, void **out)
+{
+    (void)castable_count; (void)castable;
+    return dev_create_placed1(self, heap, offset, desc1, bd12_state_for_barrier_layout(layout), clear, riid, out);
+}
+static HR MS dev_create_reserved2(ComDevice *self, const uint8_t *desc, uint32_t layout, const void *clear,
+                                  const void *session, uint32_t castable_count, const uint32_t *castable,
+                                  const uint8_t *riid, void **out)
+{
+    (void)session; (void)castable_count; (void)castable;
+    return dev_create_reserved(self, desc, bd12_state_for_barrier_layout(layout), clear, riid, out);
+}
+
 /* ID3D12Device8::CreateSamplerFeedbackUnorderedAccessView(targeted texture, feedback map, destination): a storage
  * image view of the feedback map (R64_UINT, see bd12_feedback_padded_extent). The targeted texture is the shader's paired
  * SRV, bound separately; WriteSamplerFeedback* reads its size and mip count from that SRV. */
@@ -4088,7 +4251,7 @@ static HR MS dev_open_shared_handle_by_name(ComDevice *self, const uint16_t *nam
 static HR MS dev_create_pipeline_library(ComDevice *self, const void *blob, uint64_t size, const uint8_t *riid,
                                          void **out) { return com_create_pipeline_library(self, blob, (size_t)size, riid, out); }
 
-static void *device_vtable[76] = {
+static void *device_vtable[79] = {
     [0] = dev_query, [1] = dev_add_ref, [2] = dev_release,
     [3] = com_obj_get_private, [4] = com_obj_set_private, [5] = com_obj_set_private_iface,
     [6] = com_obj_set_name, [7] = dev_node_count, [8] = dev_create_queue,
@@ -4117,10 +4280,11 @@ static void *device_vtable[76] = {
     [62] = dev_create_state_object, [63] = dev_rt_prebuild,
     [64] = dev_check_matching_identifier,
     /* Device6 */ [65] = dev_set_background_processing,
-    /* Device7 */ [66] = obj_notimpl, [67] = obj_notimpl,
+    /* Device7 */ [66] = dev_add_to_state_object, [67] = obj_notimpl,
     /* Device8 */ [68] = dev_get_allocation_info2, [69] = dev_create_committed2, [70] = dev_create_placed1,
     [71] = dev_create_feedback_uav, [72] = dev_get_footprints1,
     /* Device9 */ [73] = dev_create_shader_cache_session, [74] = dev_shader_cache_control, [75] = dev_create_queue1,
+    /* Device10 */ [76] = dev_create_committed3, [77] = dev_create_placed2, [78] = dev_create_reserved2,
 };
 
 
@@ -4538,8 +4702,7 @@ uint64_t MS beer_bd12_create_device(const uint8_t *riid, void **out)
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     if (!out) return HR_E_INVALIDARG;
     *out = NULL;
-    if (!com_iid_equal(riid, iid_device) && !com_iid_equal(riid, com_iid_iunknown))
-        return HR_E_NOINTERFACE;
+    if (!riid) return HR_E_INVALIDARG;
     pthread_mutex_lock(&lock);
     if (!g_com_device) {
         ComDevice *dev = calloc(1, sizeof(*dev));
@@ -4586,9 +4749,9 @@ uint64_t MS beer_bd12_create_device(const uint8_t *riid, void **out)
     }
     pthread_mutex_unlock(&lock);
     if (!g_com_device) return HR_E_FAIL;
-    com_add_ref(&g_com_device->obj);
-    *out = g_com_device;
-    return HR_OK;
+    /* D3D12CreateDevice hands out whichever device interface was asked for (ID3D12Device1..9 as well as the base
+     * one), exactly as QueryInterface would; an unsupported one fails with E_NOINTERFACE (and is logged there). */
+    return dev_query(g_com_device, riid, out);
 }
 
 /* Hang diagnostics (`kill -USR1`, loader.c on_dump_stacks): every D3D12 queue whose work BD12 holds on the CPU, with

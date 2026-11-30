@@ -80,6 +80,7 @@ static int32_t pick_memory_type(const VkPhysicalDeviceMemoryProperties *memory,
  * builds from it, as they do for vkd3d-proton; the blob only duplicates that in memory (RE9: 1.1 GB file, +1.5 GB RSS,
  * load time unchanged without it). Other drivers keep the blob. BEER_BD12_PIPELINE_CACHE=1|0 forces it;
  * BEER_PIPELINE_CACHE_OFF=1 is the older off switch. */
+static BD12Device *g_mem_device;
 static int use_pipeline_cache_blob(void)
 {
     const char *force = getenv("BEER_BD12_PIPELINE_CACHE");
@@ -235,6 +236,8 @@ BD12Device *bd12_device_create(void)
         modern->uniform_texel_buffer_offset_alignment :
         properties.limits.minTexelBufferOffsetAlignment;
     device->max_push_constants = properties.limits.maxPushConstantsSize;
+    device->max_framebuffer_width = properties.limits.maxFramebufferWidth;
+    device->max_framebuffer_height = properties.limits.maxFramebufferHeight;
     device->min_storage_buffer_alignment = properties.limits.minStorageBufferOffsetAlignment ?
         properties.limits.minStorageBufferOffsetAlignment : 1;
     {   /* NVIDIA's proprietary driver advertises 16 bytes, but it only needs that alignment for vectorized SSBO
@@ -343,6 +346,7 @@ BD12Device *bd12_device_create(void)
         if (device->vk.CreatePipelineCache(device->device, &cache_info, NULL, &device->pipeline_cache) != VK_SUCCESS)
             device->pipeline_cache = VK_NULL_HANDLE;
     }
+    g_mem_device = device;
 
     /* Probe the memory type bits every D3D12 buffer can use. */
     VkBufferCreateInfo probe_info = {
@@ -428,6 +432,15 @@ static uint64_t pc_now_ms(void)
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
 }
 
+/* Diagnostic (BEER_DUMP_MEMORY): how much the session's VkPipelineCache holds. */
+void bd12_pipeline_cache_stats(void)
+{
+    BD12Device *device = g_mem_device;
+    size_t size = 0;
+    if (device && device->pipeline_cache &&
+        device->vk.GetPipelineCacheData(device->device, device->pipeline_cache, &size, NULL) == VK_SUCCESS)
+        fprintf(stderr, "[MEM] BD12 VkPipelineCache data: %zu MB\n", size >> 20);
+}
 void bd12_pipeline_cache_save(BD12Device *device)
 {
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -524,10 +537,53 @@ static uint64_t pc_save_interval_ms(void)
 /* Called after every pipeline build: hands a save to the saver thread now and then, never blocks the caller. */
 uint64_t g_bd12_live_pipelines;   /* VRAM diagnostics: VkPipelines alive (graphics + compute) */
 uint64_t g_bd12_rebar_bytes;      /* UPLOAD memory placed in resizable-BAR VRAM */
+/* The in-memory session cache (no file: NVIDIA and Mesa repeat builds from their own disk caches) keeps a copy of
+ * every pipeline built through it and never shrinks: PBZ compiled ~45000 pipelines and the cache held 2.3 GB of host
+ * memory. Past BEER_BD12_PIPELINE_CACHE_MB (default 512) it is replaced by an empty one; pipelines already built stay
+ * valid, and the write lock waits for creations still using the old cache. */
+static pthread_rwlock_t g_pc_rotate_lock = PTHREAD_RWLOCK_INITIALIZER;
+VkPipelineCache bd12_pipeline_cache_acquire(BD12Device *device)
+{
+    pthread_rwlock_rdlock(&g_pc_rotate_lock);
+    return device ? device->pipeline_cache : VK_NULL_HANDLE;
+}
+void bd12_pipeline_cache_release(void)
+{
+    pthread_rwlock_unlock(&g_pc_rotate_lock);
+}
+static void pc_rotate_if_large(BD12Device *device)
+{
+    static uint32_t built;
+    if (__atomic_add_fetch(&built, 1, __ATOMIC_RELAXED) % 1000) return;
+    static size_t budget;
+    if (!budget) {
+        const char *v = getenv("BEER_BD12_PIPELINE_CACHE_MB");
+        const long mb = v ? atol(v) : 512;
+        budget = (size_t)(mb > 0 ? mb : 512) << 20;
+    }
+    size_t size = 0;
+    if (device->vk.GetPipelineCacheData(device->device, device->pipeline_cache, &size, NULL) != VK_SUCCESS ||
+        size <= budget)
+        return;
+    const VkPipelineCacheCreateInfo cache_info = { .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
+    VkPipelineCache fresh = VK_NULL_HANDLE;
+    if (device->vk.CreatePipelineCache(device->device, &cache_info, NULL, &fresh) != VK_SUCCESS) return;
+    pthread_rwlock_wrlock(&g_pc_rotate_lock);
+    const VkPipelineCache old = device->pipeline_cache;
+    device->pipeline_cache = fresh;
+    pthread_rwlock_unlock(&g_pc_rotate_lock);
+    device->vk.DestroyPipelineCache(device->device, old, NULL);
+    fprintf(stderr, "[BD12] pipeline cache: in-memory cache reached %zu MB, replaced by an empty one\n", size >> 20);
+}
+
 void bd12_pipeline_cache_note_new(BD12Device *device)
 {
     __atomic_add_fetch(&g_bd12_live_pipelines, 1, __ATOMIC_RELAXED);
-    if (!device || !device->pipeline_cache || !device->pipeline_cache_path[0]) return;   /* in-memory only */
+    if (device && device->pipeline_cache && !device->pipeline_cache_path[0]) {   /* in-memory only */
+        pc_rotate_if_large(device);
+        return;
+    }
+    if (!device || !device->pipeline_cache || !device->pipeline_cache_path[0]) return;
     const uint32_t fresh = __atomic_add_fetch(&device->pipeline_cache_new, 1, __ATOMIC_RELAXED);
     const uint64_t now = pc_now_ms();
     __atomic_store_n(&device->pipeline_cache_last_new_ms, now, __ATOMIC_RELAXED);

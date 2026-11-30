@@ -72,6 +72,9 @@ int main(void)
 
     assert(beer_classify_known_folder(saved_games) == BEER_KNOWN_FOLDER_SAVED_GAMES);
     assert(beer_classify_known_folder(local_appdata) == BEER_KNOWN_FOLDER_LOCAL_APPDATA);
+    static const uint8_t public_documents[16] =
+        {0xaf,0x24,0x48,0xed,0xe4,0xdc,0xa8,0x45,0x81,0xe2,0xfc,0x79,0x65,0x08,0x36,0x34};
+    assert(beer_classify_known_folder(public_documents) == BEER_KNOWN_FOLDER_PUBLIC_DOCUMENTS);
     assert(beer_classify_known_folder(unknown) == BEER_KNOWN_FOLDER_UNKNOWN);
     assert(beer_classify_known_folder(NULL) == BEER_KNOWN_FOLDER_UNKNOWN);
 

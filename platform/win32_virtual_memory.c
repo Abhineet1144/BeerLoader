@@ -2,11 +2,16 @@
 #include "win32_virtual_memory.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <linux/fs.h>
+#include <linux/userfaultfd.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -213,6 +218,7 @@ typedef struct BeerAllocation {
     size_t size;
     uint32_t allocation_protect;
     uint32_t *page_protect; /* Requested guest protection; zero means reserved. */
+    int write_watch;
 } BeerAllocation;
 
 /* Live VirtualAlloc regions, sorted by base and grown on demand: Windows bounds allocations only by address space
@@ -222,6 +228,60 @@ typedef struct BeerAllocation {
 static BeerAllocation *g_allocations;
 static size_t g_allocation_count, g_allocation_capacity;
 static pthread_mutex_t g_allocation_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+#if defined(SYS_userfaultfd) && defined(UFFD_USER_MODE_ONLY) && defined(UFFD_FEATURE_WP_ASYNC) && defined(PAGEMAP_SCAN)
+#define BEER_HAS_WRITE_WATCH_BACKEND 1
+static int g_watch_uffd = -1, g_watch_pagemap = -1;
+
+/* All calls hold g_allocation_mutex. Async WP tracks writes in the kernel;
+ * it does not dispatch faults to the guest or change its PAGE_* protection. */
+static int watch_arm(void *address, size_t size)
+{
+    struct uffdio_writeprotect wp = {
+        .range = { (uintptr_t)address, size }, .mode = UFFDIO_WRITEPROTECT_MODE_WP,
+    };
+    return ioctl(g_watch_uffd, UFFDIO_WRITEPROTECT, &wp);
+}
+
+static int watch_register(void *address, size_t size)
+{
+    if (g_watch_uffd < 0) {
+        const uint64_t features = UFFD_FEATURE_PAGEFAULT_FLAG_WP | UFFD_FEATURE_WP_ASYNC |
+                                  UFFD_FEATURE_WP_UNPOPULATED;
+        struct uffdio_api api = { .api = UFFD_API, .features = features };
+        int uffd = (int)syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK | UFFD_USER_MODE_ONLY);
+        if (uffd < 0) { errno = ENOTSUP; return -1; }
+        if (ioctl(uffd, UFFDIO_API, &api) < 0 || (api.features & features) != features) {
+            close(uffd);
+            errno = ENOTSUP;
+            return -1;
+        }
+        int pagemap = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+        if (pagemap < 0) {
+            close(uffd);
+            errno = ENOTSUP;
+            return -1;
+        }
+        g_watch_uffd = uffd;
+        g_watch_pagemap = pagemap;
+    }
+    /* A large PMD cannot represent a separate dirty bit for each Win32 page. */
+    if (madvise(address, size, MADV_NOHUGEPAGE) < 0) return -1;
+    struct uffdio_register registration = {
+        .range = { (uintptr_t)address, size }, .mode = UFFDIO_REGISTER_MODE_WP,
+    };
+    if (ioctl(g_watch_uffd, UFFDIO_REGISTER, &registration) < 0) return -1;
+    return watch_arm(address, size);
+}
+#else
+static int watch_register(void *address, size_t size)
+{
+    (void)address;
+    (void)size;
+    errno = ENOTSUP;
+    return -1;
+}
+#endif
 
 /* Index of the first allocation whose base is above `value`. */
 static size_t allocation_upper_bound_locked(uintptr_t value)
@@ -389,6 +449,12 @@ static void *virtual_reset(void *address, size_t size, uint32_t allocation_type)
 static void *virtual_alloc_aligned(void *address, size_t size, uint32_t allocation_type,
                                    uint32_t protection, size_t alignment)
 {
+    const int write_watch = (allocation_type & BEER_MEM_WRITE_WATCH) != 0;
+    if (write_watch && (!(allocation_type & BEER_MEM_RESERVE) ||
+                        (allocation_type & (BEER_MEM_RESET | BEER_MEM_RESET_UNDO)))) {
+        errno = EINVAL;
+        return NULL;
+    }
     if (allocation_type & (BEER_MEM_RESET | BEER_MEM_RESET_UNDO))
         return virtual_reset(address, size, allocation_type);
     if (!size || !(allocation_type & (BEER_MEM_RESERVE | BEER_MEM_COMMIT))) {
@@ -490,6 +556,14 @@ mapped_done:
     if (allocation_type & BEER_MEM_COMMIT)
         for (size_t i = 0; i < mapped_size / page; ++i) page_protect[i] = protection;
     pthread_mutex_lock(&g_allocation_mutex);
+    if (write_watch && watch_register(mapped, mapped_size) < 0) {
+        const int error = errno;
+        pthread_mutex_unlock(&g_allocation_mutex);
+        free(page_protect);
+        beer_vm_unmap_bottom_up(mapped, mapped_size);
+        errno = error;
+        return NULL;
+    }
     BeerAllocation *slot = insert_allocation_locked(mapped);
     if (slot) {
         g_beer_vm_live_bytes += mapped_size;
@@ -497,11 +571,12 @@ mapped_done:
         slot->size = mapped_size;
         slot->allocation_protect = protection;
         slot->page_protect = page_protect;
+        slot->write_watch = write_watch;
     }
     pthread_mutex_unlock(&g_allocation_mutex);
     if (!slot) {
         free(page_protect);
-        munmap(mapped, mapped_size);
+        beer_vm_unmap_bottom_up(mapped, mapped_size);
         errno = ENOMEM;
         return NULL;
     }
@@ -592,11 +667,74 @@ int beer_virtual_free(void *address, size_t size, uint32_t free_type)
         (void)madvise((void *)base, length, MADV_DONTNEED);
         size_t first = (base - (uintptr_t)allocation->base) / page;
         memset(allocation->page_protect + first, 0, length / page * sizeof(uint32_t));
+    #ifdef BEER_HAS_WRITE_WATCH_BACKEND
+        if (allocation->write_watch && watch_arm((void *)base, length) < 0) {
+            const int error = errno;
+            pthread_mutex_unlock(&g_allocation_mutex);
+            errno = error;
+            return 0;
+        }
+    #endif
         pthread_mutex_unlock(&g_allocation_mutex);
         return 1;
     }
     errno = EINVAL;
     return 0;
+}
+
+int beer_virtual_write_watch(void *address, size_t size, int reset,
+                             void **pages, size_t *count, uint32_t *granularity)
+{
+#ifdef BEER_HAS_WRITE_WATCH_BACKEND
+    const size_t page = page_size();
+    const uintptr_t base = align_down((uintptr_t)address, page);
+    const size_t prefix = (uintptr_t)address - base;
+    if (!address || !size || size > SIZE_MAX - prefix ||
+        (pages ? (!count || !*count || !granularity) : !reset)) return EINVAL;
+    const size_t length = align_up_size(prefix + size, page);
+    if (!length || length > UINTPTR_MAX - base) return EINVAL;
+    pthread_mutex_lock(&g_allocation_mutex);
+    BeerAllocation *allocation = find_allocation_locked((void *)base);
+    if (!allocation || !allocation->write_watch ||
+        length > allocation->size - (base - (uintptr_t)allocation->base)) {
+        pthread_mutex_unlock(&g_allocation_mutex);
+        return EINVAL;
+    }
+    int error = 0;
+    if (!pages) {
+        if (watch_arm((void *)base, length) < 0) error = errno;
+    } else {
+        const uintptr_t end = base + length;
+        const size_t capacity = *count;
+        size_t used = 0;
+        for (uintptr_t cursor = base; cursor < end && used < capacity;) {
+            struct page_region ranges[64];
+            struct pm_scan_arg scan = {
+                .size = sizeof(scan), .start = cursor, .end = end,
+                .flags = PM_SCAN_CHECK_WPASYNC | (reset ? PM_SCAN_WP_MATCHING : 0),
+                .vec = (uintptr_t)ranges, .vec_len = sizeof(ranges) / sizeof(*ranges),
+                .max_pages = capacity - used, .category_mask = PAGE_IS_WRITTEN,
+                .return_mask = PAGE_IS_WRITTEN,
+            };
+            const int found = ioctl(g_watch_pagemap, PAGEMAP_SCAN, &scan);
+            if (found < 0) { error = errno; break; }
+            if (scan.walk_end <= cursor) { error = EIO; break; }
+            for (int i = 0; i < found; ++i)
+                for (uintptr_t at = ranges[i].start; at < ranges[i].end; at += page)
+                    pages[used++] = (void *)at;
+            cursor = scan.walk_end;
+        }
+        if (!error) {
+            *count = used;
+            *granularity = (uint32_t)page;
+        }
+    }
+    pthread_mutex_unlock(&g_allocation_mutex);
+    return error;
+#else
+    (void)address; (void)size; (void)reset; (void)pages; (void)count; (void)granularity;
+    return ENOTSUP;
+#endif
 }
 
 static int query_proc_map(uintptr_t address, uintptr_t *start, uintptr_t *end,

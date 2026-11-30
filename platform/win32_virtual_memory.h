@@ -11,6 +11,7 @@
 #define BEER_MEM_FREE        UINT32_C(0x00010000)
 #define BEER_MEM_PRIVATE     UINT32_C(0x00020000)
 #define BEER_MEM_MAPPED      UINT32_C(0x00040000)
+#define BEER_MEM_WRITE_WATCH UINT32_C(0x00200000)
 #define BEER_MEM_IMAGE       UINT32_C(0x01000000)
 
 #define BEER_PAGE_NOACCESS          UINT32_C(0x01)
@@ -39,6 +40,9 @@ void *beer_virtual_alloc(void *address, size_t size, uint32_t allocation_type,
 void *beer_virtual_alloc_aligned(size_t size, size_t alignment, uint32_t allocation_type,
                                  uint32_t protection);
 int beer_virtual_free(void *address, size_t size, uint32_t free_type);
+/* Return 0 on success or an errno value. A NULL pages array resets the entire range. */
+int beer_virtual_write_watch(void *address, size_t size, int reset,
+                             void **pages, size_t *count, uint32_t *granularity);
 /* Loaded PE images (the executable and guest DLLs): returns 1 and the image range when `address` is inside one.
  * VirtualQuery reports such pages as MEM_IMAGE with the image base as AllocationBase, as Windows does. */
 typedef int (*BeerImageLookup)(uintptr_t address, uintptr_t *base, size_t *size);

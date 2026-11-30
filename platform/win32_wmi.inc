@@ -49,14 +49,16 @@ static u64 __attribute__((ms_abi)) wmi_Release(BeerWmiObject *o)
     if (!left) free(o);
     return left;
 }
-static u64 __attribute__((ms_abi)) wmi_NotImpl(void)
+static const char *beer_wmi_vtbl_name(const void *vtbl);
+static u64 __attribute__((ms_abi)) wmi_NotImpl(void *self)
 {
     static int logs;
     if (logs++ < 16) {
         const u8 *ret = __builtin_return_address(0);
         /* The bytes before the return address are the caller's `call [reg+disp]`: disp / 8 is the vtable slot. */
-        fprintf(stderr, "[WMI] unimplemented method called from %p (call bytes %02x %02x %02x %02x %02x %02x)\n",
-                (const void *)ret, ret[-6], ret[-5], ret[-4], ret[-3], ret[-2], ret[-1]);
+        fprintf(stderr, "[WMI] unimplemented method on %s object %p called from %p (call bytes %02x %02x %02x %02x %02x %02x)\n",
+                self ? beer_wmi_vtbl_name(*(void **)self) : "?", self, (const void *)ret,
+                ret[-6], ret[-5], ret[-4], ret[-3], ret[-2], ret[-1]);
     }
     return WMI_E_NOTIMPL;
 }
@@ -379,4 +381,108 @@ static int beer_fw_create_instance(const u8 *clsid, const u8 *iid, void **out)
     if (!manager) return 0;
     *out = manager;
     return 1;
+}
+
+/* Diagnostics: which of the objects above a vtable belongs to. */
+static const char *beer_wmi_vtbl_name(const void *vtbl)
+{
+    if (vtbl == g_wmi_class_vtbl) return "IWbemClassObject";
+    if (vtbl == g_wmi_enum_vtbl) return "IEnumWbemClassObject";
+    if (vtbl == g_wmi_services_vtbl) return "IWbemServices";
+    if (vtbl == g_wmi_locator_vtbl) return "IWbemLocator";
+    if (vtbl == g_fw_app_vtbl) return "INetFwAuthorizedApplication";
+    if (vtbl == g_fw_apps_vtbl) return "INetFwAuthorizedApplications";
+    if (vtbl == g_fw_profile_vtbl) return "INetFwProfile";
+    if (vtbl == g_fw_policy_vtbl) return "INetFwPolicy";
+    if (vtbl == g_fw_manager_vtbl) return "INetFwMgr";
+    return "unknown";
+}
+
+/* ---- Network List Manager (netprofm: CLSID_NetworkListManager {dcb00c01-570f-4a9b-8d69-199fdba5723b}), the part
+ * programs use to ask "am I online": INetworkListManager {dcb00000-570f-4a9b-8d69-199fdba5723b}. Connectivity is the
+ * host's: connected (IPv4 internet) when a default route exists. Network/connection enumerations are empty and lookups
+ * by GUID find nothing; no IConnectionPointContainer (no change events). FH6 created it with CoCreateInstance and,
+ * on REGDB_E_CLASSNOTREG, used the NULL interface. ---- */
+typedef struct { void **vtbl; } BeerNlmObject;
+static int beer_nlm_has_default_route(void)
+{
+    FILE *f = fopen("/proc/net/route", "r");
+    if (!f) return 1;
+    char line[256];
+    int found = 0;
+    if (fgets(line, sizeof(line), f))                       /* header */
+        while (!found && fgets(line, sizeof(line), f)) {
+            char iface[64];
+            unsigned long dest = 1, flags = 0;
+            if (sscanf(line, "%63s %lx %*x %lx", iface, &dest, &flags) == 3 && dest == 0 && (flags & 1) && strcmp(iface, "lo"))
+                found = 1;
+        }
+    fclose(f);
+    return found;
+}
+static u64 __attribute__((ms_abi)) nlm_QI(BeerNlmObject *o, const u8 *iid, void **out);
+static u64 __attribute__((ms_abi)) nlm_Ref(BeerNlmObject *o) { (void)o; return 1; }
+static u64 __attribute__((ms_abi)) nlm_GetTypeInfoCount(BeerNlmObject *o, u32 *count) { (void)o; if (count) *count = 0; return 0; }
+static u64 __attribute__((ms_abi)) nlm_NotImpl(void) { return WMI_E_NOTIMPL; }
+static u64 __attribute__((ms_abi)) nlm_enum_Next(BeerNlmObject *o, u32 count, void **items, u32 *fetched)
+{
+    (void)o;
+    for (u32 i = 0; items && i < count; ++i) items[i] = NULL;
+    if (fetched) *fetched = 0;
+    return count ? 1 : 0;                                   /* S_FALSE: nothing left */
+}
+static u64 __attribute__((ms_abi)) nlm_enum_Skip(BeerNlmObject *o, u32 count) { (void)o; return count ? 1 : 0; }
+static u64 __attribute__((ms_abi)) nlm_enum_Reset(BeerNlmObject *o) { (void)o; return 0; }
+static u64 __attribute__((ms_abi)) nlm_enum_Clone(BeerNlmObject *o, void **out) { if (!out) return WMI_E_POINTER; *out = o; return 0; }
+static u64 __attribute__((ms_abi)) nlm_enum_NewEnum(BeerNlmObject *o, void **out) { (void)o; if (out) *out = NULL; return WMI_E_NOTIMPL; }
+/* IEnumNetworks / IEnumNetworkConnections (IDispatch): get__NewEnum, Next, Skip, Reset, Clone. */
+static void *g_nlm_enum_vtbl[] = {
+    (void *)nlm_QI, (void *)nlm_Ref, (void *)nlm_Ref, (void *)nlm_GetTypeInfoCount, (void *)nlm_NotImpl,
+    (void *)nlm_NotImpl, (void *)nlm_NotImpl, (void *)nlm_enum_NewEnum, (void *)nlm_enum_Next, (void *)nlm_enum_Skip,
+    (void *)nlm_enum_Reset, (void *)nlm_enum_Clone };
+static BeerNlmObject g_nlm_enum = { g_nlm_enum_vtbl };
+static u64 __attribute__((ms_abi)) nlm_GetNetworks(BeerNlmObject *o, u32 flags, void **out)
+{ (void)o; (void)flags; if (!out) return WMI_E_POINTER; *out = &g_nlm_enum; return 0; }
+static u64 __attribute__((ms_abi)) nlm_GetByGuid(BeerNlmObject *o, const u8 *guid, void **out)
+{ (void)o; (void)guid; if (out) *out = NULL; return UINT64_C(0x80070490); }     /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */
+static u64 __attribute__((ms_abi)) nlm_GetConnections(BeerNlmObject *o, void **out)
+{ (void)o; if (!out) return WMI_E_POINTER; *out = &g_nlm_enum; return 0; }
+static u64 __attribute__((ms_abi)) nlm_get_IsConnected(BeerNlmObject *o, s16 *connected)
+{ (void)o; if (!connected) return WMI_E_POINTER; *connected = beer_nlm_has_default_route() ? -1 : 0; return 0; }
+static u64 __attribute__((ms_abi)) nlm_GetConnectivity(BeerNlmObject *o, u32 *connectivity)
+{
+    (void)o;
+    if (!connectivity) return WMI_E_POINTER;
+    *connectivity = beer_nlm_has_default_route() ? 0x40u : 0u;   /* NLM_CONNECTIVITY_IPV4_INTERNET / DISCONNECTED */
+    return 0;
+}
+/* INetworkListManager (IDispatch): GetNetworks, GetNetwork, GetNetworkConnections, GetNetworkConnection,
+ * get_IsConnectedToInternet, get_IsConnected, GetConnectivity, SetSimulatedProfileInfo, ClearSimulatedProfileInfo. */
+static void *g_nlm_manager_vtbl[] = {
+    (void *)nlm_QI, (void *)nlm_Ref, (void *)nlm_Ref, (void *)nlm_GetTypeInfoCount, (void *)nlm_NotImpl,
+    (void *)nlm_NotImpl, (void *)nlm_NotImpl, (void *)nlm_GetNetworks, (void *)nlm_GetByGuid, (void *)nlm_GetConnections,
+    (void *)nlm_GetByGuid, (void *)nlm_get_IsConnected, (void *)nlm_get_IsConnected, (void *)nlm_GetConnectivity,
+    (void *)nlm_NotImpl, (void *)nlm_NotImpl };
+static BeerNlmObject g_nlm_manager = { g_nlm_manager_vtbl };
+static u64 __attribute__((ms_abi)) nlm_QI(BeerNlmObject *o, const u8 *iid, void **out)
+{
+    if (!out) return WMI_E_POINTER;
+    *out = NULL;
+    const int dispatch = beer_wmi_guid_is(iid, 0x00020400, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46);
+    if (beer_wmi_is_iunknown(iid) || dispatch) { *out = o; return 0; }
+    if (o == &g_nlm_manager && beer_wmi_guid_is(iid, 0xdcb00000, 0x570f, 0x4a9b, 0x8d, 0x69, 0x19, 0x9f, 0xdb, 0xa5, 0x72, 0x3b)) {
+        *out = o; return 0;
+    }
+    if (o == &g_nlm_enum &&
+        (beer_wmi_guid_is(iid, 0xdcb00003, 0x570f, 0x4a9b, 0x8d, 0x69, 0x19, 0x9f, 0xdb, 0xa5, 0x72, 0x3b) ||   /* IEnumNetworks */
+         beer_wmi_guid_is(iid, 0xdcb00006, 0x570f, 0x4a9b, 0x8d, 0x69, 0x19, 0x9f, 0xdb, 0xa5, 0x72, 0x3b))) { /* ...Connections */
+        *out = o; return 0;
+    }
+    return WMI_E_NOINTERFACE;
+}
+/* CoCreateInstance hook: 1 with *out set when the class is CLSID_NetworkListManager and the interface is available. */
+static int beer_nlm_create_instance(const u8 *clsid, const u8 *iid, void **out)
+{
+    if (!beer_wmi_guid_is(clsid, 0xdcb00c01, 0x570f, 0x4a9b, 0x8d, 0x69, 0x19, 0x9f, 0xdb, 0xa5, 0x72, 0x3b)) return 0;
+    return nlm_QI(&g_nlm_manager, iid, out) == 0;
 }

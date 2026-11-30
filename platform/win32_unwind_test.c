@@ -107,8 +107,8 @@ static void test_chained_prolog_and_malformed_metadata(void)
         uint64_t handler = beer_virtual_unwind(1, base, base + 0x50 + offset,
             &function, context, &data, &frame, &ok);
         assert(ok && frame == (uint64_t)(uintptr_t)stack);
-        assert(handler == (offset <= 4 ? 0 : base + handler_rva));
-        assert(data == (offset <= 4 ? 0 : base + 0xac));
+        assert(handler == (offset < 4 ? 0 : base + handler_rva));
+        assert(data == (offset < 4 ? 0 : base + 0xac));
         assert(get64(context, 0x98) == (uint64_t)(uintptr_t)&stack[10]);
         assert(get64(context, 0xf8) == stack[9]);
         assert(get64(context, 0x90) == stack[8]);
@@ -175,19 +175,22 @@ int main(void)
         (uint64_t)(uintptr_t)image + 0x20, &function, context, &data, &frame, &ok));
     assert(ok && !data && get64(context, 0xf8) == stack[9]);
 
-    /* At each prologue boundary only completed operations are undone. Even
-     * at the end-of-prologue boundary there is no language handler to call.
-     * No guest instruction execution or title-specific metadata is involved. */
+    /* At each prologue boundary only completed operations are undone. Inside
+     * the prologue (offset < SizeOfProlog) there is no language handler; at
+     * offset == SizeOfProlog the prologue is complete and the handler applies
+     * (RtlVirtualUnwind; a breakpoint on the first byte of a function with a
+     * zero-length prologue reaches its handler). */
     for (unsigned offset = 0; offset <= 5; ++offset) {
         memset(context, 0, sizeof(context));
         size_t rsp_index = offset < 1 ? 9 : offset < 4 ? 8 : 0;
         put64(context, 0x98, (uint64_t)(uintptr_t)&stack[rsp_index]);
         put64(context, 0x90, 0x7777);
         put64(context, 0xd8, 0x8888);
-        assert(!beer_virtual_unwind(1, (uint64_t)(uintptr_t)image,
+        uint64_t prolog_handler = beer_virtual_unwind(1, (uint64_t)(uintptr_t)image,
             (uint64_t)(uintptr_t)image + function.begin_address + offset,
-            &function, context, &data, &frame, &ok));
-        assert(ok && !data);
+            &function, context, &data, &frame, &ok);
+        assert(prolog_handler == (offset < 5 ? 0 : (uint64_t)(uintptr_t)image + 0x60));
+        assert(ok && data == (offset < 5 ? 0 : (uint64_t)(uintptr_t)(unwind + 16)));
         assert(frame == (uint64_t)(uintptr_t)&stack[rsp_index]);
         assert(get64(context, 0x98) == (uint64_t)(uintptr_t)&stack[10]);
         assert(get64(context, 0xf8) == stack[9]);

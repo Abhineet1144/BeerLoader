@@ -120,7 +120,10 @@ impl_NtQueryInformationThread(u64 thread, u32 info_class, void *buffer, u32 leng
     if (!kind) return NT_STATUS_INVALID_HANDLE;
     switch (info_class) {
     case 0: {   /* ThreadBasicInformation */
-        WinTEB *teb = kind == 1 ? native_current_teb() : NULL;
+        /* Another thread's TEB as recorded when it started; the initial thread's when the handle stands for it. */
+        WinTEB *teb = kind == 1 ? native_current_teb() : (WinTEB *)(uintptr_t)atomic_load(&g_threads[other].teb);
+        if (!teb && g_main_teb && g_threads[other].tid == ((WinTEB *)g_main_teb)->UniqueThread)
+            teb = (WinTEB *)g_main_teb;
         struct {
             u32 ExitStatus; u32 _pad0;
             u64 TebBaseAddress;
@@ -530,8 +533,9 @@ static u64 __attribute__((ms_abi)) impl_InitCommonControlsEx(const void *init) {
 typedef struct {
     u32 flags;                  /* 1 = reference string in a caller HSTRING_HEADER */
     u32 length;                 /* UTF-16 code units, excluding the terminator */
-    const u16 *buffer;
     _Atomic(u32) references;    /* heap strings only */
+    u32 reserved;
+    const u16 *buffer;          /* offset 16: the native HSTRING_HEADER layout, which callers may build inline */
 } BeerHString;
 _Static_assert(sizeof(BeerHString) <= 24, "HSTRING_HEADER is 24 bytes on x64");
 
@@ -682,6 +686,428 @@ static const void *const g_game_bar_statics_vtable[] = {
 };
 static BeerWinRtObject g_game_bar_statics = { g_game_bar_statics_vtable };
 
+/* ---- Windows.Gaming.Input controller classes (Gamepad, RacingWheel, ArcadeStick, FlightStick, RawGameController),
+ * first-party. Every Windows 10+ system has these classes; C++/WinRT throws (uncaught, FH6) when activation fails.
+ * Beer reports no Windows.Gaming.Input controllers: each class's collection is an empty IVectorView<T> (also IIterable<T>,
+ * with an iterator that has no current item), its Added/Removed events can be registered but never fire, and
+ * FromGameController finds no match (NULL, S_OK). Games keep reading pads through XInput/DirectInput/GameInput.
+ * Parameterized IIDs are the WinRT pinterface SHA-1 IIDs (checked against Wine's windows.gaming.input.dll). ---- */
+static const u8 g_iid_gi_iactivationfactory[16] = { 0x35,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 };
+typedef struct {
+    const char *name;               /* runtime class name */
+    u8 statics[16], statics2[16];   /* statics2 all-zero: the class has none (FromGameController is in statics) */
+    u8 vector_view[16], iterable[16], iterator[16];
+    int statics_from_controller;    /* statics slot 11 is FromGameController */
+} BeerGiClass;
+static const BeerGiClass g_gi_classes[] = {
+    { "Windows.Gaming.Input.Gamepad",
+      { 0x29,0xe5,0xbc,0x8b,0x9c,0xd4,0xe9,0x39,0x95,0x60,0xe4,0x7d,0xde,0x96,0xb7,0xc8 },
+      { 0xc5,0x6d,0x67,0x42,0x56,0x08,0xc4,0x47,0x92,0x13,0xb3,0x95,0x50,0x4c,0x3a,0x3c },
+      { 0x69,0xbb,0x97,0xeb,0xc9,0x09,0x99,0x5a,0x86,0xb2,0x3e,0x36,0x08,0x52,0x84,0xd4 },
+      { 0xa0,0x2b,0x13,0x47,0x17,0x6b,0xd2,0x5c,0xa8,0xbd,0xb5,0xd3,0x44,0x3c,0xcb,0x13 },
+      { 0xe8,0x37,0x67,0x24,0xbc,0x12,0x64,0x5c,0xaf,0x52,0x06,0xdb,0x4b,0x13,0xfa,0x2f }, 0 },
+    { "Windows.Gaming.Input.RacingWheel",
+      { 0xd5,0x2c,0xc1,0x3a,0x1b,0x58,0x36,0x49,0x9f,0x94,0x69,0xf1,0xe6,0x51,0x4c,0x7d },
+      { 0xaa,0xbc,0x66,0xe6,0xfd,0xed,0x23,0x43,0xa9,0xf6,0x3c,0x38,0x40,0x48,0xd1,0xed },
+      { 0xb2,0x93,0x39,0x15,0x52,0x60,0x59,0x59,0x91,0xec,0x90,0x0c,0x53,0xfe,0xf1,0x20 },
+      { 0x30,0x38,0x7c,0x9a,0x87,0x9a,0x87,0x52,0xa1,0xe2,0x8a,0x2a,0xf2,0x9c,0xf6,0x8c },
+      { 0xb8,0x35,0xd7,0x23,0x36,0x4d,0x77,0x53,0xa2,0x45,0x69,0xdf,0x97,0xc9,0xfc,0xd9 }, 0 },
+    { "Windows.Gaming.Input.ArcadeStick",
+      { 0xc8,0xb8,0x37,0x5c,0xb1,0x37,0xd8,0x4a,0x94,0x58,0x20,0x0f,0x1a,0x30,0x01,0x8e },
+      { 0x44,0xd7,0xb5,0x52,0x86,0xbb,0x5a,0x44,0xb5,0x9c,0x59,0x6f,0x0e,0x2a,0x49,0xdf },
+      { 0x75,0xce,0xca,0xbe,0xcd,0xd0,0x9c,0x5a,0x84,0x5f,0x72,0xf0,0x85,0x50,0x3c,0xdf },
+      { 0x57,0xf4,0x76,0x93,0xa5,0x2d,0x4a,0x54,0xa4,0x09,0xc6,0x36,0xf5,0xd8,0x1c,0x35 },
+      { 0xaf,0x29,0x06,0xd3,0x9d,0xcc,0xe1,0x52,0x8b,0x1f,0x0f,0xfa,0x96,0x29,0xaf,0xee }, 0 },
+    { "Windows.Gaming.Input.FlightStick",
+      { 0x4a,0x92,0x14,0x55,0xcc,0xfe,0x5e,0x43,0x83,0xdc,0x5c,0xec,0x8a,0x18,0xa5,0x20 },
+      { 0 },
+      { 0x7e,0x06,0x9d,0x8b,0xf5,0xb6,0x2f,0x59,0xa9,0x0a,0xd7,0x2c,0x3d,0x98,0xd4,0xda },
+      { 0x75,0xc1,0x7f,0x3b,0xbe,0xbe,0xef,0x52,0xa3,0xe9,0xdd,0xa7,0x5e,0xa1,0xac,0xfc },
+      { 0x19,0x19,0xfa,0xf5,0x18,0x3f,0x60,0x55,0xbb,0x13,0xcf,0x70,0x18,0xac,0x41,0xd5 }, 1 },
+    { "Windows.Gaming.Input.RawGameController",
+      { 0x92,0x07,0x8d,0xeb,0x5a,0xe9,0x19,0x4b,0xaf,0xc7,0x0a,0x59,0xf8,0xbf,0x75,0x9e },
+      { 0 },
+      { 0x22,0xc3,0x9c,0x77,0xc0,0x40,0xc1,0x55,0x8d,0xc5,0xcc,0x6e,0x3a,0xfe,0x02,0xcf },
+      { 0xcc,0x08,0x2f,0x8f,0xf4,0xf4,0x39,0x55,0x93,0x57,0x1f,0x07,0x33,0x4d,0x38,0x1f },
+      { 0xdc,0x88,0xcc,0x51,0xfb,0x66,0xea,0x55,0x9a,0x1b,0xaa,0xdc,0xd7,0x1c,0xc0,0x8e }, 1 },
+};
+#define BEER_GI_CLASS_COUNT (sizeof(g_gi_classes) / sizeof(g_gi_classes[0]))
+enum { GI_STATICS, GI_STATICS2, GI_FACTORY, GI_VIEW, GI_ITERABLE, GI_ITERATOR, GI_KINDS };
+/* One process-lifetime object per (class, interface): a vtable pointer and the class. */
+typedef struct { const void *const *vtable; const BeerGiClass *cls; int kind; } BeerGiObject;
+static BeerGiObject g_gi_objects[BEER_GI_CLASS_COUNT][GI_KINDS];
+
+static int gi_iid_is_zero(const u8 *iid) { for (int i = 0; i < 16; ++i) if (iid[i]) return 0; return 1; }
+static u64 __attribute__((ms_abi)) gi_query_interface(BeerGiObject *self, const u8 *iid, void **out)
+{
+    if (!out) return 0x80004003u;
+    *out = NULL;
+    if (!iid) return 0x80070057u;
+    const BeerGiClass *c = self->cls;
+    BeerGiObject *row = g_gi_objects[c - g_gi_classes];
+    BeerGiObject *target = NULL;
+    if (!memcmp(iid, g_iid_iunknown, 16) || !memcmp(iid, g_iid_iinspectable, 16) || !memcmp(iid, g_iid_iagile, 16))
+        target = self;
+    else if (self->kind <= GI_FACTORY) {      /* the activation factory object answers for every statics interface */
+        if (!memcmp(iid, c->statics, 16)) target = &row[GI_STATICS];
+        else if (!gi_iid_is_zero(c->statics2) && !memcmp(iid, c->statics2, 16)) target = &row[GI_STATICS2];
+        else if (!memcmp(iid, g_iid_gi_iactivationfactory, 16)) target = &row[GI_FACTORY];
+    } else if (self->kind <= GI_ITERABLE) {   /* the empty collection: IVectorView<T> and IIterable<T> */
+        if (!memcmp(iid, c->vector_view, 16)) target = &row[GI_VIEW];
+        else if (!memcmp(iid, c->iterable, 16)) target = &row[GI_ITERABLE];
+    } else if (!memcmp(iid, c->iterator, 16)) target = self;
+    if (!target) return 0x80004002u;
+    *out = target;
+    return 0;
+}
+static u64 __attribute__((ms_abi)) gi_add_ref(BeerGiObject *self) { (void)self; return 2; }
+static u64 __attribute__((ms_abi)) gi_release(BeerGiObject *self) { (void)self; return 1; }
+static u64 __attribute__((ms_abi)) gi_get_iids(BeerGiObject *self, u32 *count, void **iids)
+{
+    (void)self;
+    if (!count || !iids) return 0x80004003u;
+    *count = 0;
+    *iids = NULL;
+    return 0;
+}
+static u64 __attribute__((ms_abi)) gi_get_runtime_class_name(BeerGiObject *self, BeerHString **name)
+{
+    if (!name) return 0x80004003u;
+    u16 text[64];
+    u32 n = 0;
+    for (const char *s = self->cls->name; *s && n < 63; ++s) text[n++] = (u8)*s;
+    return impl_WindowsCreateString(text, n, name);
+}
+static u64 __attribute__((ms_abi)) gi_get_trust_level(BeerGiObject *self, u32 *level)
+{
+    (void)self;
+    if (!level) return 0x80004003u;
+    *level = 0;
+    return 0;
+}
+static u64 __attribute__((ms_abi)) gi_add_event(BeerGiObject *self, void *handler, s64 *token)
+{
+    (void)self;
+    if (!handler || !token) return 0x80004003u;
+    *token = atomic_fetch_add(&g_winrt_event_token, 1);
+    return 0;
+}
+static u64 __attribute__((ms_abi)) gi_remove_event(BeerGiObject *self, s64 token) { (void)self; (void)token; return 0; }
+static u64 __attribute__((ms_abi)) gi_get_collection(BeerGiObject *self, void **out)
+{
+    if (!out) return 0x80004003u;
+    *out = &g_gi_objects[self->cls - g_gi_classes][GI_VIEW];
+    return 0;
+}
+static u64 __attribute__((ms_abi)) gi_from_controller(BeerGiObject *self, void *controller, void **out)
+{
+    (void)self; (void)controller;
+    if (!out) return 0x80004003u;
+    *out = NULL;                                  /* no Windows.Gaming.Input controller matches */
+    return 0;
+}
+static u64 __attribute__((ms_abi)) gi_activate_instance(BeerGiObject *self, void **out)
+{
+    (void)self;
+    if (out) *out = NULL;
+    return 0x80004001u;                           /* E_NOTIMPL: controller classes are not activatable */
+}
+/* IVectorView<T>: GetAt, get_Size, IndexOf, GetMany. */
+static u64 __attribute__((ms_abi)) gi_view_get_at(BeerGiObject *self, u32 index, void **item)
+{
+    (void)self; (void)index;
+    if (item) *item = NULL;
+    return 0x8000000Bu;                           /* E_BOUNDS */
+}
+static u64 __attribute__((ms_abi)) gi_view_get_size(BeerGiObject *self, u32 *size)
+{
+    (void)self;
+    if (!size) return 0x80004003u;
+    *size = 0;
+    return 0;
+}
+static u64 __attribute__((ms_abi)) gi_view_index_of(BeerGiObject *self, void *item, u32 *index, u8 *found)
+{
+    (void)self; (void)item;
+    if (!index || !found) return 0x80004003u;
+    *index = 0;
+    *found = 0;
+    return 0;
+}
+static u64 __attribute__((ms_abi)) gi_view_get_many(BeerGiObject *self, u32 start, u32 capacity, void **items, u32 *actual)
+{
+    (void)self; (void)capacity; (void)items;
+    if (!actual) return 0x80004003u;
+    *actual = 0;
+    return start ? 0x8000000Bu : 0;
+}
+/* IIterable<T>::First */
+static u64 __attribute__((ms_abi)) gi_iterable_first(BeerGiObject *self, void **out)
+{
+    if (!out) return 0x80004003u;
+    *out = &g_gi_objects[self->cls - g_gi_classes][GI_ITERATOR];
+    return 0;
+}
+/* IIterator<T>: get_Current, get_HasCurrent, MoveNext, GetMany. */
+static u64 __attribute__((ms_abi)) gi_iterator_get_current(BeerGiObject *self, void **item)
+{
+    (void)self;
+    if (item) *item = NULL;
+    return 0x8000000Bu;                           /* E_BOUNDS: no current item */
+}
+static u64 __attribute__((ms_abi)) gi_iterator_has_current(BeerGiObject *self, u8 *has)
+{
+    (void)self;
+    if (!has) return 0x80004003u;
+    *has = 0;
+    return 0;
+}
+static u64 __attribute__((ms_abi)) gi_iterator_get_many(BeerGiObject *self, u32 capacity, void **items, u32 *actual)
+{
+    (void)self; (void)capacity; (void)items;
+    if (!actual) return 0x80004003u;
+    *actual = 0;
+    return 0;
+}
+#define GI_INSPECTABLE (const void *)gi_query_interface, (const void *)gi_add_ref, (const void *)gi_release, \
+    (const void *)gi_get_iids, (const void *)gi_get_runtime_class_name, (const void *)gi_get_trust_level
+/* I<Class>Statics: add_/remove_<Class>Added, add_/remove_<Class>Removed, get_<Class>s, [FromGameController]. */
+static const void *const g_gi_statics_vtable[] = {
+    GI_INSPECTABLE, (const void *)gi_add_event, (const void *)gi_remove_event, (const void *)gi_add_event,
+    (const void *)gi_remove_event, (const void *)gi_get_collection, (const void *)gi_from_controller,
+};
+static const void *const g_gi_statics2_vtable[] = { GI_INSPECTABLE, (const void *)gi_from_controller };
+static const void *const g_gi_factory_vtable[] = { GI_INSPECTABLE, (const void *)gi_activate_instance };
+static const void *const g_gi_view_vtable[] = {
+    GI_INSPECTABLE, (const void *)gi_view_get_at, (const void *)gi_view_get_size, (const void *)gi_view_index_of,
+    (const void *)gi_view_get_many,
+};
+static const void *const g_gi_iterable_vtable[] = { GI_INSPECTABLE, (const void *)gi_iterable_first };
+static const void *const g_gi_iterator_vtable[] = {
+    GI_INSPECTABLE, (const void *)gi_iterator_get_current, (const void *)gi_iterator_has_current,
+    (const void *)gi_iterator_has_current /* MoveNext: FALSE */, (const void *)gi_iterator_get_many,
+};
+static pthread_once_t g_gi_once = PTHREAD_ONCE_INIT;
+static void gi_init(void)
+{
+    static const void *const *const vtables[GI_KINDS] = {
+        g_gi_statics_vtable, g_gi_statics2_vtable, g_gi_factory_vtable,
+        g_gi_view_vtable, g_gi_iterable_vtable, g_gi_iterator_vtable,
+    };
+    for (size_t c = 0; c < BEER_GI_CLASS_COUNT; ++c)
+        for (int k = 0; k < GI_KINDS; ++k)
+            g_gi_objects[c][k] = (BeerGiObject){ vtables[k], &g_gi_classes[c], k };
+}
+/* The activation factory for a Windows.Gaming.Input controller class name, as the interface asked for; 1 when the
+ * class is one of these (the result then is the QueryInterface result), 0 otherwise. */
+static int gi_activation_factory(const char *name, const u8 *iid, void **factory, u64 *result)
+{
+    for (size_t c = 0; c < BEER_GI_CLASS_COUNT; ++c)
+        if (!strcmp(name, g_gi_classes[c].name)) {
+            pthread_once(&g_gi_once, gi_init);
+            *result = gi_query_interface(&g_gi_objects[c][GI_FACTORY], iid, factory);
+            return 1;
+        }
+    return 0;
+}
+#undef GI_INSPECTABLE
+
+/* ---- Windows.Media.SpeechSynthesis.SpeechSynthesizer statics (IInstalledVoicesStatic), first-party. Every Windows
+ * install has installed voices; C++/WinRT throws when the class is missing (FH6 asks for AllVoices at start-up).
+ * Beer reports one voice, the stock en-US "Microsoft David", as DefaultVoice and as the only entry of AllVoices.
+ * Constructing a SpeechSynthesizer (speech output) is not provided: ActivateInstance answers E_NOTIMPL. IIDs checked
+ * against Wine's windows.media.speech.dll (the IVectorView/IIterable/IIterator ones are pinterface SHA-1 IIDs). ---- */
+static const u8 g_iid_sp_voices_static[16] = { 0xcc,0x6e,0x52,0x7d,0x33,0x75,0x3f,0x4c,0x85,0xbe,0x88,0x8c,0x2b,0xae,0xeb,0xdc };
+static const u8 g_iid_sp_voice[16]         = { 0xa4,0xd6,0x27,0xb1,0x91,0x12,0x04,0x46,0xaa,0x9c,0x83,0x13,0x40,0x83,0x35,0x2c };
+static const u8 g_iid_sp_view[16]          = { 0xce,0x63,0x8d,0xee,0xac,0x51,0x84,0x59,0x89,0x1b,0xd2,0x32,0xfa,0x7f,0x64,0x53 };
+static const u8 g_iid_sp_iterable[16]      = { 0x52,0xbb,0x33,0x3c,0x98,0xbd,0x8c,0x5c,0xad,0xee,0xee,0x8d,0xa0,0x62,0x8e,0xfc };
+static const u8 g_iid_sp_iterator[16]      = { 0x27,0x0a,0xd4,0x12,0x8d,0xae,0xb0,0x5f,0x8f,0xed,0x00,0x16,0x5d,0x59,0xc6,0xab };
+enum { SP_FACTORY, SP_VOICE, SP_VIEW, SP_ITERABLE, SP_ITERATOR, SP_ACTIVATION, SP_KINDS };
+typedef struct { const void *const *vtable; int kind; _Atomic(u32) position; } BeerSpObject;
+static BeerSpObject g_sp_objects[SP_KINDS];
+
+static u64 __attribute__((ms_abi)) sp_query_interface(BeerSpObject *self, const u8 *iid, void **out)
+{
+    if (!out) return 0x80004003u;
+    *out = NULL;
+    if (!iid) return 0x80070057u;
+    BeerSpObject *target = NULL;
+    if (!memcmp(iid, g_iid_iunknown, 16) || !memcmp(iid, g_iid_iinspectable, 16) || !memcmp(iid, g_iid_iagile, 16))
+        target = self;
+    else if (self->kind == SP_FACTORY || self->kind == SP_ACTIVATION) {
+        if (!memcmp(iid, g_iid_sp_voices_static, 16)) target = &g_sp_objects[SP_FACTORY];
+        else if (!memcmp(iid, g_iid_gi_iactivationfactory, 16)) target = &g_sp_objects[SP_ACTIVATION];
+    } else if (self->kind == SP_VOICE) {
+        if (!memcmp(iid, g_iid_sp_voice, 16)) target = self;
+    } else if (self->kind == SP_VIEW || self->kind == SP_ITERABLE) {
+        if (!memcmp(iid, g_iid_sp_view, 16)) target = &g_sp_objects[SP_VIEW];
+        else if (!memcmp(iid, g_iid_sp_iterable, 16)) target = &g_sp_objects[SP_ITERABLE];
+    } else if (!memcmp(iid, g_iid_sp_iterator, 16)) target = self;
+    if (!target) return 0x80004002u;
+    *out = target;
+    return 0;
+}
+static u64 __attribute__((ms_abi)) sp_add_ref(BeerSpObject *self) { (void)self; return 2; }
+static u64 __attribute__((ms_abi)) sp_release(BeerSpObject *self) { (void)self; return 1; }
+static u64 __attribute__((ms_abi)) sp_get_iids(BeerSpObject *self, u32 *count, void **iids)
+{
+    (void)self;
+    if (!count || !iids) return 0x80004003u;
+    *count = 0;
+    *iids = NULL;
+    return 0;
+}
+static u64 sp_string(const char *text, BeerHString **out)
+{
+    if (!out) return 0x80004003u;
+    u16 wide[96];
+    u32 n = 0;
+    for (; text[n] && n < 95; ++n) wide[n] = (u8)text[n];
+    return impl_WindowsCreateString(wide, n, out);
+}
+static u64 __attribute__((ms_abi)) sp_get_runtime_class_name(BeerSpObject *self, BeerHString **name)
+{
+    return sp_string(self->kind == SP_VOICE ? "Windows.Media.SpeechSynthesis.VoiceInformation"
+                                            : "Windows.Media.SpeechSynthesis.SpeechSynthesizer", name);
+}
+static u64 __attribute__((ms_abi)) sp_get_trust_level(BeerSpObject *self, u32 *level)
+{
+    (void)self;
+    if (!level) return 0x80004003u;
+    *level = 0;
+    return 0;
+}
+/* IInstalledVoicesStatic: get_AllVoices, get_DefaultVoice. IActivationFactory is a separate object (its slot 6 is
+ * ActivateInstance): no speech synthesizer instance is provided, E_NOTIMPL, logged. */
+static u64 __attribute__((ms_abi)) sp_activate_instance(BeerSpObject *self, void **out)
+{
+    (void)self;
+    if (out) *out = NULL;
+    fprintf(stderr, "[WINRT] SpeechSynthesizer instance requested -> E_NOTIMPL (no speech output)\n");
+    return 0x80004001u;
+}
+static u64 __attribute__((ms_abi)) sp_get_all_voices(BeerSpObject *self, void **out)
+{
+    (void)self;
+    if (!out) return 0x80004003u;
+    *out = &g_sp_objects[SP_VIEW];
+    return 0;
+}
+static u64 __attribute__((ms_abi)) sp_get_default_voice(BeerSpObject *self, void **out)
+{
+    (void)self;
+    if (!out) return 0x80004003u;
+    *out = &g_sp_objects[SP_VOICE];
+    return 0;
+}
+/* IVoiceInformation: get_DisplayName, get_Id, get_Language, get_Description, get_Gender (VoiceGender_Male = 0). */
+static u64 __attribute__((ms_abi)) sp_voice_display_name(BeerSpObject *self, BeerHString **out)
+{ (void)self; return sp_string("Microsoft David", out); }
+static u64 __attribute__((ms_abi)) sp_voice_id(BeerSpObject *self, BeerHString **out)
+{ (void)self; return sp_string("HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech_OneCore\\Voices\\Tokens\\MSTTS_V110_enUS_DavidM", out); }
+static u64 __attribute__((ms_abi)) sp_voice_language(BeerSpObject *self, BeerHString **out)
+{ (void)self; return sp_string("en-US", out); }
+static u64 __attribute__((ms_abi)) sp_voice_description(BeerSpObject *self, BeerHString **out)
+{ (void)self; return sp_string("Microsoft David - English (United States)", out); }
+static u64 __attribute__((ms_abi)) sp_voice_gender(BeerSpObject *self, u32 *gender)
+{
+    (void)self;
+    if (!gender) return 0x80004003u;
+    *gender = 0;
+    return 0;
+}
+/* IVectorView<VoiceInformation> with that one voice: GetAt, get_Size, IndexOf, GetMany. */
+static u64 __attribute__((ms_abi)) sp_view_get_at(BeerSpObject *self, u32 index, void **item)
+{
+    (void)self;
+    if (!item) return 0x80004003u;
+    *item = index == 0 ? &g_sp_objects[SP_VOICE] : NULL;
+    return index == 0 ? 0 : 0x8000000Bu;
+}
+static u64 __attribute__((ms_abi)) sp_view_get_size(BeerSpObject *self, u32 *size)
+{
+    (void)self;
+    if (!size) return 0x80004003u;
+    *size = 1;
+    return 0;
+}
+static u64 __attribute__((ms_abi)) sp_view_index_of(BeerSpObject *self, void *item, u32 *index, u8 *found)
+{
+    (void)self;
+    if (!index || !found) return 0x80004003u;
+    *found = item == (void *)&g_sp_objects[SP_VOICE];
+    *index = 0;
+    return 0;
+}
+static u64 __attribute__((ms_abi)) sp_view_get_many(BeerSpObject *self, u32 start, u32 capacity, void **items, u32 *actual)
+{
+    (void)self;
+    if (!actual) return 0x80004003u;
+    *actual = 0;
+    if (start > 1) return 0x8000000Bu;
+    if (start == 0 && capacity && items) { items[0] = &g_sp_objects[SP_VOICE]; *actual = 1; }
+    return 0;
+}
+static u64 __attribute__((ms_abi)) sp_iterable_first(BeerSpObject *self, void **out)
+{
+    (void)self;
+    if (!out) return 0x80004003u;
+    /* One iterator object: First rewinds it (iteration of this one-voice list is not concurrent in practice). */
+    atomic_store(&g_sp_objects[SP_ITERATOR].position, 0);
+    *out = &g_sp_objects[SP_ITERATOR];
+    return 0;
+}
+/* IIterator<VoiceInformation>: get_Current, get_HasCurrent, MoveNext, GetMany. */
+static u64 __attribute__((ms_abi)) sp_iterator_current(BeerSpObject *self, void **item)
+{
+    if (!item) return 0x80004003u;
+    const int at_voice = atomic_load(&self->position) == 0;
+    *item = at_voice ? &g_sp_objects[SP_VOICE] : NULL;
+    return at_voice ? 0 : 0x8000000Bu;
+}
+static u64 __attribute__((ms_abi)) sp_iterator_has_current(BeerSpObject *self, u8 *has)
+{
+    if (!has) return 0x80004003u;
+    *has = atomic_load(&self->position) == 0;
+    return 0;
+}
+static u64 __attribute__((ms_abi)) sp_iterator_move_next(BeerSpObject *self, u8 *has)
+{
+    if (atomic_load(&self->position) == 0) atomic_store(&self->position, 1);
+    if (has) *has = 0;
+    return 0;
+}
+static u64 __attribute__((ms_abi)) sp_iterator_get_many(BeerSpObject *self, u32 capacity, void **items, u32 *actual)
+{
+    if (!actual) return 0x80004003u;
+    *actual = 0;
+    if (atomic_load(&self->position) == 0 && capacity && items) {
+        items[0] = &g_sp_objects[SP_VOICE];
+        *actual = 1;
+        atomic_store(&self->position, 1);
+    }
+    return 0;
+}
+#define SP_INSPECTABLE (const void *)sp_query_interface, (const void *)sp_add_ref, (const void *)sp_release, \
+    (const void *)sp_get_iids, (const void *)sp_get_runtime_class_name, (const void *)sp_get_trust_level
+static const void *const g_sp_factory_vtable[] = { SP_INSPECTABLE, (const void *)sp_get_all_voices,
+                                                   (const void *)sp_get_default_voice };
+static const void *const g_sp_voice_vtable[] = { SP_INSPECTABLE, (const void *)sp_voice_display_name,
+    (const void *)sp_voice_id, (const void *)sp_voice_language, (const void *)sp_voice_description,
+    (const void *)sp_voice_gender };
+static const void *const g_sp_view_vtable[] = { SP_INSPECTABLE, (const void *)sp_view_get_at,
+    (const void *)sp_view_get_size, (const void *)sp_view_index_of, (const void *)sp_view_get_many };
+static const void *const g_sp_iterable_vtable[] = { SP_INSPECTABLE, (const void *)sp_iterable_first };
+static const void *const g_sp_iterator_vtable[] = { SP_INSPECTABLE, (const void *)sp_iterator_current,
+    (const void *)sp_iterator_has_current, (const void *)sp_iterator_move_next, (const void *)sp_iterator_get_many };
+static const void *const g_sp_activation_vtable[] = { SP_INSPECTABLE, (const void *)sp_activate_instance };
+#undef SP_INSPECTABLE
+static BeerSpObject g_sp_objects[SP_KINDS] = {
+    { g_sp_factory_vtable, SP_FACTORY, 0 }, { g_sp_voice_vtable, SP_VOICE, 0 }, { g_sp_view_vtable, SP_VIEW, 0 },
+    { g_sp_iterable_vtable, SP_ITERABLE, 0 }, { g_sp_iterator_vtable, SP_ITERATOR, 0 },
+    { g_sp_activation_vtable, SP_ACTIVATION, 0 },
+};
+
 /* ---- WinRT activation. Beer provides only the runtime classes implemented here; any other class
  * answers REGDB_E_CLASSNOTREG with a NULL factory (the native result for an unregistered class), and
  * is logged so missing classes are visible. ---- */
@@ -697,7 +1123,18 @@ static u64 __attribute__((ms_abi)) impl_RoGetActivationFactory(const BeerHString
     *factory = NULL;
     if (!strcmp(name, "Windows.Gaming.UI.GameBar"))
         return game_bar_query_interface(&g_game_bar_statics, iid, factory);
-    fprintf(stderr, "[WINRT] RoGetActivationFactory(\"%s\") -> REGDB_E_CLASSNOTREG (class not provided)\n", name);
+    u64 gi_result;
+    if (gi_activation_factory(name, iid, factory, &gi_result)) return gi_result;
+    if (!strcmp(name, "Windows.Media.SpeechSynthesis.SpeechSynthesizer"))
+        return sp_query_interface(&g_sp_objects[SP_FACTORY], iid, factory);
+    fprintf(stderr, "[WINRT] RoGetActivationFactory(\"%s\") -> REGDB_E_CLASSNOTREG (class not provided) iid=%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x hstring=%p len=%u\n",
+            name, iid ? *(const u32 *)iid : 0, iid ? *(const u16 *)(iid + 4) : 0, iid ? *(const u16 *)(iid + 6) : 0,
+            iid ? iid[8] : 0, iid ? iid[9] : 0, iid ? iid[10] : 0, iid ? iid[11] : 0, iid ? iid[12] : 0,
+            iid ? iid[13] : 0, iid ? iid[14] : 0, iid ? iid[15] : 0, (const void *)class_id, length);
+    if (class_id) {
+        const u64 *w = (const u64 *)class_id;
+        fprintf(stderr, "[WINRT]   header: %016llx %016llx %016llx text=%p\n", (unsigned long long)w[0], (unsigned long long)w[1], (unsigned long long)w[2], (const void *)text);
+    }
     return 0x80040154u;                         /* REGDB_E_CLASSNOTREG */
 }
 

@@ -92,6 +92,7 @@ int bgl_vk_init(void)
             VkPhysicalDeviceProperties properties;
             memset(&properties, 0, sizeof(properties));
             if (properties_fn) properties_fn(beer_vulkan_physical_device(), &properties);
+            g_bgl.timestamp_period = properties.limits.timestampPeriod;
             snprintf(g_bgl.renderer, sizeof(g_bgl.renderer), "%s (Beer OpenGL on Vulkan)",
                      properties.deviceName[0] ? properties.deviceName : "Vulkan");
             g_bgl.device = device;
@@ -109,7 +110,10 @@ uint64_t bgl_completed(void) { return bd12_fence_completed(g_bgl.retire); }
 int bgl_wait_serial(uint64_t serial)
 {
     if (!serial || serial <= bgl_completed()) return 1;
-    return bd12_fence_wait(g_bgl.retire, serial, 10ull * 1000000000ull);
+    const uint64_t t0 = g_bgl_stats_on > 0 ? bgl_now_ns() : 0;
+    const int ok = bd12_fence_wait(g_bgl.retire, serial, 10ull * 1000000000ull);
+    if (t0) { g_bgl_stats.waits++; g_bgl_stats.wait_ns += bgl_now_ns() - t0; }
+    return ok;
 }
 
 /* ---- Resources ---- */
@@ -127,6 +131,16 @@ BglRes *bgl_res_buffer(VkDeviceSize size)
         return NULL;
     }
     memset(res->buffer->cpu, 0, size ? size : 1);
+    return res;
+}
+
+BglRes *bgl_res_buffer_vram(VkDeviceSize size)
+{
+    BglRes *res = calloc(1, sizeof(*res));
+    if (!res) return NULL;
+    res->kind = BGL_RES_BUFFER;
+    res->buffer = bd12_buffer_create_committed(g_bgl.device, BD12_HEAP_DEFAULT, size ? size : 1);
+    if (!res->buffer) { free(res); return NULL; }
     return res;
 }
 
@@ -234,8 +248,46 @@ int bgl_res_busy(BglContext *ctx, BglRes *res)
 
 static uint64_t g_stamp;
 
+static void new_epoch(BglContext *ctx);
+/* BEER_GL_STATS: a timestamp of `kind` into the open list's query pool. */
+static void stamp(BglContext *ctx, uint8_t kind)
+{
+    BglSlot *slot = &ctx->slots[ctx->ring];
+    if (g_bgl_stats_on <= 0 || !slot->queries || slot->query_count >= 2048 || !ctx->cmd) return;
+    slot->query_kind[slot->query_count] = kind;
+    g_bgl.device->vk.CmdWriteTimestamp2(ctx->cmd->command_buffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, slot->queries,
+                                        slot->query_count++);
+}
+
+/* A retired list's timestamps: its GPU span and the time inside render passes. */
+static void stamps_collect(BglSlot *slot)
+{
+    if (!slot->query_count || !slot->queries) return;
+    uint64_t t[2048];
+    const uint32_t n = slot->query_count;
+    slot->query_count = 0;
+    if (g_bgl.device->vk.GetQueryPoolResults(g_bgl.device->device, slot->queries, 0, n, sizeof(uint64_t) * n, t,
+                                             sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
+        return;
+    uint64_t start = 0, end = 0, pass = 0, open = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        switch (slot->query_kind[i]) {
+        case 0: start = t[i]; break;
+        case 1: open = t[i]; break;
+        case 2: if (open && t[i] > open) pass += t[i] - open; open = 0; break;
+        case 3: end = t[i]; break;
+        }
+    }
+    if (!start || end <= start) return;
+    const double period = g_bgl.timestamp_period > 0 ? g_bgl.timestamp_period : 1.0;
+    g_bgl_stats.gpu_lists++;
+    g_bgl_stats.gpu_span_ns += (uint64_t)((end - start) * period);
+    g_bgl_stats.gpu_pass_ns += (uint64_t)(pass * period);
+}
+
 static void slot_recycle(BglContext *ctx, BglSlot *slot)
 {
+    stamps_collect(slot);
     slot->current = 0;
     slot->offset = 0;
     for (uint32_t i = 0; i < slot->pool_count; ++i)
@@ -260,15 +312,38 @@ BD12CmdList *bgl_cmd(BglContext *ctx)
         ctx->lists[index] = ctx->allocators[index] ? bd12_cmd_list_create(ctx->allocators[index]) : NULL;
         if (!ctx->lists[index]) return NULL;
     } else {
-        bgl_wait_serial(ctx->list_serial[index]);
+        if (g_bgl_stats_on > 0 && ctx->list_serial[index] > bgl_completed()) {
+            const uint64_t t0 = bgl_now_ns();
+            bgl_wait_serial(ctx->list_serial[index]);
+            g_bgl_stats.ring_waits++;
+            g_bgl_stats.ring_wait_ns += bgl_now_ns() - t0;
+        } else {
+            bgl_wait_serial(ctx->list_serial[index]);
+        }
         bd12_cmd_allocator_reset(ctx->allocators[index]);
         slot_recycle(ctx, &ctx->slots[index]);
     }
     if (!bd12_cmd_list_begin(ctx->lists[index])) return NULL;
     ctx->cmd = ctx->lists[index];
+    if (g_bgl_stats_on > 0) {
+        BglSlot *slot = &ctx->slots[index];
+        if (!slot->queries) {
+            const VkQueryPoolCreateInfo info = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                                                 .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2048 };
+            g_bgl.device->vk.CreateQueryPool(g_bgl.device->device, &info, NULL, &slot->queries);
+        }
+        slot->query_count = 0;
+        if (slot->queries) {
+            g_bgl.device->vk.CmdResetQueryPool(ctx->cmd->command_buffer, slot->queries, 0, 2048);
+            ctx->ring = index;
+            stamp(ctx, 0);
+        }
+    }
     ctx->stamp = __atomic_add_fetch(&g_stamp, 1, __ATOMIC_RELAXED);
     ctx->bound_pipeline = VK_NULL_HANDLE;
     ctx->barrier_pending = 1;   /* earlier submissions' writes */
+    new_epoch(ctx);
+    ctx->hazard = 1;            /* the first operation of a list sees earlier submissions' writes */
     return ctx->cmd;
 }
 
@@ -277,6 +352,8 @@ uint64_t bgl_flush(BglContext *ctx, int wait)
     if (ctx->cmd) {
         bgl_end_rendering(ctx);
         BD12CmdList *cmd = ctx->cmd;
+        g_bgl_stats.submits++;
+        stamp(ctx, 3);
         bd12_cmd_list_end(cmd);
         BglSlot *slot = &ctx->slots[ctx->ring];
         /* Serials must reach the queue in increasing order: number and submit under one lock. */
@@ -316,8 +393,69 @@ void bgl_context_release_vk(BglContext *ctx)
 
 /* ---- Barriers and images ---- */
 
+int g_bgl_dbg_nobarrier;   /* measurement only: <BEER_GL_DUMP_DIR>/nobarrier skips full barriers (expect glitches) */
+static uint64_t g_epoch = 1;
+
+static void new_epoch(BglContext *ctx)
+{
+    ctx->epoch = __atomic_add_fetch(&g_epoch, 1, __ATOMIC_RELAXED);
+}
+
+/* ---- Hazard tracking ----
+ * Every barrier starts a new interval (epoch). A resource written by the GPU records the interval (and for buffers
+ * the byte range). An operation touching a resource written in the current interval needs a barrier first; one
+ * touching only resources written before the last barrier does not. A render target the open pass draws into is
+ * not a hazard for that pass's own draws (GL leaves such feedback undefined). */
+static int is_attachment(BglContext *ctx, const BglRes *res)
+{
+    if (!ctx->rendering) return 0;
+    for (uint32_t i = 0; i < ctx->target.color_count; ++i) if (ctx->target.color_res[i] == res) return 1;
+    return ctx->target.depth_res == res;
+}
+
+void bgl_check_range(BglContext *ctx, BglRes *res, VkDeviceSize offset, VkDeviceSize size)
+{
+    if (!res || res->dirty_epoch != ctx->epoch) return;
+    const VkDeviceSize end = size ? offset + size : ~(VkDeviceSize)0;
+    if (end <= res->dirty_lo || offset >= res->dirty_hi) return;   /* disjoint from what was written */
+    if (is_attachment(ctx, res)) return;
+    ctx->hazard = 1;
+}
+
+void bgl_check(BglContext *ctx, BglRes *res) { bgl_check_range(ctx, res, 0, 0); }
+
+void bgl_wrote_range(BglContext *ctx, BglRes *res, VkDeviceSize offset, VkDeviceSize size)
+{
+    if (!res) return;
+    const VkDeviceSize end = size ? offset + size : ~(VkDeviceSize)0;
+    if (res->dirty_epoch != ctx->epoch) { res->dirty_epoch = ctx->epoch; res->dirty_lo = offset; res->dirty_hi = end; }
+    else { if (offset < res->dirty_lo) res->dirty_lo = offset; if (end > res->dirty_hi) res->dirty_hi = end; }
+    ctx->barrier_pending = 1;
+}
+
+void bgl_wrote(BglContext *ctx, BglRes *res) { bgl_wrote_range(ctx, res, 0, 0); }
+
+void bgl_sync(BglContext *ctx)
+{
+    if (ctx->hazard) bgl_barrier(ctx);
+}
+
+void bgl_transfer(BglContext *ctx, BglRes *src, BglRes *dst, VkDeviceSize dst_offset, VkDeviceSize dst_size)
+{
+    if (!bgl_cmd(ctx)) return;
+    bgl_end_rendering(ctx);
+    bgl_check(ctx, src);
+    bgl_check_range(ctx, dst, dst_offset, dst_size);
+    bgl_sync(ctx);
+    bgl_wrote_range(ctx, dst, dst_offset, dst_size);
+    g_bgl_stats.transfers++;
+}
+
 void bgl_barrier(BglContext *ctx)
 {
+    new_epoch(ctx);
+    ctx->hazard = 0;
+    if (g_bgl_dbg_nobarrier) { ctx->barrier_pending = 0; return; }
     const VkMemoryBarrier2 barrier = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
         .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
@@ -330,6 +468,7 @@ void bgl_barrier(BglContext *ctx)
     };
     g_bgl.device->vk.CmdPipelineBarrier2(ctx->cmd->command_buffer, &dependency);
     ctx->barrier_pending = 0;
+    g_bgl_stats.barriers++;
 }
 
 void bgl_transfer_begin(BglContext *ctx)
@@ -338,6 +477,8 @@ void bgl_transfer_begin(BglContext *ctx)
     bgl_end_rendering(ctx);
     if (ctx->barrier_pending) bgl_barrier(ctx);
     ctx->barrier_pending = 1;   /* the transfer's writes */
+    ctx->hazard = 1;            /* untracked writes: the next tracked operation barriers */
+    g_bgl_stats.transfers++;
 }
 
 void bgl_image_init(BglContext *ctx, BglRes *res)
@@ -371,6 +512,7 @@ void *bgl_upload(BglContext *ctx, VkDeviceSize size, VkDeviceSize align, BglRes 
     if (!bgl_cmd(ctx)) return NULL;
     BglSlot *slot = &ctx->slots[ctx->ring];
     if (align < 16) align = 16;
+    g_bgl_stats.upload_bytes += size;
     for (;;) {
         if (slot->current < slot->chunk_count) {
             BglRes *chunk = slot->chunks[slot->current];
@@ -414,7 +556,7 @@ VkDescriptorSet bgl_descriptor_set(BglContext *ctx, VkDescriptorSetLayout layout
             };
             VkDescriptorSet set = VK_NULL_HANDLE;
             const VkResult result = dev->vk.AllocateDescriptorSets(dev->device, &info, &set);
-            if (result == VK_SUCCESS) return set;
+            if (result == VK_SUCCESS) { g_bgl_stats.descriptor_sets++; return set; }
             if (result != VK_ERROR_OUT_OF_POOL_MEMORY && result != VK_ERROR_FRAGMENTED_POOL) return VK_NULL_HANDLE;
             ++slot->pool_current;
             continue;
@@ -452,7 +594,13 @@ int bgl_begin_rendering(BglContext *ctx)
     if (!bgl_target_build(ctx, target)) return 0;
     for (uint32_t i = 0; i < target->color_count; ++i) bgl_image_init(ctx, target->color_res[i]);
     bgl_image_init(ctx, target->depth_res);
-    if (ctx->barrier_pending) bgl_barrier(ctx);
+    /* Barrier only when the pass's targets, or what its first draw reads (checked by the caller), were written in
+     * this interval. */
+    for (uint32_t i = 0; i < target->color_count; ++i) bgl_check(ctx, target->color_res[i]);
+    bgl_check(ctx, target->depth_res);
+    bgl_sync(ctx);
+    for (uint32_t i = 0; i < target->color_count; ++i) bgl_wrote(ctx, target->color_res[i]);
+    bgl_wrote(ctx, target->depth_res);
     VkRenderingAttachmentInfo colors[BGL_MAX_DRAW_BUFFERS];
     for (uint32_t i = 0; i < target->color_count; ++i) {
         memset(&colors[i], 0, sizeof(colors[i]));
@@ -480,7 +628,9 @@ int bgl_begin_rendering(BglContext *ctx)
         .pDepthAttachment = target->depth && (target->depth_aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ? &depth : NULL,
         .pStencilAttachment = target->depth && (target->depth_aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ? &depth : NULL,
     };
+    stamp(ctx, 1);
     g_bgl.device->vk.CmdBeginRendering(ctx->cmd->command_buffer, &info);
+    g_bgl_stats.render_passes++;
     ctx->rendering = 1;
     ctx->bound_pipeline = VK_NULL_HANDLE;
     return 1;
@@ -490,6 +640,7 @@ void bgl_end_rendering(BglContext *ctx)
 {
     if (!ctx->rendering) return;
     g_bgl.device->vk.CmdEndRendering(ctx->cmd->command_buffer);
+    stamp(ctx, 2);
     ctx->rendering = 0;
     ctx->barrier_pending = 1;
 }

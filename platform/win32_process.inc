@@ -226,7 +226,9 @@ static u64 __attribute__((ms_abi)) impl_WriteFile(u64 h, const void *buf, u32 n,
 /* Console utilities games shell out to for machine/user fingerprints (whoami, hostname). There is no Windows system directory
  * to run them from, so they are answered in-process: the text goes to the redirected stdout handle (STARTF_USESTDHANDLES) and
  * the "process" is born exited with code 0. Returns 0 when <name> is not one of them, -1 on failure, 1 when answered. */
-static int beer_builtin_console_tool(const char *name, const u8 *startup, u8 *info)
+static int beer_taskkill(const char *command_line, char *text, size_t size, u32 *exit_code);
+
+static int beer_builtin_console_tool(const char *name, const char *command_line, const u8 *startup, u8 *info)
 {
     const char *base = name;
     for (const char *c = name; *c; ++c) if (*c == '\\' || *c == '/') base = c + 1;
@@ -241,8 +243,10 @@ static int beer_builtin_console_tool(const char *name, const u8 *startup, u8 *in
     host[sizeof(host) - 1] = 0;
     for (char *c = host; *c; ++c) if (*c == '.') { *c = 0; break; }
 
-    char text[600];
+    char text[2048];
+    u32 exit_code = 0;
     if (!strcmp(tool, "hostname")) snprintf(text, sizeof(text), "%s\r\n", host);
+    else if (!strcmp(tool, "taskkill")) { if (!beer_taskkill(command_line, text, sizeof(text), &exit_code)) return 0; }
     else if (!strcmp(tool, "whoami")) {
         char lower[256];
         size_t i = 0;
@@ -261,6 +265,7 @@ static int beer_builtin_console_tool(const char *name, const u8 *startup, u8 *in
     u64 thread = event_alloc(1, 1);
     if (!process) return -1;
     g_procs[process - BEER_PROC_HANDLE_BASE].exited = 1;
+    g_procs[process - BEER_PROC_HANDLE_BASE].exit_code = exit_code;
     if (info) {
         memcpy(info + 0, &process, 8);
         memcpy(info + 8, &thread, 8);
@@ -296,6 +301,7 @@ static pthread_mutex_t g_pipe_mtx = PTHREAD_MUTEX_INITIALIZER;
 /* The host descriptor a 32-bit program made its standard stream `i` (MSVCRT _dup2 onto 0/1/2 also sets the process's
  * standard handle, which a child started by CreateProcess gets), or -1 for the loader's own (wow32.inc). */
 static int w32_child_std_fd(int i);
+static int w32_child_std_dup(int i);
 typedef struct { char *env; posix_spawn_file_actions_t actions; int actions_ready; } BeerInherit;
 
 static int beer_inherit_prepare(BeerInherit *inherit)
@@ -512,14 +518,14 @@ static u64 beer_create_process_in(const char *application, const char *command_l
             g_last_error = 50;
             return 0;
         }
-        int tool = beer_builtin_console_tool(token, startup, info);
+        int tool = beer_builtin_console_tool(token, command_line, startup, info);
         if (tool) return tool > 0;
     }
 
     char host[PATH_MAX];
     struct stat st;
     int found = 0;
-    const int is_cmd = beer_is_cmd_exe(token);
+    int is_cmd = beer_is_cmd_exe(token);
     if (is_cmd) found = 1;
     for (int attempt = 0; attempt < 2 && !found; ++attempt) {
         char candidate[PATH_MAX];
@@ -528,6 +534,13 @@ static u64 beer_create_process_in(const char *application, const char *command_l
             found = 1;
     }
     if (!found) { g_last_error = 2; return 0; }        /* ERROR_FILE_NOT_FOUND */
+    /* A batch file: Windows CreateProcess runs it as "cmd.exe /c <command line>" (FitGirl's ISDone ISExec starts
+     * work\build02.bat that way; ERROR_BAD_EXE_FORMAT there made the installer roll the whole install back). */
+    int is_batch = 0;
+    if (!is_cmd) {
+        const char *dot = strrchr(host, '.');
+        if (dot && !strchr(dot, '/') && (!strcasecmp(dot, ".bat") || !strcasecmp(dot, ".cmd"))) is_batch = is_cmd = 1;
+    }
     /* A program named relative to this process's directory: the child may start in lpCurrentDirectory instead, so
      * it gets the absolute path (rz-1.03.7-stdio.exe of FitGirl installers, started by bare name). */
     if (!is_cmd && host[0] != '/') {
@@ -574,6 +587,14 @@ static u64 beer_create_process_in(const char *application, const char *command_l
         snprintf(command, BEER_CMDLINE_UTF8_MAX, "%s", command_line);
     } else {
         snprintf(command, BEER_CMDLINE_UTF8_MAX, "\"%s\"", token);
+    }
+    if (is_batch) {
+        char *wrapped = malloc(BEER_CMDLINE_UTF8_MAX);
+        if (!wrapped) { g_last_error = 8; return 0; }
+        if (snprintf(wrapped, BEER_CMDLINE_UTF8_MAX, "C:\\Windows\\System32\\cmd.exe /c \"%s\"", command) >= (int)
+            BEER_CMDLINE_UTF8_MAX) { free(wrapped); g_last_error = 206; return 0; }
+        snprintf(command, BEER_CMDLINE_UTF8_MAX, "%s", wrapped);
+        free(wrapped);
     }
 
     char self[PATH_MAX];
@@ -622,8 +643,9 @@ static u64 beer_create_process_in(const char *application, const char *command_l
     posix_spawn_file_actions_t std_actions;
     posix_spawn_file_actions_t *actions = have_inherit ? &inherit.actions : NULL;
     int std_ready = 0;
+    int std_copies[3] = { -1, -1, -1 };                      /* private duplicates, closed after the spawn */
     for (int i = 0; i < 3; ++i) {
-        const int fd = w32_child_std_fd(i);
+        const int fd = std_copies[i] = w32_child_std_dup(i);
         if (fd < 0) continue;
         if (!actions) {
             if (posix_spawn_file_actions_init(&std_actions) != 0) break;
@@ -651,6 +673,7 @@ static u64 beer_create_process_in(const char *application, const char *command_l
         if (posix_spawn_file_actions_init(&std_actions)) {
             free(env);
             if (have_inherit) beer_inherit_release(&inherit);
+            for (int c = 0; c < 3; ++c) if (std_copies[c] >= 0) close(std_copies[c]);
             g_last_error = 8;
             return 0;
         }
@@ -662,6 +685,7 @@ static u64 beer_create_process_in(const char *application, const char *command_l
         if (std_ready) posix_spawn_file_actions_destroy(&std_actions);
         free(env);
         if (have_inherit) beer_inherit_release(&inherit);
+        for (int c = 0; c < 3; ++c) if (std_copies[c] >= 0) close(std_copies[c]);
         g_last_error = 8;
         return 0;
     }
@@ -673,6 +697,7 @@ static u64 beer_create_process_in(const char *application, const char *command_l
     /* Through /proc/self/exe rather than the path: a rebuild that replaces the loader file while a program runs
      * ("loader (deleted)") made every later child fail with ENOENT, and the child runs the parent's own build. */
     int rc = process ? posix_spawn(&pid, "/proc/self/exe", actions, NULL, argv, env) : ENOMEM;
+    for (int i = 0; i < 3; ++i) if (std_copies[i] >= 0) close(std_copies[i]);
     if (std_ready) posix_spawn_file_actions_destroy(&std_actions);
     free(env);
     if (have_inherit) beer_inherit_release(&inherit);
@@ -784,6 +809,214 @@ static void beer_snapshot_add(BeerSnapshot *s, pid_t pid)
     fclose(f);
 }
 
+static void beer_snapshot_collect_processes(BeerSnapshot *snapshot)
+{
+    DIR *dir = opendir(beer_runtime_dir());
+    struct dirent *entry;
+    while (dir && (entry = readdir(dir)) != NULL) {
+        char *suffix;
+        long pid = strtol(entry->d_name, &suffix, 10);
+        if (pid > 0 && pid <= INT_MAX && !strcmp(suffix, ".proc"))
+            beer_snapshot_add(snapshot, (pid_t)pid);
+    }
+    if (dir) closedir(dir);
+}
+
+/* The Windows image name a loader process runs: its --cmdline's program (32-bit programs register no .proc file),
+ * else the PE path argument. */
+static int beer_loader_image_name(pid_t pid, char *out, size_t size)
+{
+    char path[64], buffer[8192];
+    snprintf(path, sizeof(path), "/proc/%d/cmdline", (int)pid);
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    size_t n = fread(buffer, 1, sizeof(buffer) - 1, f);
+    fclose(f);
+    buffer[n] = 0;
+    const char *pe = NULL;
+    for (size_t i = 0; i < n; i += strlen(buffer + i) + 1) {
+        const char *arg = buffer + i;
+        if (!strncmp(arg, "--cmdline=", 10)) {
+            const char *c = arg + 10;
+            char first[PATH_MAX];
+            size_t k = 0;
+            if (*c == '"') { for (++c; *c && *c != '"' && k + 1 < sizeof(first); ++c) first[k++] = *c; }
+            else for (; *c && *c != ' ' && k + 1 < sizeof(first); ++c) first[k++] = *c;
+            first[k] = 0;
+            snprintf(out, size, "%s", beer_path_basename(first));
+            return 1;
+        }
+        if (strncmp(arg, "--", 2) && i && !pe) pe = arg;               /* the program, before its own arguments */
+    }
+    if (!pe) return 0;
+    snprintf(out, size, "%s", beer_path_basename(pe));
+    return 1;
+}
+
+/* taskkill [/f] [/t] /im <image, wildcards allowed> | /pid <pid> ...: ends matching Beer processes (every Windows
+ * program runs as its own loader). FitGirl's ISDone runs "taskkill /f /im xtool.exe" after unpacking; a missing
+ * taskkill made ISExec fail and the installer roll the whole install back. Output and exit codes as Windows:
+ * 0 when something was ended, 128 when nothing matched. */
+static int beer_taskkill(const char *command_line, char *text, size_t size, u32 *exit_code)
+{
+    char images[8][260];
+    long pids[8];
+    int image_count = 0, pid_count = 0, force = 0;
+    const char *c = command_line ? command_line : "";
+    if (*c == '"') { c = strchr(c + 1, '"'); c = c ? c + 1 : ""; }        /* skip the program name */
+    else c += strcspn(c, " \t");
+    char word[300], last[300] = "";
+    while (*c) {
+        while (*c == ' ' || *c == '\t') ++c;
+        if (!*c) break;
+        size_t k = 0;
+        if (*c == '"') { for (++c; *c && *c != '"' && k + 1 < sizeof(word); ++c) word[k++] = *c; if (*c) ++c; }
+        else for (; *c && *c != ' ' && *c != '\t' && k + 1 < sizeof(word); ++c) word[k++] = *c;
+        word[k] = 0;
+        if (!strcasecmp(last, "/im") || !strcasecmp(last, "-im")) {
+            if (image_count < 8) snprintf(images[image_count++], sizeof(images[0]), "%s", word);
+        } else if (!strcasecmp(last, "/pid") || !strcasecmp(last, "-pid")) {
+            if (pid_count < 8) pids[pid_count++] = strtol(word, NULL, 10);
+        } else if (!strcasecmp(word, "/f") || !strcasecmp(word, "-f")) force = 1;
+        snprintf(last, sizeof(last), "%s", word);
+    }
+    if (!image_count && !pid_count) {
+        snprintf(text, size, "ERROR: Invalid syntax. Neither /FI nor /PID nor /IM were specified.\r\n");
+        *exit_code = 1;
+        return 1;
+    }
+    size_t used = 0;
+    int ended = 0;
+    DIR *proc = opendir("/proc");
+    struct dirent *entry;
+    while (proc && (entry = readdir(proc)) != NULL) {
+        char *end;
+        const long pid = strtol(entry->d_name, &end, 10);
+        if (*end || pid <= 0 || pid == (long)getpid() || !beer_pid_is_loader((pid_t)pid)) continue;
+        char name[260];
+        if (!beer_loader_image_name((pid_t)pid, name, sizeof(name))) continue;
+        int match = 0;
+        for (int i = 0; i < pid_count && !match; ++i) match = pids[i] == pid;
+        for (int i = 0; i < image_count && !match; ++i) {
+            char with_exe[270];
+            snprintf(with_exe, sizeof(with_exe), "%s%s", images[i], strchr(images[i], '.') ? "" : ".exe");
+            match = !fnmatch(images[i], name, FNM_CASEFOLD) || !fnmatch(with_exe, name, FNM_CASEFOLD);
+        }
+        if (!match) continue;
+        if (kill((pid_t)pid, force ? SIGKILL : SIGTERM) == 0) {
+            ++ended;
+            if (used < size)
+                used += (size_t)snprintf(text + used, size - used,
+                                         "SUCCESS: The process \"%s\" with PID %ld has been terminated.\r\n", name, pid);
+            fprintf(stderr, "[PROCESS] taskkill ended pid %ld (%s)%s\n", pid, name, force ? " (forced)" : "");
+        }
+    }
+    if (proc) closedir(proc);
+    if (!ended) {
+        snprintf(text, size, "ERROR: The process \"%s\" not found.\r\n", image_count ? images[0] : "");
+        *exit_code = 128;
+    }
+    return 1;
+}
+
+/* Fixed Win64 layout. The variable thread array starts at offset 0x100;
+ * the inline UTF-16 image name follows those records. Untracked NT accounting
+ * fields and thread details for other guest processes remain zero. */
+typedef struct {
+    u32 next, thread_count;
+    u8 timing[0x30];
+    BeerProcessUnicodeString image_name;
+    s32 base_priority;
+    u32 padding;
+    u64 pid, parent_pid;
+    u32 handle_count, session_id;
+    u8 counters[0x98];
+} BeerSystemProcessInfo;
+typedef struct {
+    u64 kernel_time, user_time, create_time;
+    u32 wait_time, padding;
+    u64 start_address, pid, tid;
+    s32 priority, base_priority;
+    u32 context_switches, state, wait_reason;
+} BeerSystemThreadInfo;
+_Static_assert(sizeof(BeerSystemProcessInfo) == 0x100 &&
+               offsetof(BeerSystemProcessInfo, image_name) == 0x38 &&
+               offsetof(BeerSystemProcessInfo, pid) == 0x50, "SYSTEM_PROCESS_INFORMATION Win64 ABI");
+_Static_assert(sizeof(BeerSystemThreadInfo) == 0x50 && offsetof(BeerSystemThreadInfo, tid) == 0x30,
+               "SYSTEM_THREAD_INFORMATION Win64 ABI");
+
+static size_t beer_utf8_to_utf16(const char *src, u16 *dst, size_t cap);
+
+static u64 beer_system_process_information(void *buffer, u32 size, u32 *returned)
+{
+    if (returned) {
+        u64 status = beer_nt_probe_for_write(returned, sizeof(*returned), _Alignof(u32));
+        if (status) return status;
+    }
+    BeerSnapshot *snapshot = calloc(1, sizeof(*snapshot));
+    if (!snapshot) return 0xC000009Au;
+    const u32 self = (u32)getpid();
+    BeerProcEntry *current = &snapshot->entries[snapshot->count++];
+    current->pid = self;
+    current->ppid = (u32)getppid();
+    const char *path = g_exe_host_path ? g_exe_host_path : g_exe_path;
+    if (path) snprintf(current->name, sizeof(current->name), "%s", beer_path_basename(path));
+    beer_snapshot_collect_processes(snapshot);
+    const u32 thread_count = beer_guest_thread_ids(snapshot->tids, BEER_SNAP_MAX_THREADS);
+
+    u32 required = 0;
+    for (int i = 0; i < snapshot->count; ++i) {
+        BeerProcEntry *entry = &snapshot->entries[i];
+        if (i && entry->pid == self) continue;
+        size_t bytes = sizeof(BeerSystemProcessInfo) + (i ? 0 : thread_count * sizeof(BeerSystemThreadInfo)) +
+                       (strlen(entry->name) + 1) * sizeof(u16);
+        required += (u32)((bytes + 7) & ~(size_t)7);
+    }
+    if (returned) *returned = required;
+    u64 status = 0xC0000004u; /* STATUS_INFO_LENGTH_MISMATCH */
+    if (!buffer || size < required) goto done;
+    status = beer_nt_probe_for_write(buffer, required, _Alignof(u64));
+    if (status) goto done;
+
+    memset(buffer, 0, required);
+    u8 *cursor = buffer;
+    BeerSystemProcessInfo *last = NULL;
+    for (int i = 0; i < snapshot->count; ++i) {
+        BeerProcEntry *entry = &snapshot->entries[i];
+        if (i && entry->pid == self) continue;
+        BeerSystemProcessInfo *process = (BeerSystemProcessInfo *)cursor;
+        process->pid = entry->pid;
+        process->parent_pid = entry->ppid;
+        process->session_id = 1; /* the guest session published in the PEB */
+        process->thread_count = i ? 0 : thread_count;
+        BeerSystemThreadInfo *threads = (BeerSystemThreadInfo *)(process + 1);
+        for (u32 t = 0; t < process->thread_count; ++t) {
+            threads[t].pid = process->pid;
+            threads[t].tid = snapshot->tids[t];
+        }
+        u16 *name = (u16 *)(threads + process->thread_count);
+        const size_t encoded = strlen(entry->name);
+        /* Reserve one UTF-16 unit per UTF-8 byte; the shared decoder requires
+         * two units of lookahead capacity, so decode into scratch first. */
+        u16 wide[sizeof(entry->name) + 2];
+        const size_t chars = beer_utf8_to_utf16(entry->name, wide, sizeof(wide) / sizeof(*wide));
+        if (chars) {
+            memcpy(name, wide, (chars + 1) * sizeof(*name));
+            process->image_name.Length = (u16)(chars * sizeof(*name));
+            process->image_name.MaximumLength = process->image_name.Length + sizeof(*name);
+            process->image_name.Buffer = (u64)(uintptr_t)name;
+        }
+        size_t bytes = (u8 *)name - cursor + (encoded + 1) * sizeof(*name);
+        process->next = (u32)((bytes + 7) & ~(size_t)7);
+        cursor += process->next;
+        last = process;
+    }
+    if (last) last->next = 0;
+done:
+    free(snapshot);
+    return status;
+}
+
 /* Opt-in (BEER_STEAM_CLIENT_PROCESS=1, the manager's "Steam client process" setting): games and wrappers that
  * refuse to start unless they see Steam's client process (Unsteam: "Unable to find Steam process") are shown a
  * steam.exe entry for Beer's Steam service, which holds the signed-in session official Steam mode uses. Only while
@@ -818,14 +1051,7 @@ static u64 __attribute__((ms_abi)) beer_CreateToolhelp32Snapshot(u32 flags, u32 
         memset(s, 0, sizeof(*s));
         s->used = 1;
         if (flags & 0x2u) {                      /* TH32CS_SNAPPROCESS */
-            DIR *dir = opendir(beer_runtime_dir());
-            struct dirent *entry;
-            while (dir && (entry = readdir(dir)) != NULL) {
-                size_t len = strlen(entry->d_name);
-                if (len > 5 && !strcmp(entry->d_name + len - 5, ".proc") && atoi(entry->d_name) > 0)
-                    beer_snapshot_add(s, (pid_t)atoi(entry->d_name));
-            }
-            if (dir) closedir(dir);
+            beer_snapshot_collect_processes(s);
             const pid_t steam = beer_steam_client_process_pid();
             if (steam && s->count < BEER_SNAP_MAX_ENTRIES) {
                 BeerProcEntry *e = &s->entries[s->count++];

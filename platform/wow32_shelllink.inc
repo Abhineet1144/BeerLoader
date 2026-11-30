@@ -40,8 +40,14 @@ static u64 w32_shelllink_call(int persist, int index, const u32 *args)
         const u8 *iid = W32_PTR(1);
         u32 *out = W32_PTR(2);
         if (!iid || !out) return 0x80004003u;                                    /* E_POINTER */
-        if (w32_guid_is(iid, 0x00000000, 0, 0) || w32_guid_is(iid, 0x000214EE, 0, 0) || w32_guid_is(iid, 0x000214F9, 0, 0))
+        if (w32_guid_is(iid, 0x00000000, 0, 0) || w32_guid_is(iid, 0x000214EE, 0, 0) || w32_guid_is(iid, 0x000214F9, 0, 0)) {
+            /* One object serves both IShellLinkA and IShellLinkW: the interface last asked for decides how string
+             * arguments are read. Inno creates it as IUnknown/IShellLinkA and switches to W; reading its UTF-16 path
+             * as ANSI stored "Z" (the first letter of "Z:\...") as the target. */
+            if (w32_guid_is(iid, 0x000214F9, 0, 0)) l->wide = 1;
+            else if (w32_guid_is(iid, 0x000214EE, 0, 0)) l->wide = 0;
             *out = (u32)(uintptr_t)l;
+        }
         else if (w32_guid_is(iid, 0x0000010B, 0, 0))                             /* IPersistFile */
             *out = (u32)(uintptr_t)l + 4;
         else { *out = 0; return 0x80004002u; }                                   /* E_NOINTERFACE */
@@ -135,7 +141,9 @@ static void w32_sl_vtables(void)
     g_w32_sl_vtable_persist = (u32)(uintptr_t)persist;
     g_w32_sl_vtable_link = (u32)(uintptr_t)link;
 }
-/* CoCreateInstance(clsid, outer, context, iid, ppv): only CLSID_ShellLink is served. */
+static int w32_ds_clsid(const u8 *clsid);              /* wow32_dsound.inc */
+static u64 w32_ds_create_for_com(u32 *out);
+/* CoCreateInstance(clsid, outer, context, iid, ppv): CLSID_ShellLink and DirectSound(8) are served. */
 static u64 w32_CoCreateInstance(const u32 *args)
 {
     u32 *out = W32_PTR(4);
@@ -143,7 +151,14 @@ static u64 w32_CoCreateInstance(const u32 *args)
     *out = 0;
     const u8 *clsid = W32_PTR(0), *iid = W32_PTR(3);
     if (!clsid || !iid) return 0x80070057u;
-    if (!w32_guid_is(clsid, 0x00021401, 0, 0)) return 0x80040154u;               /* REGDB_E_CLASSNOTREG */
+    if (w32_ds_clsid(clsid)) return w32_ds_create_for_com(out);                /* DirectSound(8): BASS */
+    if (!w32_guid_is(clsid, 0x00021401, 0, 0)) {
+        u32 d1; u16 d2, d3;
+        memcpy(&d1, clsid, 4); memcpy(&d2, clsid + 4, 2); memcpy(&d3, clsid + 6, 2);
+        fprintf(stderr, "[WOW32] CoCreateInstance: class {%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x} not provided\n",
+                d1, d2, d3, clsid[8], clsid[9], clsid[10], clsid[11], clsid[12], clsid[13], clsid[14], clsid[15]);
+        return 0x80040154u;                                                      /* REGDB_E_CLASSNOTREG */
+    }
     const int wide = w32_guid_is(iid, 0x000214F9, 0, 0);
     if (!wide && !w32_guid_is(iid, 0x000214EE, 0, 0) && !w32_guid_is(iid, 0x00000000, 0, 0) &&
         !w32_guid_is(iid, 0x0000010B, 0, 0)) return 0x80004002u;                 /* E_NOINTERFACE */

@@ -78,6 +78,9 @@ size_t beer_win32_syscall_write_stub(uint8_t *out, size_t capacity, uint32_t num
  * and leaves the frame unchanged. */
 typedef uint32_t (*BeerWin32ContinueFn)(void *ucontext, uint64_t context, uint64_t test_alert);
 void beer_win32_syscall_set_continue(BeerWin32ContinueFn fn);
+/* Wraps a signal frame's guest RIP so returning to it re-arms syscall dispatch.
+ * This is not a service return and does not invoke the instrumentation callback. */
+void beer_win32_syscall_prepare_guest_resume(void *ucontext);
 /* ProcessInstrumentationCallback: when nonzero, every serviced guest system call returns to this address with
  * R10 = the real return address, as the Windows kernel does. Zero removes it. */
 void beer_win32_syscall_set_instrumentation_callback(uint64_t callback);
@@ -97,5 +100,7 @@ void beer_win32_syscall_refresh_ranges(void);
 /* Enables dispatch on the calling thread (selector ALLOW). Call it on every
  * thread that will run guest code. It does nothing if install failed. */
 void beer_win32_syscall_thread_init(void);
+
+uint64_t beer_win32_syscall_handler_entry(void);
 
 #endif

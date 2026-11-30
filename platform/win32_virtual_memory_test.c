@@ -232,8 +232,51 @@ static void test_image_pages(void)
     assert(beer_virtual_free(memory, 0, BEER_MEM_RELEASE));
 }
 
+static void test_write_watch(void)
+{
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    assert(!beer_virtual_alloc(NULL, page, BEER_MEM_COMMIT | BEER_MEM_WRITE_WATCH,
+                               BEER_PAGE_READWRITE) && errno == EINVAL);
+    unsigned char *map = beer_virtual_alloc(NULL, 4 * page,
+        BEER_MEM_RESERVE | BEER_MEM_WRITE_WATCH, BEER_PAGE_READWRITE);
+    if (!map && errno == ENOTSUP) { puts("write-watch backend unavailable; skipped"); return; }
+    assert(map);
+    assert(beer_virtual_alloc(map, 4 * page, BEER_MEM_COMMIT, BEER_PAGE_READWRITE) == map);
+    volatile unsigned char *memory = map;
+    assert(memory[page] == 0);
+    void *dirty[4] = {NULL, NULL, NULL, (void *)1};
+    size_t count = 4;
+    uint32_t granularity = 0, old = 0;
+    assert(!beer_virtual_write_watch(map, 4 * page, 0, dirty, &count, &granularity));
+    assert(count == 0 && granularity == page);
+    memory[0] = 0;                    /* A same-value write is still a write. */
+    memory[3 * page] = 3;
+    assert(beer_virtual_protect(map + 3 * page, page, BEER_PAGE_READONLY, &old));
+    count = 1;
+    assert(!beer_virtual_write_watch(map + 1, 4 * page - 1, 1, dirty, &count, &granularity));
+    assert(count == 1 && dirty[0] == map);
+    count = 4;
+    assert(!beer_virtual_write_watch(map, 4 * page, 0, dirty, &count, &granularity));
+    assert(count == 1 && dirty[0] == map + 3 * page && dirty[3] == (void *)1);
+    assert(beer_virtual_free(map + 3 * page, page, BEER_MEM_DECOMMIT));
+    assert(beer_virtual_alloc(map + 3 * page, page, BEER_MEM_COMMIT, BEER_PAGE_READWRITE) == map + 3 * page);
+    assert(memory[3 * page] == 0);
+    count = 4;
+    assert(!beer_virtual_write_watch(map, 4 * page, 0, dirty, &count, &granularity) && !count);
+    memory[page] = 9;
+    count = 4;
+    assert(!beer_virtual_write_watch(map, 4 * page, 0, dirty, &count, &granularity));
+    assert(count == 1 && dirty[0] == map + page);
+    assert(!beer_virtual_write_watch(map + page, page, 1, NULL, NULL, NULL));
+    count = 4;
+    assert(!beer_virtual_write_watch(map, 4 * page, 0, dirty, &count, &granularity) && !count);
+    assert(beer_virtual_free(map, 0, BEER_MEM_RELEASE));
+    assert(beer_virtual_write_watch(map, page, 1, NULL, NULL, NULL) == EINVAL);
+}
+
 int main(void)
 {
+    test_write_watch();
     test_many_allocations();
     test_forward_query_and_commit_boundaries();
     size_t page = (size_t)sysconf(_SC_PAGESIZE);

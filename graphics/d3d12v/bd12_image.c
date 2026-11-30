@@ -721,6 +721,17 @@ static VkBufferImageCopy buffer_image_region(const BD12Image *image,
     region.imageOffset = (VkOffset3D){ at.x, at.y, at.z };
     uint32_t d, unused;
     copy_geometry(image, depth, &d, &unused);
+    /* D3D12 footprints of block-compressed mips are whole blocks (a 2x2 BC mip is a 4x4 footprint); Vulkan wants the
+     * copy to end at the mip's edge instead, so the extent is clipped to the subresource. */
+    const uint32_t mip = region.imageSubresource.mipLevel;
+    const uint32_t mip_w = image->desc.width >> mip ? image->desc.width >> mip : 1;
+    const uint32_t mip_h = image->desc.height >> mip ? image->desc.height >> mip : 1;
+    if (at.x >= 0 && (uint32_t)at.x < mip_w && width > mip_w - (uint32_t)at.x) width = mip_w - (uint32_t)at.x;
+    if (at.y >= 0 && (uint32_t)at.y < mip_h && height > mip_h - (uint32_t)at.y) height = mip_h - (uint32_t)at.y;
+    if (image->desc.type == VK_IMAGE_TYPE_3D) {
+        const uint32_t mip_d = image->desc.depth_or_layers >> mip ? image->desc.depth_or_layers >> mip : 1;
+        if (at.z >= 0 && (uint32_t)at.z < mip_d && d > mip_d - (uint32_t)at.z) d = mip_d - (uint32_t)at.z;
+    }
     region.imageExtent = (VkExtent3D){ width, height, d };
     return region;
 }
@@ -781,6 +792,25 @@ void bd12_cmd_copy_image(BD12CmdList *list, BD12Image *dst, BD12ImagePoint at,
                 from.subresource, from.x, from.y, from.z, width, height, depth);
     bd12_cmd_record_flight_op(list, BD12_FLIGHT_COPY_IMAGE, 0,
         (uint64_t)width * height * d, width, height, d);
+    {   /* Block-compressed boxes come in whole blocks (D3D12 footprints); Vulkan ends a compressed copy at the mip
+         * edge. The extent is in source texels, so clip by the source, and by the destination when it is compressed too. */
+        uint32_t src_bw = 1, dst_bw = 1;
+        bd12_format_block(src->desc.format, VK_IMAGE_ASPECT_COLOR_BIT, &src_bw, NULL, NULL);
+        bd12_format_block(dst->desc.format, VK_IMAGE_ASPECT_COLOR_BIT, &dst_bw, NULL, NULL);
+        if (src_bw > 1) {
+            const BD12Image *images[2] = { src, dst };
+            const BD12ImagePoint points[2] = { from, at };
+            for (int k = 0; k < (dst_bw > 1 ? 2 : 1); ++k) {
+                const uint32_t mip = copy_layers(images[k], points[k].subresource).mipLevel;
+                const uint32_t mw = images[k]->desc.width >> mip ? images[k]->desc.width >> mip : 1;
+                const uint32_t mh = images[k]->desc.height >> mip ? images[k]->desc.height >> mip : 1;
+                if (points[k].x >= 0 && (uint32_t)points[k].x < mw && width > mw - (uint32_t)points[k].x)
+                    width = mw - (uint32_t)points[k].x;
+                if (points[k].y >= 0 && (uint32_t)points[k].y < mh && height > mh - (uint32_t)points[k].y)
+                    height = mh - (uint32_t)points[k].y;
+            }
+        }
+    }
     VkImageCopy region = {
         .srcSubresource = copy_layers(src, from.subresource),
         .srcOffset = { from.x, from.y, from.z },

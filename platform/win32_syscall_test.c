@@ -1,7 +1,9 @@
+#include <sys/syscall.h>
 #define _GNU_SOURCE
 #include "win32_syscall.h"
 
 #include <assert.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -9,6 +11,19 @@
 #include <unistd.h>
 
 static uint64_t seen[6];
+
+static void redirect_guest_fault(int sig, siginfo_t *info, void *ucontext)
+{
+    (void)sig;
+    (void)info;
+    /* Model native diagnostics in the signal handler: the host syscall is made
+     * on its behalf and guest calls stay blocked, so the next guest syscall is trapped. */
+    assert(getpid() > 0);
+    assert(beer_win32_syscall_selector == 1);
+    ucontext_t *uc = ucontext;
+    uc->uc_mcontext.gregs[REG_RIP] += 2;  /* skip fixture UD2 */
+    beer_win32_syscall_prepare_guest_resume(uc);
+}
 
 static uint64_t __attribute__((ms_abi))
 service_six(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f,
@@ -109,6 +124,17 @@ int main(void)
     assert(call_as_guest(code + 0x80, 0, 0, 0, 0, 0, 0) == BEER_STATUS_INVALID_SYSTEM_SERVICE);
     assert(call_as_guest(code + 0xC0, 0, 0, 0, 0, 0, 0) == BEER_STATUS_NOT_IMPLEMENTED);
 
+    struct sigaction fault_action = {.sa_sigaction = redirect_guest_fault, .sa_flags = SA_SIGINFO};
+    struct sigaction old_fault_action;
+    sigemptyset(&fault_action.sa_mask);
+    assert(!sigaction(SIGILL, &fault_action, &old_fault_action));
+    code[0x1a0] = 0x0F;
+    code[0x1a1] = 0x0B;
+    /* Guest service 39 overlaps Linux getpid. It must not reach Linux after the fault. */
+    beer_win32_syscall_write_stub(code + 0x1a2, 0x100, 39);
+    assert(call_as_guest(code + 0x1a0, 0, 0, 0, 0, 0, 0) == BEER_STATUS_NOT_IMPLEMENTED);
+    assert(!sigaction(SIGILL, &old_fault_action, NULL));
+
     /* NtContinue (19045 service 0x43) resumes where the CONTEXT says; a rejected CONTEXT
      * returns the conversion's status to the caller. */
     beer_win32_syscall_write_stub(code + 0x100, 0x100, 0x43);
@@ -135,10 +161,23 @@ int main(void)
     uint64_t flags = call_as_guest(code + 0x160, 0, 0, 0, 0, 0, 0);
     assert(flags != 0xbeef && (flags & 0x2) && (flags & 0x200));   /* reserved bit 1 and IF are set */
 
-    /* Host system calls made while blocked are re-executed after re-allowing. */
+    /* Host system calls made while blocked are made by the handler; guest calls stay blocked
+     * (re-allowing them let a guest SYSCALL run as a Linux system call). */
     beer_win32_syscall_selector = 1;
+    assert(getpid() == (pid_t)syscall(SYS_getpid));
+    sigset_t blocked, previous;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGUSR2);
+    assert(sigprocmask(SIG_BLOCK, &blocked, &previous) == 0);       /* applied to the mask restored at sigreturn */
+    sigset_t now;
+    assert(sigprocmask(SIG_SETMASK, NULL, &now) == 0 && sigismember(&now, SIGUSR2));
+    sigset_t all;
+    sigfillset(&all);
+    assert(sigprocmask(SIG_SETMASK, &all, NULL) == 0);                /* SIGSYS is never blocked: calls still work */
     assert(getpid() > 0);
-    assert(beer_win32_syscall_selector == 0);
+    assert(sigprocmask(SIG_SETMASK, &previous, NULL) == 0);
+    assert(beer_win32_syscall_selector == 1);
+    beer_win32_syscall_selector = 0;
     puts("win32 syscall tests passed");
     return 0;
 }

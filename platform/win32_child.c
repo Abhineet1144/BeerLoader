@@ -128,6 +128,9 @@ static void *reap(void *arg)
     pid_t r;
     do { r = waitpid(c->pid, &status, 0); } while (r < 0 && errno == EINTR);
     pthread_join(c->listener, NULL);                          /* EOF: the child's end died with it */
+    if (r > 0 && WIFSIGNALED(status))                         /* reported as 0xc0000005 whatever the signal was */
+        fprintf(stderr, "[PROCESS] child pid %d killed by signal %d (%s)%s\n", (int)c->pid, WTERMSIG(status),
+                strsignal(WTERMSIG(status)), WCOREDUMP(status) ? ", core dumped" : "");
     pthread_mutex_lock(&lock);
     primary_refresh(c);
     c->code = c->forced ? c->forced_code :

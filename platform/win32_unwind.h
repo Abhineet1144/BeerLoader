@@ -34,6 +34,10 @@ void beer_reset_dynamic_function_tables(void);
 /* True when address lies in a range registered with RtlAddFunctionTable (base to the furthest entry end) or
  * RtlInstallFunctionTableCallback (base, length): code the process generated and described for unwinding. */
 int beer_dynamic_function_table_covers(uint64_t address);
+void *beer_add_growable_function_table(const BeerRuntimeFunction *table, uint32_t count, uint32_t maximum,
+                                       uint64_t range_base, uint64_t range_end);
+void beer_grow_function_table(void *handle, uint32_t count);
+void beer_delete_growable_function_table(void *handle);
 
 /* Applies one AMD64 UNWIND_INFO record to a Windows CONTEXT. Returns the
  * language-specific exception handler, or zero when none is present. Invalid

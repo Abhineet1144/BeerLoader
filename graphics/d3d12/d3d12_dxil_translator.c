@@ -246,6 +246,8 @@ int beer_d3d12_is_dxil(const uint8_t *dxbc, size_t size)
     return 0;
 }
 
+int beer_d3d12_mirror_has_ssbo(void) __attribute__((weak));   /* bd12_mirror.c; absent in standalone tests */
+static int mirror_has_ssbo(void) { return beer_d3d12_mirror_has_ssbo ? beer_d3d12_mirror_has_ssbo() : 0; }
 /* Collects descriptors while the converter queries each resource. */
 typedef struct {
     BeerD3D12TranslatedShader *shader;
@@ -260,7 +262,9 @@ typedef struct {
     const BeerD3D12LocalParam *local; /* ray tracing: local root signature of the entry point being translated */
     uint32_t local_count;
     int local_heap;              /* a local descriptor table was used: the pipeline needs the heap mirror */
+    int heap_ssbo;               /* DXR library, storage-buffer attempt: heap raw/structured views use mirror binding 7 */
 } Collect;
+#define HEAP_BINDING_SSBO 7u     /* bd12_mirror.c: raw/structured views as storage buffers (ray tracing) */
 
 /* A register inside a descriptor table of the entry point's local root signature: dxil-spirv reads the table's GPU
  * descriptor handle from the shader record and turns it into a heap index (handle >> 7: BD12 handles are
@@ -367,6 +371,7 @@ static int bindless_class(const dxil_spv_d3d_binding *d, uint32_t type)
  * register fields; the index then comes straight from the shader. */
 #define HEAP_CLASS_CBV 4u
 #define HEAP_CLASS_SAMPLER 5u
+#define HEAP_CLASS_ACCEL 6u     /* bd12_mirror.c binding 6 (ray tracing only) */
 
 /* A register of a local descriptor table (local_table_class): a heap access whose index dxil-spirv computes from the
  * shader record, so no push word and no descriptor entry. */
@@ -383,6 +388,10 @@ static int local_table_binding(Collect *c, uint32_t type, const dxil_spv_d3d_bin
     out->bindless.use_heap = DXIL_SPV_TRUE;
     out->descriptor_type = heap_class == HEAP_CLASS_CBV ? DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_UBO :
                            untyped ? DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_TEXEL_BUFFER : DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_IDENTITY;
+    if (untyped && c->heap_ssbo) {
+        out->binding = HEAP_BINDING_SSBO;
+        out->descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_SSBO;
+    }
     c->local_heap = 1;
     return 1;
 }
@@ -415,6 +424,10 @@ static int assign_bindless_class(Collect *c, uint32_t type, const dxil_spv_d3d_b
             const int untyped_again = d->kind == DXIL_SPV_RESOURCE_KIND_RAW_BUFFER || d->kind == DXIL_SPV_RESOURCE_KIND_STRUCTURED_BUFFER;
             out->descriptor_type = heap_class == HEAP_CLASS_CBV ? DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_UBO :
                                    untyped_again ? DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_TEXEL_BUFFER : DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_IDENTITY;
+            if (untyped_again && c->heap_ssbo) {
+                out->binding = HEAP_BINDING_SSBO;
+                out->descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_SSBO;
+            }
             return 1;
         }
     }
@@ -443,6 +456,10 @@ static int assign_bindless_class(Collect *c, uint32_t type, const dxil_spv_d3d_b
     out->descriptor_type = heap_class == HEAP_CLASS_CBV ? DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_UBO :
                            untyped ? DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_TEXEL_BUFFER :
                                      DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_IDENTITY;
+    if (untyped && c->heap_ssbo) {   /* 64-bit raw access needs a storage buffer: the mirror's SSBO array */
+        out->binding = HEAP_BINDING_SSBO;
+        out->descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_SSBO;
+    }
     return 1;
 }
 
@@ -618,13 +635,23 @@ static dxil_spv_bool srv_cb(void *user, const dxil_spv_d3d_binding *d,
     }
     Collect *c = user;
     memset(out, 0, sizeof(*out));
+    if (getenv("BEER_DXIL_HEAP_TRACE"))
+        fprintf(stderr, "[DXIL] SRV kind=%d space=%u reg=%u range=%u local=%u\n", (int)d->kind, d->register_space,
+                d->register_index, d->range_size, c->local_count);
     if (local_table_binding(c, BEER_D3D12_SHADER_DESCRIPTOR_SRV, d, &out->buffer_binding)) return DXIL_SPV_TRUE;
     if (d->kind == DXIL_SPV_RESOURCE_KIND_RT_ACCELERATION_STRUCTURE) {
         if (!c->accel_ok) { c->failed = 1; return DXIL_SPV_FALSE; }
+        if (is_heap_access(d)) {   /* ResourceDescriptorHeap[i] TLAS: the heap mirror's acceleration-structure array */
+            assign_bindless_class(c, BEER_D3D12_SHADER_DESCRIPTOR_SRV, d, &out->buffer_binding, HEAP_CLASS_ACCEL);
+            return c->failed ? DXIL_SPV_FALSE : DXIL_SPV_TRUE;
+        }
         fill(c, BEER_D3D12_SHADER_DESCRIPTOR_SRV, &out->buffer_binding, d);
         return c->failed ? DXIL_SPV_FALSE : DXIL_SPV_TRUE;
     }
-    if (wants_bindless(d, BEER_D3D12_SHADER_DESCRIPTOR_SRV)) {
+    /* SM 6.6 ResourceDescriptorHeap[i] (all-ones register): a heap access, as for CBVs and samplers below. A fixed
+     * set-0 binding made dxil-spirv refuse the shader ("SM 6.6 bindless references must be bindless"): PBZ's ray
+     * tracing library OcclusionRGS failed and the game terminated. */
+    if (is_heap_access(d) || wants_bindless(d, BEER_D3D12_SHADER_DESCRIPTOR_SRV)) {
         assign_bindless(c, BEER_D3D12_SHADER_DESCRIPTOR_SRV, d, &out->buffer_binding);
         return c->failed ? DXIL_SPV_FALSE : DXIL_SPV_TRUE;
     }
@@ -687,6 +714,9 @@ static dxil_spv_bool uav_cb_impl(void *user, const dxil_spv_uav_d3d_binding *d,
 {
     Collect *c = user;
     memset(out, 0, sizeof(*out));
+    if (getenv("BEER_DXIL_HEAP_TRACE"))
+        fprintf(stderr, "[DXIL] UAV kind=%d space=%u reg=%u range=%u local=%u\n", (int)d->d3d_binding.kind,
+                d->d3d_binding.register_space, d->d3d_binding.register_index, d->d3d_binding.range_size, c->local_count);
     if (local_table_binding(c, BEER_D3D12_SHADER_DESCRIPTOR_UAV, &d->d3d_binding, &out->buffer_binding)) return DXIL_SPV_TRUE;
     if (c->rl) {
         /* Hidden counters need the storage-buffer heap: the counter's address is read from the slot's metadata and
@@ -703,7 +733,7 @@ static dxil_spv_bool uav_cb_impl(void *user, const dxil_spv_uav_d3d_binding *d,
         }
         return DXIL_SPV_TRUE;
     }
-    if (wants_bindless(&d->d3d_binding, BEER_D3D12_SHADER_DESCRIPTOR_UAV)) {
+    if (is_heap_access(&d->d3d_binding) || wants_bindless(&d->d3d_binding, BEER_D3D12_SHADER_DESCRIPTOR_UAV)) {
         assign_bindless(c, BEER_D3D12_SHADER_DESCRIPTOR_UAV, &d->d3d_binding,
                         &out->buffer_binding);
         return c->failed ? DXIL_SPV_FALSE : DXIL_SPV_TRUE;
@@ -1054,8 +1084,14 @@ int beer_d3d12_dxil_translate_library(const uint8_t *container, size_t size, Bee
                                       BeerD3D12LocalSigLookup local_sig, void *local_user)
 {
     *count = 0;
+    /* The lock covers loading dxil-spirv only, as for draws and dispatches: conversion state is per thread
+     * (allocator context, log callback) and per pipeline (`shared`, whose pipeline lock the caller holds). Holding it for
+     * the whole translation serialized UE5's parallel ray tracing PSO creation, and PBZ's boot probe measured each
+     * creation past its 500 ms "cached" limit and kept ray tracing off. */
     pthread_mutex_lock(&g_lock);
-    if (!load_library()) { pthread_mutex_unlock(&g_lock); return 0; }
+    const int loaded = load_library();
+    pthread_mutex_unlock(&g_lock);
+    if (!loaded) return 0;
     int ok = 0;
     g.begin_thread_allocator_context();
     g.set_thread_log_callback(log_cb, NULL);
@@ -1071,6 +1107,9 @@ int beer_d3d12_dxil_translate_library(const uint8_t *container, size_t size, Bee
     for (uint32_t i = 0; i < shared->descriptor_count; ++i)
         if (!shared->descriptors[i].bindless) ++collect.next;
         else ++collect.bindless;
+    const uint32_t start_descriptors = shared->descriptor_count, start_next = collect.next,
+                   start_bindless = collect.bindless;
+library_retry:
     for (unsigned i = 0; i < entries && *count < max; ++i) {
         const char *mangled = NULL, *demangled = NULL;
         if (g.parsed_blob_get_entry_point_name(blob, i, &mangled) != DXIL_SPV_SUCCESS || !mangled) continue;
@@ -1086,6 +1125,10 @@ int beer_d3d12_dxil_translate_library(const uint8_t *container, size_t size, Bee
         g.converter_set_cbv_remapper(converter, cbv_cb, &collect);
         add_bool_option(converter, DXIL_SPV_OPTION_SHADER_DEMOTE_TO_HELPER, 1);
         add_bool_option(converter, DXIL_SPV_OPTION_TYPED_UAV_READ_WITHOUT_FORMAT, 1);
+        if (collect.ssbo) {   /* storage-buffer descriptors point at the view's first byte (as for draws) */
+            dxil_spv_option_ssbo_alignment align = { { DXIL_SPV_OPTION_SSBO_ALIGNMENT }, 1 };
+            g.converter_add_option(converter, &align.base);
+        }
         {
             dxil_spv_option_sbt_descriptor_size_log2 sbt = { { DXIL_SPV_OPTION_SBT_DESCRIPTOR_SIZE_LOG2 }, 7, 7 };
             g.converter_add_option(converter, &sbt.base);
@@ -1113,8 +1156,22 @@ int beer_d3d12_dxil_translate_library(const uint8_t *container, size_t size, Bee
             }
         }
         if (guarded_converter_run(g.converter_run, converter) != DXIL_SPV_SUCCESS || collect.failed) {
-            fprintf(stderr, "[DXIL] conversion of %s failed%s\n", demangled, collect.failed ? " (unsupported resource)" : "");
             g.converter_free(converter);
+            if (!collect.failed && !collect.ssbo) {
+                /* Texel buffers cannot do 64-bit raw loads/stores (PBZ's EvaluateSampledGlobalLightingRGS): translate
+                 * the whole library again with raw/structured buffers as storage buffers, so every entry point agrees
+                 * on the bindings they share. */
+                fprintf(stderr, "[DXIL] %s: retrying the library with raw/structured buffers as storage buffers\n", demangled);
+                for (uint32_t k = 0; k < *count; ++k) free(out[k].spirv);
+                *count = 0;
+                shared->descriptor_count = start_descriptors;
+                collect.next = start_next;
+                collect.bindless = start_bindless;
+                collect.ssbo = 1;
+                collect.heap_ssbo = mirror_has_ssbo();
+                goto library_retry;
+            }
+            fprintf(stderr, "[DXIL] conversion of %s failed%s\n", demangled, collect.failed ? " (unsupported resource)" : "");
             goto done;
         }
         dxil_spv_compiled_spirv spirv = { 0 };
@@ -1135,7 +1192,6 @@ int beer_d3d12_dxil_translate_library(const uint8_t *container, size_t size, Bee
 done:
     if (blob) g.parsed_blob_free(blob);
     g.end_thread_allocator_context();
-    pthread_mutex_unlock(&g_lock);
     if (!ok) {
         for (uint32_t i = 0; i < *count; ++i) free(out[i].spirv);
         *count = 0;

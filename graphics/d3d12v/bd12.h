@@ -47,6 +47,56 @@ enum {
     BD12_STATE_PRESENT = 0
 };
 
+/* Enhanced barriers (ID3D12GraphicsCommandList7::Barrier, ID3D12Device10) expressed in the legacy states above, which
+ * already carry BD12's Vulkan stage/access/layout mapping (bd12_state_sync, bd12_layout_for_state). */
+#define BD12_BARRIER_LAYOUT_UNDEFINED 0xffffffffu
+#define BD12_BARRIER_ACCESS_NO_ACCESS 0x80000000u
+#define BD12_BARRIER_SYNC_NONE 0u
+
+/* D3D12_BARRIER_LAYOUT -> the D3D12_RESOURCE_STATES whose image layout and accesses it stands for. Queue-specific
+ * layouts (DIRECT_QUEUE_*, COMPUTE_QUEUE_*) are their generic counterparts; COMMON/PRESENT/UNDEFINED are COMMON. */
+static inline uint32_t bd12_state_for_barrier_layout(uint32_t layout)
+{
+    switch (layout) {
+    case 1: case 19: case 25:  return BD12_STATE_NON_PIXEL_SHADER_RESOURCE | BD12_STATE_PIXEL_SHADER_RESOURCE |
+                                      BD12_STATE_COPY_SOURCE;                                   /* GENERIC_READ */
+    case 2:                    return BD12_STATE_RENDER_TARGET;
+    case 3: case 20: case 26:  return BD12_STATE_UNORDERED_ACCESS;
+    case 4:                    return BD12_STATE_DEPTH_WRITE;
+    case 5:                    return BD12_STATE_DEPTH_READ;
+    case 6: case 21: case 27:  return BD12_STATE_NON_PIXEL_SHADER_RESOURCE | BD12_STATE_PIXEL_SHADER_RESOURCE;
+    case 7: case 22: case 28:  return BD12_STATE_COPY_SOURCE;
+    case 8: case 23: case 29:  return BD12_STATE_COPY_DEST;
+    case 9:                    return BD12_STATE_RESOLVE_SOURCE;
+    case 10:                   return BD12_STATE_RESOLVE_DEST;
+    case 11:                   return BD12_STATE_SHADING_RATE_SOURCE;
+    default:                   return BD12_STATE_COMMON;    /* COMMON/PRESENT, *_QUEUE_COMMON, UNDEFINED, video */
+    }
+}
+
+/* D3D12_BARRIER_ACCESS -> D3D12_RESOURCE_STATES with the same accesses. COMMON (0) is every access (state COMMON). */
+static inline uint32_t bd12_state_for_barrier_access(uint32_t access)
+{
+    if (!access) return BD12_STATE_COMMON;
+    uint32_t state = 0;
+    if (access & 0x3u)     state |= BD12_STATE_VERTEX_AND_CONSTANT_BUFFER;   /* VERTEX_BUFFER | CONSTANT_BUFFER */
+    if (access & 0x4u)     state |= BD12_STATE_INDEX_BUFFER;
+    if (access & 0x8u)     state |= BD12_STATE_RENDER_TARGET;
+    if (access & 0x10u)    state |= BD12_STATE_UNORDERED_ACCESS;
+    if (access & 0x20u)    state |= BD12_STATE_DEPTH_WRITE;
+    if (access & 0x40u)    state |= BD12_STATE_DEPTH_READ;
+    if (access & 0x80u)    state |= BD12_STATE_NON_PIXEL_SHADER_RESOURCE | BD12_STATE_PIXEL_SHADER_RESOURCE;
+    if (access & 0x100u)   state |= BD12_STATE_STREAM_OUT;
+    if (access & 0x200u)   state |= BD12_STATE_INDIRECT_ARGUMENT;   /* INDIRECT_ARGUMENT / PREDICATION */
+    if (access & 0x400u)   state |= BD12_STATE_COPY_DEST;
+    if (access & 0x800u)   state |= BD12_STATE_COPY_SOURCE;
+    if (access & 0x1000u)  state |= BD12_STATE_RESOLVE_DEST;
+    if (access & 0x2000u)  state |= BD12_STATE_RESOLVE_SOURCE;
+    if (access & 0xc000u)  state |= 0x400000u;                       /* RAYTRACING_ACCELERATION_STRUCTURE read/write */
+    if (access & 0x10000u) state |= BD12_STATE_SHADING_RATE_SOURCE;
+    return state ? state : BD12_STATE_COMMON;                         /* video accesses: everything */
+}
+
 typedef enum {
     BD12_HEAP_DEFAULT = 1,
     BD12_HEAP_UPLOAD = 2,
@@ -100,6 +150,7 @@ struct BD12Device {
     VkDeviceSize min_uniform_texel_alignment;
     VkDeviceSize min_storage_texel_alignment;
     VkDeviceSize min_storage_buffer_alignment;
+    uint32_t max_framebuffer_width, max_framebuffer_height;   /* render area of attachment-less rendering */
     uint32_t max_push_constants;  /* VkPhysicalDeviceLimits::maxPushConstantsSize */
     int uniform_texel_single_alignment;
     int storage_texel_single_alignment;
@@ -757,6 +808,10 @@ typedef struct BD12CmdList {
 /* Device ------------------------------------------------------------- */
 BD12Device *bd12_device_create(void);
 void bd12_pipeline_cache_note_new(BD12Device *device);
+/* The session VkPipelineCache for a pipeline creation; pair with bd12_pipeline_cache_release (the in-memory cache is
+ * replaced when it grows past its budget, which waits for creations in progress). */
+VkPipelineCache bd12_pipeline_cache_acquire(BD12Device *device);
+void bd12_pipeline_cache_release(void);
 void bd12_pipeline_cache_save(BD12Device *device);
 void bd12_device_destroy(BD12Device *device);
 

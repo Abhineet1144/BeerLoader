@@ -20,6 +20,7 @@ GLsync BGL_MS bgl_glFenceSync(GLenum condition, GLbitfield flags)
     BglSync *s = calloc(1, sizeof(*s));
     if (!s) return NULL;
     s->magic = BGL_SYNC_MAGIC;
+    if (ctx->cmd) g_bgl_stats.fence_submits++;
     s->serial = bgl_flush(ctx, 0);
     return (GLsync)s;
 }

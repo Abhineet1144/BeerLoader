@@ -170,6 +170,32 @@ Each entry gives what needs it and how it surfaced.
   - Swing's `JOptionPane` icons crash in TLauncher's "already running" warning.
   - The `psapi` function `GetPerformanceInfo` is missing (Sodium's system info).
 
+## Performance (2026-11-29)
+
+`BEER_GL_STATS=1` prints FPS, GL-thread CPU time, per-frame counts (draws, descriptor sets, render passes, barriers,
+transfers, submissions, uploads), GPU waits, VRAM promotions and, from timestamps, GPU busy time and time inside
+render passes. Measured at one spot (render distance 12, RTX 4070 Ti SUPER):
+
+| step | no shaderpack | BSL |
+|---|---|---|
+| start | ~290 fps, CPU-bound (2.7 ms in draws) | ~208 fps |
+| multi-draw fast path (one draw_prepare per glMultiDraw*) | ~1400 fps | ~214 fps |
+| descriptor-set and default-uniform reuse per command list; Sodium arenas in VRAM | ~1400 fps | ~255 fps |
+| native GL on Linux (reference) | ~1030 fps | ~320 fps |
+
+- **BSL is GPU-bound.** GPU busy about 3.85 ms per frame, about 3.3 ms of it inside render passes.
+- **Full barriers cost about 0.7 ms.** The measurement-only `<dir>/nobarrier` flag gives ~298 fps.
+- **Precise barriers** (BglRes interval/range tracking: bgl_check, bgl_sync, bgl_wrote, bgl_transfer) cut barriers
+  from 88 to 54 per frame. FPS did not change measurably (~250, first run, not yet checked for correctness), so the
+  remaining barriers are probably the real dependencies of the composite chain.
+- **SPIR-V optimisation** (`BEER_GL_SPIRV_OPT`, or `<dir>/spirvopt` at compile time) made no measurable difference.
+- **Next leads:**
+  - Narrower barriers: specific stages instead of ALL_COMMANDS, and image barriers instead of global memory
+    barriers.
+  - The cost inside render passes (layouts, load/store ops).
+  - The ring of 4 command lists (one GPU wait per frame).
+  - Fence submissions (2 per frame).
+
 ## Debugging aids (all off unless the variable is set)
 
 - `BEER_GL_DUMP_DIR=<dir>`: flag files in `<dir>` act on the next SwapBuffers.

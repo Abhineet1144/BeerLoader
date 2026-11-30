@@ -37,6 +37,8 @@ typedef struct BglRes {
     int initialized;                   /* image moved from UNDEFINED to GENERAL */
     uint64_t use_serial;               /* newest submission that referenced it */
     uint64_t stamp;                    /* command list that last recorded a reference (dedupes the ref list) */
+    uint64_t dirty_epoch;              /* barrier interval of the last GPU write (see bgl_check / bgl_wrote) */
+    VkDeviceSize dirty_lo, dirty_hi;   /* buffers: bytes written in that interval */
 } BglRes;
 
 /* ---- Object namespaces ---- */
@@ -62,6 +64,8 @@ typedef struct BglBuffer {
     GLbitfield map_access;
     BglRes *map_staging;               /* staging used for a mapping of busy storage */
     VkDeviceSize map_staging_offset;
+    int vram;                          /* storage is device-local (no CPU pointer) */
+    int cpu_access;                    /* mapped or read by the CPU: stays host-visible */
 } BglBuffer;
 
 /* ---- Textures and samplers ---- */
@@ -251,6 +255,11 @@ typedef struct BglProgram {
     uint8_t *defaults[BGL_MAX_STAGES]; /* CPU copy of each stage's default uniform block */
     uint32_t default_size[BGL_MAX_STAGES];
     uint64_t defaults_version;         /* bumped by glUniform*: forces a fresh upload */
+    /* Reuse within one command list (ctx->stamp): the last default-block upload and the last descriptor set. */
+    uint64_t uploaded_stamp, uploaded_version;
+    VkDescriptorBufferInfo uploaded[BGL_MAX_STAGES];
+    uint64_t set_stamp, set_hash;
+    VkDescriptorSet set;
     BglBinding bindings[64];
     uint32_t binding_count;
     VkDescriptorSetLayout set_layout;
@@ -299,6 +308,9 @@ typedef struct {
     uint32_t ref_count, ref_capacity;
     BglRes **dead;                     /* resources released while this list recorded */
     uint32_t dead_count, dead_capacity;
+    VkQueryPool queries;               /* BEER_GL_STATS: GPU timestamps (list start, pass begin/end pairs, list end) */
+    uint32_t query_count;
+    uint8_t query_kind[2048];          /* 0 list start, 1 pass begin, 2 pass end, 3 list end */
 } BglSlot;
 
 typedef struct BglContext {
@@ -322,6 +334,8 @@ typedef struct BglContext {
     BD12CmdList *cmd;                  /* open list, NULL when nothing is recorded */
     int rendering;                     /* inside vkCmdBeginRendering */
     int barrier_pending;               /* transfer or render work since the last full barrier */
+    uint64_t epoch;                    /* current barrier interval (new on every barrier and command list) */
+    int hazard;                        /* an operation being prepared touches something written in this interval */
     uint64_t last_serial;
 
     /* Per-context objects. */
@@ -390,6 +404,7 @@ typedef struct {
     BglRes *dummy_buffer;              /* 64 KiB of zeros: unbound uniform blocks and constant attributes */
     BglRes *dummy_image;               /* 1x1 RGBA (0,0,0,1): unbound or incomplete textures */
     VkSampler dummy_sampler;
+    float timestamp_period;            /* ns per timestamp tick */
 } BglVk;
 
 extern BglVk g_bgl;
@@ -424,6 +439,7 @@ uint64_t bgl_flush(BglContext *ctx, int wait);
 int bgl_wait_serial(uint64_t serial);
 uint64_t bgl_completed(void);
 BglRes *bgl_res_buffer(VkDeviceSize size);                       /* host-visible storage (zeroed) */
+BglRes *bgl_res_buffer_vram(VkDeviceSize size);                  /* device-local storage (contents undefined) */
 BglRes *bgl_res_image(const BD12ImageDesc *desc);
 void bgl_res_release(BglContext *ctx, BglRes *res);              /* destroyed once the GPU is done with it */
 void bgl_ref(BglContext *ctx, BglRes *res);                      /* the open list uses `res` */
@@ -432,6 +448,15 @@ void bgl_image_init(BglContext *ctx, BglRes *res);               /* UNDEFINED ->
 void *bgl_upload(BglContext *ctx, VkDeviceSize size, VkDeviceSize align, BglRes **res, VkDeviceSize *offset);
 VkDescriptorSet bgl_descriptor_set(BglContext *ctx, VkDescriptorSetLayout layout);
 void bgl_transfer_begin(BglContext *ctx);                        /* ends rendering; barrier before transfers */
+/* Hazard tracking: an operation checks what it reads and writes (bgl_check), barriers only when one of them was
+ * written by the GPU in the current interval (bgl_sync), then records its writes (bgl_wrote). */
+void bgl_check(BglContext *ctx, BglRes *res);
+void bgl_check_range(BglContext *ctx, BglRes *res, VkDeviceSize offset, VkDeviceSize size);
+void bgl_wrote(BglContext *ctx, BglRes *res);
+void bgl_wrote_range(BglContext *ctx, BglRes *res, VkDeviceSize offset, VkDeviceSize size);
+void bgl_sync(BglContext *ctx);                                  /* outside a render pass */
+/* A transfer reading `src` (may be NULL) and writing [dst_offset, +dst_size) of `dst` (size 0 = all of it). */
+void bgl_transfer(BglContext *ctx, BglRes *src, BglRes *dst, VkDeviceSize dst_offset, VkDeviceSize dst_size);
 void bgl_barrier(BglContext *ctx);                               /* full barrier now (outside a render pass) */
 int bgl_begin_rendering(BglContext *ctx);
 int bgl_gl_clip_depth(void);                                     /* pipelines use GL clip depth */
@@ -451,6 +476,7 @@ void bgl_name_free(BglNames *names, GLuint name);
 BglBuffer *bgl_buffer_get(BglContext *ctx, GLuint name);
 BglBuffer **bgl_buffer_target(BglContext *ctx, GLenum target);
 int bgl_buffer_ensure(BglContext *ctx, BglBuffer *buffer);       /* storage exists (size >= 1) */
+void *bgl_buffer_cpu(BglContext *ctx, BglBuffer *buffer);        /* CPU view (moves VRAM storage back to the host) */
 void bgl_buffer_ref(BglBuffer *buffer);                          /* VAO attachments hold references */
 void bgl_buffer_unref(BglContext *ctx, BglBuffer *buffer);
 
@@ -480,6 +506,15 @@ void bgl_state_defaults(BglContext *ctx);
 /* bgl_texture.c */
 VkImageView bgl_texture_storage_view(BglTexture *texture, uint32_t level, int layered, int32_t layer);
 
+/* bgl_debug.c: BEER_GL_STATS=1 prints these every 2 seconds */
+typedef struct {
+    uint64_t draws, dispatches, draw_ns, descriptor_sets, pipelines_created, pipeline_ns, upload_bytes, render_passes,
+        barriers, submits, fence_submits, waits, wait_ns, ring_waits, ring_wait_ns, transfers, vram_promotions,
+        vram_bytes, vram_demotions, gpu_lists, gpu_span_ns, gpu_pass_ns;
+} BglStats;
+extern BglStats g_bgl_stats;
+extern int g_bgl_stats_on;
+uint64_t bgl_now_ns(void);
 /* bgl_debug.c */
 void bgl_debug_frame(BglContext *ctx);                           /* BEER_GL_DUMP_DIR texture dumps */
 int bgl_trace_texture(const BglTexture *texture);               /* BEER_GL_TRACE_TEXTURE=<name> */

@@ -492,7 +492,8 @@ layout_done:;
     };
     BD12_PROF_BEGIN();
     VkResult result = device->vk.CreateGraphicsPipelines(
-        device->device, device->pipeline_cache, 1, &info, NULL, &gp->pipeline);
+        device->device, bd12_pipeline_cache_acquire(device), 1, &info, NULL, &gp->pipeline);
+    bd12_pipeline_cache_release();
     BD12_PROF_END(BD12_PROF_PSO_VK);
     if (result == VK_SUCCESS) bd12_pipeline_cache_note_new(device);
     beer_vulkan_record_result(result, "BD12 graphics pipeline");
@@ -796,7 +797,17 @@ static void begin_rendering_for(BD12CmdList *list,
         depth_info.clearValue.depthStencil.depth = depth;
         stencil_info.clearValue.depthStencil.stencil = stencil;
     }
-    if (width == UINT32_MAX) { width = height = 1; layers = 1; }
+    if (width == UINT32_MAX) {
+        /* No attachments: D3D12 rasterizes such draws over the whole viewport/scissor (UE5 Nanite's hardware
+         * rasterizer draws with no targets and writes its visibility buffer from the pixel shader). A 1x1 render area
+         * kept only pixel (0,0), so PBZ lost every near (hardware-rasterized) Nanite mesh. Use the largest
+         * framebuffer; the scissor still limits the draw. */
+        width = device->max_framebuffer_width ? device->max_framebuffer_width : 16384;
+        height = device->max_framebuffer_height ? device->max_framebuffer_height : 16384;
+        if (width > 16384) width = 16384;
+        if (height > 16384) height = 16384;
+        layers = 1;
+    }
     VkRenderingInfo info = {
         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
         .renderArea = { { 0, 0 }, { width, height } },

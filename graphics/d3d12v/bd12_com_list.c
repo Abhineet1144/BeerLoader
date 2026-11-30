@@ -34,6 +34,9 @@ static const uint8_t iid_list5[16] = { 0x59, 0x08, 0x05, 0x55, 0x24, 0x40, 0x4c,
     0x47, 0x87, 0xf5, 0x64, 0x72, 0xea, 0xee, 0x44, 0xea };
 static const uint8_t iid_list6[16] = { 0x90, 0x78, 0x82, 0xc3, 0x48, 0xe5, 0xfa,
     0x4c, 0x96, 0xcf, 0x56, 0x89, 0xa9, 0x37, 0x0f, 0x80 };
+/* ID3D12GraphicsCommandList7 {dd171223-8b61-4769-90e3-160ccde4e2c1}: Barrier (enhanced barriers). */
+static const uint8_t iid_list7[16] = { 0x23, 0x12, 0x17, 0xdd, 0x61, 0x8b, 0x69,
+    0x47, 0x90, 0xe3, 0x16, 0x0c, 0xcd, 0xe4, 0xe2, 0xc1 };
 static const uint8_t iid_command_list[16] = { 0x1c, 0xd9, 0x16, 0x71, 0xe4,
     0xe7, 0xce, 0x47, 0xb8, 0xc6, 0xec, 0x81, 0x68, 0xf4, 0x37, 0xe5 };
 static const uint8_t iid_pso[16] = { 0xf3, 0x30, 0x5a, 0x76, 0x24, 0xf6, 0x6f,
@@ -591,6 +594,10 @@ static HR MS list_query(ComObj *s, const uint8_t *r, void **o)
 {
     if (r && com_iid_equal(r, iid_command_list))
         return com_obj_query(s, r, o, iid_command_list, NULL);
+    /* List7 (enhanced barriers) always: OPTIONS12 reports EnhancedBarriersSupported. Its List1..6 slots behave as
+     * they do when those interfaces are asked for directly (each method checks its own feature). */
+    if (r && com_iid_equal(r, iid_list7))
+        return com_obj_query(s, r, o, r, NULL);
     if (r && (s->dev->bd->rt_enabled || beer_fake_caps()) &&
         (com_iid_equal(r, iid_list1) || com_iid_equal(r, iid_list2) ||
          com_iid_equal(r, iid_list3) || com_iid_equal(r, iid_list4)))
@@ -713,7 +720,8 @@ HR com_create_list(ComDevice *dev, uint32_t type, ComObj *allocator,
     const int base = com_iid_equal(riid, iid_list) || com_iid_equal(riid, iid_command_list) ||
                      com_iid_equal(riid, com_iid_iunknown);
     if (!base) {
-        static const uint8_t *const newer[] = { iid_list1, iid_list2, iid_list3, iid_list4, iid_list5, iid_list6 };
+        static const uint8_t *const newer[] = { iid_list1, iid_list2, iid_list3, iid_list4, iid_list5, iid_list6,
+                                                iid_list7 };
         int known = 0;
         for (size_t i = 0; i < sizeof(newer) / sizeof(newer[0]); ++i)
             if (com_iid_equal(riid, newer[i])) {
@@ -728,7 +736,7 @@ HR com_create_list(ComDevice *dev, uint32_t type, ComObj *allocator,
     if (!l) return HR_E_OUTOFMEMORY;
     l->type = type;
     com_obj_init(&l->obj, COM_LIST, NULL, dev, list_destroy);
-    extern void *com_list_vtable_[80];
+    extern void *com_list_vtable_[81];
     l->obj.vtable = com_list_vtable_;
     if (!list_start(l, (ComAllocator *)allocator, (ComPso *)pso)) {
         com_release(&l->obj);
@@ -1314,6 +1322,84 @@ static void MS cl_barrier(ComList *l, uint32_t n, const uint8_t *barriers)
     bd12_cmd_barrier_batch_end(c);
 }
 
+/* ID3D12GraphicsCommandList7::Barrier (enhanced barriers). Each access mask is expressed as the legacy state with the
+ * same accesses, so BD12's state -> Vulkan stage/access table applies; a texture's layout change is the legacy
+ * transition between the states its layouts stand for. SyncBefore NONE (or NO_ACCESS) means nothing earlier needs to
+ * finish; SyncAfter NONE (or NO_ACCESS) means nothing later waits. One Barrier call is one Vulkan dependency.
+ * D3D12_BARRIER_GROUP: Type u32, NumBarriers u32, pointer. GLOBAL (16 bytes): SyncBefore, SyncAfter, AccessBefore,
+ * AccessAfter. TEXTURE (64): those, LayoutBefore, LayoutAfter, pResource @24, SUBRESOURCE_RANGE @32 (IndexOrFirstMip,
+ * NumMips, FirstArraySlice, NumArraySlices, FirstPlane, NumPlanes), Flags @56. BUFFER (40): those four, pResource
+ * @16, Offset @24, Size @32. */
+static void barrier7_memory(BD12CmdList *c, const uint8_t *b)
+{
+    const uint32_t sync_before = rd32(b), sync_after = rd32(b + 4);
+    const uint32_t access_before = rd32(b + 8), access_after = rd32(b + 12);
+    if (sync_after == BD12_BARRIER_SYNC_NONE || (access_after & BD12_BARRIER_ACCESS_NO_ACCESS)) return;
+    VkPipelineStageFlags2 src_stage = 0, dst_stage = 0;
+    VkAccessFlags2 src_access = 0, dst_access = 0;
+    if (sync_before != BD12_BARRIER_SYNC_NONE && !(access_before & BD12_BARRIER_ACCESS_NO_ACCESS))
+        bd12_state_sync(bd12_state_for_barrier_access(access_before), 1, &src_stage, &src_access);
+    bd12_state_sync(bd12_state_for_barrier_access(access_after), 0, &dst_stage, &dst_access);
+    bd12_cmd_end_rendering(c);
+    bd12_cmd_add_memory_barrier(c, src_stage, src_access, dst_stage, dst_access);
+}
+
+static void barrier7_texture(BD12CmdList *c, const uint8_t *b)
+{
+    barrier7_memory(c, b);
+    ComResource *r = rdptr(b + 24);
+    if (!r || !r->image) return;
+    const uint32_t before = bd12_state_for_barrier_layout(rd32(b + 16));
+    const uint32_t after = bd12_state_for_barrier_layout(rd32(b + 20));
+    if (before == after) return;                     /* same layout: the memory dependency above is the barrier */
+    const uint32_t first = rd32(b + 32), mip_count = rd32(b + 36);
+    if (!mip_count) {                                /* IndexOrFirstMipLevel is a subresource index, or all */
+        bd12_cmd_transition_image(c, r->image, first, before, after);
+        return;
+    }
+    BD12Image *image = r->image;
+    const uint32_t mips = image->desc.mip_levels ? image->desc.mip_levels : 1;
+    const uint32_t layers = image->desc.type == VK_IMAGE_TYPE_3D ? 1 :
+                            image->desc.depth_or_layers ? image->desc.depth_or_layers : 1;
+    const uint32_t planes = image->aspect == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) ? 2 : 1;
+    const uint32_t first_slice = rd32(b + 40), first_plane = rd32(b + 48);
+    uint32_t slice_count = rd32(b + 44), plane_count = rd32(b + 52);
+    if (!slice_count) slice_count = 1;
+    if (!plane_count) plane_count = 1;
+    if (first == 0 && mip_count >= mips && first_slice == 0 && slice_count >= layers &&
+        first_plane == 0 && plane_count >= planes) {
+        bd12_cmd_transition_image(c, image, BD12_ALL_SUBRESOURCES, before, after);
+        return;
+    }
+    for (uint32_t p = first_plane; p < first_plane + plane_count && p < planes; ++p)
+        for (uint32_t s = first_slice; s < first_slice + slice_count && s < layers; ++s)
+            for (uint32_t m = first; m < first + mip_count && m < mips; ++m)
+                bd12_cmd_transition_image(c, image, m + s * mips + p * mips * layers, before, after);
+}
+
+static void MS cl_barrier7(ComList *l, uint32_t group_count, const uint8_t *groups)
+{
+    LIST_CUR(l);
+    if (!groups) return;
+    static int announced;
+    if (!__atomic_exchange_n(&announced, 1, __ATOMIC_RELAXED))
+        fprintf(stderr, "[BD12] first enhanced Barrier: %u group(s), first type %u x%u\n", group_count,
+                group_count ? rd32(groups) : 0u, group_count ? rd32(groups + 4) : 0u);
+    bd12_cmd_barrier_batch_begin(c);
+    for (uint32_t g = 0; g < group_count; ++g) {
+        const uint8_t *group = groups + (size_t)g * 16;
+        const uint32_t type = rd32(group), count = rd32(group + 4);
+        const uint8_t *barriers = rdptr(group + 8);
+        if (!barriers) continue;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (type == 0) barrier7_memory(c, barriers + (size_t)i * 16);          /* GLOBAL */
+            else if (type == 1) barrier7_texture(c, barriers + (size_t)i * 64);    /* TEXTURE */
+            else if (type == 2) barrier7_memory(c, barriers + (size_t)i * 40);     /* BUFFER: no layout */
+        }
+    }
+    bd12_cmd_barrier_batch_end(c);
+}
+
 static void MS cl_set_descriptor_heaps(ComList *l, uint32_t n, ComDescHeap *const *heaps)
 {
     LIST_CUR(l);
@@ -1566,6 +1652,18 @@ static void MS cl_resolve_query(ComList *l, ComObj *heap, uint32_t type,
         return;
     }
     if (count > h->count - start) count = h->count - start;
+    {   /* BEER_BD12_OCCLUSION_VISIBLE=1 (diagnostic): every occlusion result reads "visible" (many samples, binary 1),
+         * to tell whether a title's occlusion culling hides geometry that should be drawn. */
+        static int visible = -1;
+        if (visible < 0) visible = getenv("BEER_BD12_OCCLUSION_VISIBLE") && atoi(getenv("BEER_BD12_OCCLUSION_VISIBLE"));
+        if (visible && type <= 1) {
+            for (uint32_t k = 0; k < count; ++k) {
+                bd12_cmd_clear_uav_buffer(c, dst->buffer, offset + (uint64_t)k * 8, 4, type == 1 ? 1u : 0x100000u);
+                bd12_cmd_clear_uav_buffer(c, dst->buffer, offset + (uint64_t)k * 8 + 4, 4, 0);
+            }
+            return;
+        }
+    }
     /* Copy contiguous runs of queries that were ended; zero the rest. */
     uint32_t i = 0;
     while (i < count) {
@@ -1776,7 +1874,7 @@ static void MS cl_rt_copy(ComList *l, uint64_t dst, uint64_t src, uint32_t mode)
     bd12_cmd_copy_as(c, dst, src, mode);
 }
 
-void *com_list_vtable_[80] = {
+void *com_list_vtable_[81] = {
     [0] = list_query, [1] = com_add_ref, [2] = com_release,
     [3] = com_obj_get_private, [4] = com_obj_set_private,
     [5] = com_obj_set_private_iface, [6] = com_obj_set_name,
@@ -1810,6 +1908,7 @@ void *com_list_vtable_[80] = {
     /* List5: RSSetShadingRate, RSSetShadingRateImage (VRS, BEER_BD12_VRS=1); List6: DispatchMesh (BEER_FAKE_CAPS
      * only: no-op) */
     [77] = cl_set_shading_rate, [78] = cl_set_shading_rate_image, [79] = cl_dispatch_mesh,
+    /* List7 */ [80] = cl_barrier7,
 };
 
 /* DLSS "no upscaling" (platform/win32_ngx.inc): stretches the source region (x, y, w, h) of `source` over the whole of

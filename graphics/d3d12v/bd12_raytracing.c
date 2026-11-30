@@ -630,6 +630,13 @@ void bd12_cmd_build_as(BD12CmdList *list, const void *desc)
                     in->type == RT_TLAS ? "TLAS" : "BLAS", in->num_descs, in->flags, update, (unsigned long long)sizes[0],
                     (unsigned long long)sizes[2], dst ? "ok" : "NO DEST");
     }
+    if (in->type == RT_TLAS && getenv("BEER_DXR_TLAS_LOG")) {   /* every TLAS build: where, how many instances */
+        static unsigned logged, full;
+        ++logged;
+        if (logged <= 10 || (in->num_descs && full++ < 200))
+            fprintf(stderr, "[DXR TLAS] build #%u dest 0x%llx instances %u update %d flags 0x%x%s\n", logged,
+                    (unsigned long long)d->dest, in->num_descs, update, in->flags, dst ? "" : " (NO DESTINATION)");
+    }
     if (!dst) return;
     if (in->type != RT_TLAS) dst->built = 1;
     if (in->type == RT_TLAS) tlas_check(device, in, d->dest);

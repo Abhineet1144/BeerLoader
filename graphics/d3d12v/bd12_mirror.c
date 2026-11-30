@@ -26,6 +26,9 @@ typedef struct {
 } MirrorPin;
 
 typedef struct BD12HeapMirror {
+    uint32_t *as_slots;       /* heap slots holding TLAS SRVs (binding 6), re-resolved at ray tracing binds */
+    VkAccelerationStructureKHR *as_written;   /* the handle each as_slots entry was written with */
+    uint32_t as_count, as_capacity;
     MirrorPin *pins;          /* BD12_MIRROR_COUNT entries, allocated on the first pin; guarded by lock */
     VkDescriptorPool pool;
     VkDescriptorSet set;
@@ -34,10 +37,20 @@ typedef struct BD12HeapMirror {
     uint32_t sampler_gen;
 } BD12HeapMirror;
 
-/* Binding 4 mirrors constant buffers; binding 5 holds the bound sampler heap (at most 2048 entries). */
-#define MIRROR_BINDINGS 6u
+/* Binding 4 mirrors constant buffers; binding 5 holds the bound sampler heap (at most 2048 entries). Binding 6, with
+ * ray tracing and update-after-bind acceleration-structure descriptors, holds TLAS SRVs: DXR libraries read a TLAS
+ * through SM 6.6 ResourceDescriptorHeap (PBZ's OcclusionRGS), indexed by heap slot like every other class. */
+/* Binding 7 holds raw/structured buffer views as storage buffers: texel buffers cannot do 64-bit raw loads and
+ * stores, which DXR libraries do through ResourceDescriptorHeap (PBZ's EvaluateSampledGlobalLightingRGS). Like the
+ * per-draw path, a view whose start is not storage-buffer aligned starts at the aligned offset below it. */
+#define MIRROR_BINDINGS 8u
 #define MIRROR_SAMPLERS 2048u
-#define MIRROR_COUNT_OF(i) ((i) == 5u ? MIRROR_SAMPLERS : BD12_MIRROR_COUNT)
+static uint32_t g_as_count;   /* binding 6 descriptor count (0: unusable); set with the layout */
+static uint32_t g_ssbo_count; /* binding 7 descriptor count (0: no binding 7) */
+#define MIRROR_COUNT_OF(i) ((i) == 5u ? MIRROR_SAMPLERS : (i) == 6u ? (g_as_count ? g_as_count : 1u) : \
+                            (i) == 7u ? g_ssbo_count : BD12_MIRROR_COUNT)
+static uint32_t g_binding_count = 6;
+static VkDeviceSize g_ssbo_alignment;   /* minStorageBufferOffsetAlignment of the device that made the layout */
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static VkDescriptorSetLayout g_layout;
@@ -51,16 +64,37 @@ static size_t g_pending_count, g_pending_capacity;
 static const VkDescriptorType k_types[MIRROR_BINDINGS] = {
     VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
     VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
-    VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_SAMPLER
+    VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
 };
+
+/* Whether the mirror layout has binding 7 (same condition as bd12_mirror_layout): the DXIL library translator asks
+ * before any layout exists. */
+int beer_d3d12_mirror_has_ssbo(void)
+{
+    const BeerVulkanModern *m = beer_vulkan_modern();
+    return beer_vulkan_ray_tracing_enabled() && m && m->uab_storage_buffers_max && !getenv("BEER_BD12_NO_MIRROR_RT");
+}
 
 VkDescriptorSetLayout bd12_mirror_layout(BD12Device *device)
 {
     pthread_mutex_lock(&g_lock);
     if (!g_layout && !g_layout_failed) {
+        const BeerVulkanModern *m = beer_vulkan_modern();
+        /* Bindings 6 and 7 exist for ray tracing (DXR libraries); binding 6 is a 1-entry placeholder when TLAS
+         * descriptors cannot be update-after-bind, so binding 7 keeps its number. */
+        if (device->rt_enabled && m && m->uab_storage_buffers_max && !getenv("BEER_BD12_NO_MIRROR_RT")) {
+            if (m->as_update_after_bind)
+                g_as_count = m->as_update_after_bind_max < BD12_MIRROR_COUNT ? m->as_update_after_bind_max : BD12_MIRROR_COUNT;
+            g_ssbo_count = m->uab_storage_buffers_max < BD12_MIRROR_COUNT ? m->uab_storage_buffers_max : BD12_MIRROR_COUNT;
+            g_ssbo_alignment = device->min_storage_buffer_alignment;
+            g_binding_count = MIRROR_BINDINGS;
+            fprintf(stderr, "[BD12] heap mirror: %u TLAS and %u storage-buffer slots for ray tracing\n", g_as_count,
+                    g_ssbo_count);
+        }
         VkDescriptorSetLayoutBinding bindings[MIRROR_BINDINGS];
         VkDescriptorBindingFlags flags[MIRROR_BINDINGS];
-        for (uint32_t i = 0; i < MIRROR_BINDINGS; ++i) {
+        for (uint32_t i = 0; i < g_binding_count; ++i) {
             bindings[i] = (VkDescriptorSetLayoutBinding){
                 .binding = i,
                 .descriptorType = k_types[i],
@@ -76,17 +110,18 @@ VkDescriptorSetLayout bd12_mirror_layout(BD12Device *device)
             flags[i] = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
                        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
                        VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
+            if (i == 6 && !g_as_count) flags[i] = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;   /* placeholder */
         }
         VkDescriptorSetLayoutBindingFlagsCreateInfo flag_info = {
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
-            .bindingCount = MIRROR_BINDINGS,
+            .bindingCount = g_binding_count,
             .pBindingFlags = flags
         };
         VkDescriptorSetLayoutCreateInfo info = {
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
             .pNext = &flag_info,
             .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
-            .bindingCount = MIRROR_BINDINGS,
+            .bindingCount = g_binding_count,
             .pBindings = bindings
         };
         if (device->vk.CreateDescriptorSetLayout(device->device, &info, NULL,
@@ -113,6 +148,8 @@ void bd12_mirror_heap_release(BD12DescriptorHeap *heap)
         }
         free(mirror->pins);
     }
+    free(mirror->as_slots);
+    free(mirror->as_written);
     heap->device->vk.DestroyDescriptorPool(heap->device->device, mirror->pool, NULL);
     pthread_mutex_destroy(&mirror->lock);
     free(mirror);
@@ -130,6 +167,38 @@ static void queue_init(BD12Image *image)
         g_pending_capacity = capacity;
     }
     g_pending[g_pending_count++] = image;
+}
+
+/* binding 7: a raw/structured view as a storage buffer (start aligned down, as the per-draw path does). Written after
+ * the slot's own descriptor so the pin bookkeeping of write_range only sees that one. */
+static void write_ssbo_slot(BD12HeapMirror *mirror, const BD12Descriptor *d, uint32_t i, VkWriteDescriptorSet *writes,
+                            VkDescriptorBufferInfo *buffers, uint32_t *np)
+{
+    if ((d->kind == BD12_DESC_SRV_BUFFER || d->kind == BD12_DESC_UAV_BUFFER) && (d->flags & BD12_DESC_FLAG_UNTYPED) &&
+        i < g_ssbo_count && d->buffer && bd12_descriptor_alive(d)) {
+        const VkDeviceSize alignment = g_ssbo_alignment ? g_ssbo_alignment : 16;
+        const VkDeviceSize misaligned = d->offset % alignment;
+        {   /* how often a view's start had to move (its elements then appear shifted to the shader) */
+            static uint64_t total, shifted;
+            ++total;
+            if (misaligned && ++shifted <= 20)
+                fprintf(stderr, "[BD12] mirror storage buffer slot %u: offset %llu not %llu-aligned (%llu of %llu views)\n",
+                        i, (unsigned long long)d->offset, (unsigned long long)alignment,
+                        (unsigned long long)shifted, (unsigned long long)total);
+        }
+        const uint32_t k = *np;
+        buffers[k] = (VkDescriptorBufferInfo){ d->buffer, d->offset - misaligned, d->range + misaligned };
+        writes[k] = (VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = mirror->set,
+            .dstBinding = 7,
+            .dstArrayElement = i,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .pBufferInfo = &buffers[k]
+        };
+        *np = k + 1;
+    }
 }
 
 /* One slot of write_range: appends its descriptor write at writes[*n] when the descriptor is usable, and records a
@@ -193,6 +262,70 @@ static void write_slot(BD12HeapMirror *mirror, const BD12Descriptor *d, uint32_t
     *np = n + 1;
 }
 
+/* Remembers a TLAS slot; its descriptor is written (and rewritten when the structure at its address changes) by
+ * mirror_refresh_as, because a TLAS SRV is usually created before the structure is built. Caller holds mirror->lock. */
+static void mirror_track_as(BD12HeapMirror *mirror, uint32_t slot)
+{
+    for (uint32_t k = 0; k < mirror->as_count; ++k)
+        if (mirror->as_slots[k] == slot) { mirror->as_written[k] = VK_NULL_HANDLE; return; }
+    if (mirror->as_count == mirror->as_capacity) {
+        const uint32_t capacity = mirror->as_capacity ? mirror->as_capacity * 2 : 64;
+        uint32_t *slots = realloc(mirror->as_slots, capacity * sizeof(*slots));
+        if (!slots) return;
+        mirror->as_slots = slots;
+        VkAccelerationStructureKHR *written = realloc(mirror->as_written, capacity * sizeof(*written));
+        if (!written) return;
+        mirror->as_written = written;
+        mirror->as_capacity = capacity;
+    }
+    mirror->as_slots[mirror->as_count] = slot;
+    mirror->as_written[mirror->as_count++] = VK_NULL_HANDLE;
+}
+
+/* Writes the TLAS descriptors whose structure changed since they were last written (ray tracing binds). */
+static void mirror_refresh_as(BD12DescriptorHeap *heap)
+{
+    BD12HeapMirror *mirror = heap->mirror;
+    if (!mirror || !g_as_count) return;
+    BD12Device *device = heap->device;
+    pthread_mutex_lock(&mirror->lock);
+    for (uint32_t k = 0; k < mirror->as_count; ++k) {
+        const uint32_t slot = mirror->as_slots[k];
+        if (slot >= heap->count) continue;
+        const BD12Descriptor *d = &heap->descriptors[slot];
+        if (d->kind != BD12_DESC_SRV_AS || !d->offset) continue;
+        const VkAccelerationStructureKHR handle = bd12_rt_as_from_va(device, d->offset);
+        {   /* BEER_DXR_TLAS_LOG=1: what each tracked TLAS slot resolves to (first binds) */
+            static int log = -1;
+            static unsigned logged;
+            if (log < 0) log = getenv("BEER_DXR_TLAS_LOG") != NULL;
+            if (log && logged < 200 && handle != mirror->as_written[k]) {
+                ++logged;
+                fprintf(stderr, "[DXR TLAS] heap slot %u va 0x%llx -> %s (%u tracked)\n", slot, (unsigned long long)d->offset,
+                        handle ? "acceleration structure" : "NOTHING BUILT THERE", mirror->as_count);
+            }
+        }
+        if (!handle || handle == mirror->as_written[k]) continue;
+        VkWriteDescriptorSetAccelerationStructureKHR as_info = {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR,
+            .accelerationStructureCount = 1,
+            .pAccelerationStructures = &handle
+        };
+        const VkWriteDescriptorSet write = {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .pNext = &as_info,
+            .dstSet = mirror->set,
+            .dstBinding = 6,
+            .dstArrayElement = slot,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR
+        };
+        device->vk.UpdateDescriptorSets(device->device, 1, &write, 0, NULL);
+        mirror->as_written[k] = handle;
+    }
+    pthread_mutex_unlock(&mirror->lock);
+}
+
 /* Writes descriptors [first, first+count) of `heap` into its mirror. */
 static void write_range(BD12DescriptorHeap *heap, uint32_t first, uint32_t count)
 {
@@ -217,12 +350,14 @@ static void write_range(BD12DescriptorHeap *heap, uint32_t first, uint32_t count
             mirror->pins[i].buffer = NULL;
         }
         const uint32_t before = n;
+        if (d->kind == BD12_DESC_SRV_AS && g_as_count && i < g_as_count) mirror_track_as(mirror, i);
         write_slot(mirror, d, i, writes, images, buffers, views, &n);
         if (old.buffer) {
             if (n != before) bd12_buffer_view_unpin(device, old.buffer, old.serial, old.format, old.offset, old.range);
             else mirror->pins[i] = old;
         }
-        if (n == CHUNK) {
+        write_ssbo_slot(mirror, d, i, writes, buffers, &n);
+        if (n + 2 > CHUNK) {   /* a slot can add two writes (binding 7 and its own) */
             device->vk.UpdateDescriptorSets(device->device, n, writes, 0, NULL);
             n = 0;
         }
@@ -248,13 +383,13 @@ static BD12HeapMirror *mirror_ensure(BD12DescriptorHeap *heap)
     if (!mirror) return NULL;
     pthread_mutex_init(&mirror->lock, NULL);
     VkDescriptorPoolSize sizes[MIRROR_BINDINGS];
-    for (uint32_t i = 0; i < MIRROR_BINDINGS; ++i)
+    for (uint32_t i = 0; i < g_binding_count; ++i)
         sizes[i] = (VkDescriptorPoolSize){ k_types[i], MIRROR_COUNT_OF(i) };
     VkDescriptorPoolCreateInfo pool_info = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT,
         .maxSets = 1,
-        .poolSizeCount = MIRROR_BINDINGS,
+        .poolSizeCount = g_binding_count,
         .pPoolSizes = sizes
     };
     VkDescriptorSetAllocateInfo alloc = {
@@ -376,6 +511,7 @@ int bd12_cmd_bind_bindless(BD12CmdList *list, BD12BindState *state,
     }
     BD12Device *device = list->device;
     mirror_refresh_samplers(heap->mirror, device, list->heaps[1]);
+    if (point == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR) mirror_refresh_as(heap);
     device->vk.CmdBindDescriptorSets(list->command_buffer, point, layout, 1, 1,
                                      &heap->mirror->set, 0, NULL);
     if (words) {

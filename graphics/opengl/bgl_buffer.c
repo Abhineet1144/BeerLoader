@@ -56,8 +56,63 @@ int bgl_buffer_ensure(BglContext *ctx, BglBuffer *buffer)
 {
     (void)ctx;
     if (buffer->storage) return 1;
-    buffer->storage = bgl_res_buffer(buffer->size > 0 ? (VkDeviceSize)buffer->size : 1);
+    const VkDeviceSize size = buffer->size > 0 ? (VkDeviceSize)buffer->size : 1;
+    buffer->storage = buffer->vram ? bgl_res_buffer_vram(size) : bgl_res_buffer(size);
     return buffer->storage != NULL;
+}
+
+/* ---- VRAM placement ----
+ * Storage starts host-visible. A large buffer that only GPU copies fill (Sodium's geometry arenas, filled with
+ * glCopyBufferSubData from its staging buffer) moves to device-local memory: the GPU then reads vertices and indices
+ * from VRAM instead of over PCIe every frame. CPU writes to it take the staged-copy path; anything that needs a CPU
+ * view (maps, reads, client-side index or pixel paths) moves it back to the host for good. */
+#define BGL_VRAM_MIN_SIZE (256 * 1024)
+
+static void storage_copy(BglContext *ctx, BglRes *from, BglRes *to, VkDeviceSize size)
+{
+    bgl_transfer(ctx, from, to, 0, 0);
+    const VkBufferCopy region = { 0, 0, size };
+    g_bgl.device->vk.CmdCopyBuffer(ctx->cmd->command_buffer, from->buffer->buffer, to->buffer->buffer, 1, &region);
+    bgl_ref(ctx, from);
+    bgl_ref(ctx, to);
+}
+
+static void promote_to_vram(BglContext *ctx, BglBuffer *buffer)
+{
+    if (buffer->vram || buffer->cpu_access || buffer->mapped || buffer->size < BGL_VRAM_MIN_SIZE || !buffer->storage) return;
+    BglRes *vram = bgl_res_buffer_vram(buffer->storage->buffer->size);
+    if (!vram) return;
+    storage_copy(ctx, buffer->storage, vram, buffer->storage->buffer->size);
+    bgl_res_release(ctx, buffer->storage);
+    buffer->storage = vram;
+    buffer->vram = 1;
+    g_bgl_stats.vram_promotions++;
+    g_bgl_stats.vram_bytes += vram->buffer->size;
+}
+
+/* Back to host-visible storage, contents preserved (waits for the GPU). */
+static int demote_to_host(BglContext *ctx, BglBuffer *buffer)
+{
+    buffer->cpu_access = 1;
+    if (!buffer->vram) return 1;
+    buffer->vram = 0;
+    if (!buffer->storage) return 1;
+    g_bgl_stats.vram_demotions++;
+    BglRes *host = bgl_res_buffer(buffer->storage->buffer->size);
+    if (!host) return 0;
+    storage_copy(ctx, buffer->storage, host, buffer->storage->buffer->size);
+    bgl_barrier(ctx);
+    bgl_flush(ctx, 1);
+    bgl_wait_serial(host->use_serial);
+    bgl_res_release(ctx, buffer->storage);
+    buffer->storage = host;
+    return 1;
+}
+
+void *bgl_buffer_cpu(BglContext *ctx, BglBuffer *buffer)
+{
+    if (!buffer || !bgl_buffer_ensure(ctx, buffer) || !demote_to_host(ctx, buffer)) return NULL;
+    return buffer->storage->buffer->cpu;
 }
 
 static BglBuffer *bound(BglContext *ctx, GLenum target)
@@ -160,6 +215,7 @@ void BGL_MS bgl_glBindBufferBase(GLenum target, GLuint index, GLuint name)
     bgl_glBindBufferRange(target, index, name, 0, 0);
 }
 
+static void storage_write(BglContext *ctx, BglBuffer *buffer, GLintptr offset, GLsizeiptr size, const void *data);
 static void buffer_data(BglContext *ctx, BglBuffer *buffer, GLsizeiptr size, const void *data, GLenum usage)
 {
     if (size < 0) { bgl_set_error(ctx, GL_INVALID_VALUE); return; }
@@ -168,12 +224,15 @@ static void buffer_data(BglContext *ctx, BglBuffer *buffer, GLsizeiptr size, con
     if (!buffer->storage || bgl_res_busy(ctx, buffer->storage) || buffer->storage->buffer->size < need ||
         buffer->storage->buffer->size > need * 4 + 65536) {
         bgl_res_release(ctx, buffer->storage);
-        buffer->storage = bgl_res_buffer(need);
+        buffer->storage = buffer->vram ? bgl_res_buffer_vram(need) : bgl_res_buffer(need);
         if (!buffer->storage) { buffer->size = 0; bgl_set_error(ctx, GL_OUT_OF_MEMORY); return; }
     }
     buffer->size = size;
     buffer->usage = usage;
-    if (data) memcpy(buffer->storage->buffer->cpu, data, (size_t)size);
+    if (data) {
+        if (buffer->storage->buffer->cpu) memcpy(buffer->storage->buffer->cpu, data, (size_t)size);
+        else storage_write(ctx, buffer, 0, size, data);
+    }
 }
 
 void BGL_MS bgl_glBufferData(GLenum target, GLsizeiptr size, const void *data, GLenum usage)
@@ -194,16 +253,23 @@ void BGL_MS bgl_glNamedBufferData(GLuint name, GLsizeiptr size, const void *data
 /* Writes `size` bytes at `offset` in the GPU stream order: directly when the storage is idle, else by a GPU copy. */
 static void storage_write(BglContext *ctx, BglBuffer *buffer, GLintptr offset, GLsizeiptr size, const void *data)
 {
-    if (!bgl_res_busy(ctx, buffer->storage)) {
+    if (buffer->storage->buffer->cpu && !bgl_res_busy(ctx, buffer->storage)) {
         memcpy((uint8_t *)buffer->storage->buffer->cpu + offset, data, (size_t)size);
         return;
     }
     BglRes *staging;
     VkDeviceSize at;
     void *p = bgl_upload(ctx, (VkDeviceSize)size, 16, &staging, &at);
-    if (!p) { bgl_flush(ctx, 1); memcpy((uint8_t *)buffer->storage->buffer->cpu + offset, data, (size_t)size); return; }
+    if (!p) {
+        uint8_t *cpu = bgl_buffer_cpu(ctx, buffer);
+        if (!cpu) return;
+        bgl_flush(ctx, 1);
+        bgl_wait_serial(buffer->storage->use_serial);
+        memcpy(cpu + offset, data, (size_t)size);
+        return;
+    }
     memcpy(p, data, (size_t)size);
-    bgl_transfer_begin(ctx);
+    bgl_transfer(ctx, NULL, buffer->storage, (VkDeviceSize)offset, (VkDeviceSize)size);   /* staging: host-written */
     const VkBufferCopy region = { at, (VkDeviceSize)offset, (VkDeviceSize)size };
     g_bgl.device->vk.CmdCopyBuffer(ctx->cmd->command_buffer, staging->buffer->buffer, buffer->storage->buffer->buffer,
                                    1, &region);
@@ -239,6 +305,7 @@ void BGL_MS bgl_glGetBufferSubData(GLenum target, GLintptr offset, GLsizeiptr si
     if (!buffer) return;
     if (offset < 0 || size < 0 || offset + size > buffer->size) { bgl_set_error(ctx, GL_INVALID_VALUE); return; }
     if (!buffer->storage || !data) return;
+    if (!bgl_buffer_cpu(ctx, buffer)) return;
     if (bgl_res_busy(ctx, buffer->storage)) bgl_flush(ctx, 1);
     bgl_wait_serial(buffer->storage->use_serial);
     memcpy(data, (uint8_t *)buffer->storage->buffer->cpu + offset, (size_t)size);
@@ -249,7 +316,7 @@ static void *map_range(BglContext *ctx, BglBuffer *buffer, GLintptr offset, GLsi
     if (offset < 0 || length < 0 || offset + length > buffer->size ||
         !(access & (GL_MAP_READ_BIT | GL_MAP_WRITE_BIT))) { bgl_set_error(ctx, GL_INVALID_VALUE); return NULL; }
     if (buffer->mapped) { bgl_set_error(ctx, GL_INVALID_OPERATION); return NULL; }
-    if (!bgl_buffer_ensure(ctx, buffer)) { bgl_set_error(ctx, GL_OUT_OF_MEMORY); return NULL; }
+    if (!bgl_buffer_ensure(ctx, buffer) || !bgl_buffer_cpu(ctx, buffer)) { bgl_set_error(ctx, GL_OUT_OF_MEMORY); return NULL; }
     buffer->map_offset = offset;
     buffer->map_length = length;
     buffer->map_access = access;
@@ -284,7 +351,7 @@ static void *map_range(BglContext *ctx, BglBuffer *buffer, GLintptr offset, GLsi
 static void flush_staging(BglContext *ctx, BglBuffer *buffer, GLintptr offset, GLsizeiptr length)
 {
     if (!buffer->map_staging || length <= 0 || !bgl_cmd(ctx)) return;
-    bgl_transfer_begin(ctx);
+    bgl_transfer(ctx, NULL, buffer->storage, (VkDeviceSize)(buffer->map_offset + offset), (VkDeviceSize)length);
     const VkBufferCopy region = { (VkDeviceSize)offset, (VkDeviceSize)(buffer->map_offset + offset),
                                   (VkDeviceSize)length };
     g_bgl.device->vk.CmdCopyBuffer(ctx->cmd->command_buffer, buffer->map_staging->buffer->buffer,
@@ -349,7 +416,11 @@ void BGL_MS bgl_glCopyBufferSubData(GLenum read_target, GLenum write_target, GLi
     if (read_offset < 0 || write_offset < 0 || size < 0 || read_offset + size > src->size ||
         write_offset + size > dst->size) { bgl_set_error(ctx, GL_INVALID_VALUE); return; }
     if (!size || !bgl_buffer_ensure(ctx, src) || !bgl_buffer_ensure(ctx, dst)) return;
-    bgl_transfer_begin(ctx);
+    promote_to_vram(ctx, dst);
+    if (!bgl_cmd(ctx)) return;
+    bgl_end_rendering(ctx);
+    bgl_check_range(ctx, src->storage, (VkDeviceSize)read_offset, (VkDeviceSize)size);
+    bgl_transfer(ctx, NULL, dst->storage, (VkDeviceSize)write_offset, (VkDeviceSize)size);
     const VkBufferCopy region = { (VkDeviceSize)read_offset, (VkDeviceSize)write_offset, (VkDeviceSize)size };
     g_bgl.device->vk.CmdCopyBuffer(ctx->cmd->command_buffer, src->storage->buffer->buffer, dst->storage->buffer->buffer,
                                    1, &region);

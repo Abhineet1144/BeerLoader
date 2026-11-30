@@ -141,6 +141,8 @@ typedef struct TranslationCacheEntry {
     uint64_t content_hash;
     uint64_t link_hash;          /* nonzero: a mesh pipeline's pixel shader linked to its mesh shader's outputs */
     size_t dxbc_size;
+    uint64_t last_use;           /* monotonic seconds of the last lookup (g_lock) */
+    int dropped;                 /* SPIR-V released to the budget; the next lookup reloads it (disk cache or retranslation) */
     struct TranslationCacheEntry *next;
 } TranslationCacheEntry;
 
@@ -172,13 +174,38 @@ static TranslationCacheEntry **cache_bucket(uint64_t shader_hash, uint64_t layou
 }
 
 /* Caller holds g_lock. */
+/* The SPIR-V of every translated shader used to stay in memory for the whole run: PBZ (UE5) translated ~28000 shaders
+ * and held 3.6 GB of SPIR-V, pushing the process past 11 GB while it compiled shaders. Above a budget
+ * (BEER_SHADER_CACHE_MB, default 512) the SPIR-V of entries unused for 10 s is released; the entry and its descriptor
+ * metadata stay, and a later lookup takes the miss path (disk cache, else translation) and refills it. Callers only
+ * hold a returned shader for the pipeline creation in progress, which stamps it first, so an idle entry is not in use. */
+static size_t g_spirv_bytes;
+static uint64_t g_last_evict;
+static uint64_t cache_now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec;
+}
+static size_t spirv_budget(void)
+{
+    static size_t budget;
+    if (!budget) {
+        const char *v = getenv("BEER_SHADER_CACHE_MB");
+        const long mb = v ? atol(v) : 512;
+        budget = (size_t)(mb > 0 ? mb : 512) << 20;
+    }
+    return budget;
+}
 static TranslationCacheEntry *cache_find_linked_locked(uint64_t shader_hash, uint64_t chash, size_t size,
                                                        uint64_t layout_hash, uint64_t link_hash)
 {
     for (TranslationCacheEntry *e = *cache_bucket(shader_hash, layout_hash); e; e = e->next)
         if (e->shader.shader_hash == shader_hash && e->content_hash == chash && e->dxbc_size == size &&
-            e->shader.root_layout_hash == layout_hash && e->link_hash == link_hash)
+            e->shader.root_layout_hash == layout_hash && e->link_hash == link_hash) {
+            e->last_use = cache_now();
             return e;
+        }
     return NULL;
 }
 static TranslationCacheEntry *cache_find_locked(uint64_t shader_hash, uint64_t chash, size_t size, uint64_t layout_hash)
@@ -199,10 +226,41 @@ static TranslationCacheEntry *cache_insert_locked(TranslationCacheEntry *e)
 {
     TranslationCacheEntry *existing = cache_find_linked_locked(e->shader.shader_hash, e->content_hash, e->dxbc_size,
                                                                e->shader.root_layout_hash, e->link_hash);
+    if (existing && existing->dropped) {                   /* refill a released entry with the reloaded SPIR-V */
+        existing->shader.spirv = e->shader.spirv;
+        existing->shader.spirv_size = e->shader.spirv_size;
+        existing->dropped = 0;
+        g_spirv_bytes += e->shader.spirv_size;
+        free(e);
+        return existing;
+    }
     if (existing) { cache_entry_free(e); return existing; }
+    e->last_use = cache_now();
+    g_spirv_bytes += e->shader.spirv ? e->shader.spirv_size : 0;
     TranslationCacheEntry **bucket = cache_bucket(e->shader.shader_hash, e->shader.root_layout_hash);
     e->next = *bucket;
     __atomic_store_n(bucket, e, __ATOMIC_RELEASE);
+    const uint64_t now = e->last_use;
+    if (g_spirv_bytes > spirv_budget() && now - g_last_evict >= 2) {
+        g_last_evict = now;
+        size_t freed = 0, count = 0;
+        for (size_t b = 0; b < CACHE_BUCKETS; ++b)
+            for (TranslationCacheEntry *c = g_cache[b]; c; c = c->next)
+                if (c->shader.spirv && !c->dropped && now - c->last_use >= 10) {
+                    freed += c->shader.spirv_size;
+                    ++count;
+                    void *spirv = c->shader.spirv;
+                    c->dropped = 1;
+                    __atomic_store_n(&c->shader.spirv, NULL, __ATOMIC_RELEASE);
+                    c->shader.spirv_size = 0;
+                    free(spirv);
+                }
+        g_spirv_bytes -= freed < g_spirv_bytes ? freed : g_spirv_bytes;
+        static int logged;
+        if (count && logged++ < 20)
+            fprintf(stderr, "[DXIL] shader cache: released %zu MB of idle SPIR-V (%zu shaders), %zu MB kept\n",
+                    freed >> 20, count, g_spirv_bytes >> 20);
+    }
     return e;
 }
 
@@ -791,6 +849,7 @@ static const BeerD3D12TranslatedShader *translate_cached(
     const uint64_t chash = content_hash(dxbc, dxbc_size);
     pthread_mutex_lock(&g_lock);
     TranslationCacheEntry *found = cache_find_locked(shader_hash, chash, dxbc_size, 0);
+    if (found && found->dropped) found = NULL;             /* released: reload below, refilled on insert */
     pthread_mutex_unlock(&g_lock);
     if (found) return &found->shader;
     TranslationCacheEntry *entry = disk_cache_load(dxbc, dxbc_size, shader_hash, 0);
@@ -1109,6 +1168,7 @@ static const BeerD3D12TranslatedShader *translate_rs(const uint8_t *dxbc, size_t
     const uint64_t chash = content_hash(dxbc, dxbc_size);
     pthread_mutex_lock(&g_lock);
     TranslationCacheEntry *found = cache_find_linked_locked(shader_hash, chash, dxbc_size, layout->hash, link_hash);
+    if (found && found->dropped) found = NULL;             /* released: reload below, refilled on insert */
     pthread_mutex_unlock(&g_lock);
     if (found) return found->shader.spirv && !rs_skip(shader_hash, (const uint32_t *)found->shader.spirv,
                                                      found->shader.spirv_size) ? &found->shader : NULL;

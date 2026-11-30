@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 static unsigned g_dump_seq;   /* dump number: file names d<seq>-tex... */
@@ -100,6 +101,7 @@ int bgl_trace_texture(const BglTexture *texture)
 }
 
 static void pixel_report(BglContext *ctx);
+static void stats_frame(void);
 int g_bgl_dbg_nocull, g_bgl_dbg_blend_nodepth, g_bgl_dbg_nodepth, g_bgl_dbg_noblend;
 
 static int flag_file(const char *dir, const char *name)
@@ -111,12 +113,20 @@ static int flag_file(const char *dir, const char *name)
 
 void bgl_debug_frame(BglContext *ctx)
 {
+    if (g_bgl_stats_on < 0) { const char *e = getenv("BEER_GL_STATS"); g_bgl_stats_on = e && *e == '1'; }
+    if (g_bgl_stats_on) stats_frame();
     static const char *dir;
     static int checked;
     if (!checked) { dir = getenv("BEER_GL_DUMP_DIR"); checked = 1; }
     if (!dir) return;
     const int nocull = flag_file(dir, "nocull"), blend = flag_file(dir, "blendnodepth"), nodepth = flag_file(dir, "nodepth");
     const int noblend = flag_file(dir, "noblend");
+    {
+        extern int g_bgl_dbg_nobarrier;
+        const int nobarrier = flag_file(dir, "nobarrier");
+        if (nobarrier != g_bgl_dbg_nobarrier) fprintf(stderr, "[GL] debug switch: nobarrier %d\n", nobarrier);
+        g_bgl_dbg_nobarrier = nobarrier;
+    }
     if (nocull != g_bgl_dbg_nocull || blend != g_bgl_dbg_blend_nodepth || nodepth != g_bgl_dbg_nodepth ||
         noblend != g_bgl_dbg_noblend)
         fprintf(stderr, "[GL] debug switches: nocull %d blendnodepth %d nodepth %d noblend %d\n", nocull, blend, nodepth,
@@ -180,7 +190,8 @@ void bgl_debug_check_draw(BglContext *ctx, GLsizei count, GLenum type, const voi
 {
     static int frame_draws;
     BglBuffer *elements = ctx->vao->elements;
-    if (!elements || !elements->storage || (type != GL_UNSIGNED_INT && type != GL_UNSIGNED_SHORT)) return;
+    if (!elements || !elements->storage || !elements->storage->buffer->cpu ||
+        (type != GL_UNSIGNED_INT && type != GL_UNSIGNED_SHORT)) return;
     const BglAttrib *color = NULL, *light = NULL;
     for (int a = 0; a < BGL_MAX_ATTRIBS; ++a) {
         const BglAttrib *at = &ctx->vao->attribs[a];
@@ -188,7 +199,7 @@ void bgl_debug_check_draw(BglContext *ctx, GLsizei count, GLenum type, const voi
         if (at->size == 4 && at->type == GL_UNSIGNED_BYTE && !at->integer) color = at;
         if (at->size == 4 && at->type == GL_UNSIGNED_BYTE && at->integer) light = at;
     }
-    if (!color) return;
+    if (!color || !color->buffer->storage->buffer->cpu) return;
     const BglAttrib *position = NULL, *texcoord = NULL;
     for (int a = 0; a < BGL_MAX_ATTRIBS; ++a) {
         const BglAttrib *at = &ctx->vao->attribs[a];
@@ -439,4 +450,54 @@ static void pixel_report(BglContext *ctx)
         bgl_res_release(ctx, readback);
     }
     g_pixel_count = 0;
+}
+
+/* ---- BEER_GL_STATS=1: per-second counters ---- */
+BglStats g_bgl_stats;
+int g_bgl_stats_on = -1;
+
+uint64_t bgl_now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static void stats_frame(void)
+{
+    static uint64_t start, frames, cpu_start;
+    static double worst_ms;
+    static uint64_t last_frame;
+    const uint64_t now = bgl_now_ns();
+    struct timespec cpu;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu);
+    const uint64_t cpu_ns = (uint64_t)cpu.tv_sec * 1000000000ull + (uint64_t)cpu.tv_nsec;
+    if (!start) { start = now; cpu_start = cpu_ns; last_frame = now; memset(&g_bgl_stats, 0, sizeof(g_bgl_stats)); return; }
+    const double frame_ms = (now - last_frame) / 1e6;
+    if (frame_ms > worst_ms) worst_ms = frame_ms;
+    last_frame = now;
+    ++frames;
+    if (now - start < 2000000000ull) return;
+    const double seconds = (now - start) / 1e9, f = (double)frames;
+    const BglStats *s = &g_bgl_stats;
+    fprintf(stderr, "[GLSTATS] %.1f fps (%.2f ms, worst %.1f) | GL thread CPU %.2f ms/frame, draw calls %.2f ms | "
+                    "per frame: draws %.0f dispatches %.0f desc-sets %.0f render-passes %.0f barriers %.0f transfers %.0f "
+                    "submits %.1f (fence %.1f) upload %.0f KiB | pipelines created %llu (%.1f ms) | GPU waits %.1f/frame "
+                    "%.2f ms, ring waits %.1f/frame %.2f ms | VRAM: %llu buffers promoted (%.1f MiB), %llu moved back | GPU per frame: busy %.2f ms, in render passes %.2f ms\n",
+            f / seconds, seconds * 1000.0 / f, worst_ms, (cpu_ns - cpu_start) / 1e6 / f, s->draw_ns / 1e6 / f,
+            s->draws / f, s->dispatches / f, s->descriptor_sets / f, s->render_passes / f, s->barriers / f, s->transfers / f,
+            s->submits / f, s->fence_submits / f, s->upload_bytes / 1024.0 / f, (unsigned long long)s->pipelines_created,
+            s->pipeline_ns / 1e6, s->waits / f, s->wait_ns / 1e6 / f, s->ring_waits / f, s->ring_wait_ns / 1e6 / f,
+            (unsigned long long)s->vram_promotions, s->vram_bytes / 1048576.0, (unsigned long long)s->vram_demotions,
+            s->gpu_span_ns / 1e6 / f, s->gpu_pass_ns / 1e6 / f);
+    start = now;
+    cpu_start = cpu_ns;
+    frames = 0;
+    worst_ms = 0;
+    const uint64_t promotions = g_bgl_stats.vram_promotions, bytes = g_bgl_stats.vram_bytes,
+                   demotions = g_bgl_stats.vram_demotions;   /* running totals */
+    memset(&g_bgl_stats, 0, sizeof(g_bgl_stats));
+    g_bgl_stats.vram_promotions = promotions;
+    g_bgl_stats.vram_bytes = bytes;
+    g_bgl_stats.vram_demotions = demotions;
 }

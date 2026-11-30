@@ -142,13 +142,16 @@ typedef enum BeerKnownFolder {
     BEER_KNOWN_FOLDER_SAVED_GAMES,
     BEER_KNOWN_FOLDER_ROAMING_APPDATA,
     BEER_KNOWN_FOLDER_LOCAL_APPDATA,
-    BEER_KNOWN_FOLDER_PROGRAM_DATA
+    BEER_KNOWN_FOLDER_PROGRAM_DATA,
+    BEER_KNOWN_FOLDER_PUBLIC,
+    BEER_KNOWN_FOLDER_PUBLIC_DOCUMENTS
 } BeerKnownFolder;
 
 /* KNOWNFOLDERID values (knownfolders.h): Profile {5E6C858F-0E22-4760-9AFE-EA3317B67173}, Documents
  * {FDD39AD0-238F-46AF-ADB4-6C85480369C7}, SavedGames {4C5C32FF-BB9D-43B0-B5B4-2D72E54EAAA4}, RoamingAppData
  * {3EB685DB-65F9-4CF6-A03A-E3EF65729F3D}, LocalAppData {F1B32785-6FBA-4FCF-9D55-7B8E7F157091}, ProgramData
- * {62AB5D82-FDC1-4DC3-A9DD-070D1D495D97}. Four of these were wrong, so SHGetKnownFolderPath answered "not found"
+ * {62AB5D82-FDC1-4DC3-A9DD-070D1D495D97}, Public {DFDF76A2-C82A-4D63-906A-5644AC457385}, PublicDocuments
+ * {ED4824AF-DCE4-45A8-81E2-FC7965083634} (xgameruntime.dll uses its path without checking the result). Four of these were wrong, so SHGetKnownFolderPath answered "not found"
  * and Unreal Engine saved next to the executable instead of %LOCALAPPDATA% (Stellar Blade). */
 static inline BeerKnownFolder beer_classify_known_folder(const void *rfid)
 {
@@ -170,7 +173,13 @@ static inline BeerKnownFolder beer_classify_known_folder(const void *rfid)
     if (beer_guid_equal(rfid, saved_games)) return BEER_KNOWN_FOLDER_SAVED_GAMES;
     if (beer_guid_equal(rfid, roaming)) return BEER_KNOWN_FOLDER_ROAMING_APPDATA;
     if (beer_guid_equal(rfid, local)) return BEER_KNOWN_FOLDER_LOCAL_APPDATA;
+    static const uint8_t public_folder[16] =
+        {0xa2,0x76,0xdf,0xdf,0x2a,0xc8,0x63,0x4d,0x90,0x6a,0x56,0x44,0xac,0x45,0x73,0x85};
+    static const uint8_t public_documents[16] =
+        {0xaf,0x24,0x48,0xed,0xe4,0xdc,0xa8,0x45,0x81,0xe2,0xfc,0x79,0x65,0x08,0x36,0x34};
     if (beer_guid_equal(rfid, program_data)) return BEER_KNOWN_FOLDER_PROGRAM_DATA;
+    if (beer_guid_equal(rfid, public_folder)) return BEER_KNOWN_FOLDER_PUBLIC;
+    if (beer_guid_equal(rfid, public_documents)) return BEER_KNOWN_FOLDER_PUBLIC_DOCUMENTS;
     return BEER_KNOWN_FOLDER_UNKNOWN;
 }
 

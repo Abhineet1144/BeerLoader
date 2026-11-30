@@ -519,7 +519,17 @@ static uint64_t key_hash(const void *data, size_t size)
     return h;
 }
 
+static VkPipeline pipeline_create_inner(BglContext *ctx, BglProgram *p, const BglPipelineKey *key);
 static VkPipeline pipeline_create(BglContext *ctx, BglProgram *p, const BglPipelineKey *key)
+{
+    const uint64_t t0 = bgl_now_ns();
+    VkPipeline pipeline = pipeline_create_inner(ctx, p, key);
+    g_bgl_stats.pipelines_created++;
+    g_bgl_stats.pipeline_ns += bgl_now_ns() - t0;
+    return pipeline;
+}
+
+static VkPipeline pipeline_create_inner(BglContext *ctx, BglProgram *p, const BglPipelineKey *key)
 {
     BD12Device *dev = g_bgl.device;
     VkPipelineShaderStageCreateInfo stages[BGL_MAX_STAGES];
@@ -678,7 +688,15 @@ typedef struct {
     VkBufferView texel_views[64 * 4];
     uint32_t first[64];                       /* per binding: its first entry in infos / texel_views */
     VkDescriptorBufferInfo buffers[64];       /* storage buffers */
+    BglRes *writes[64];                       /* storage buffers and images the operation may write */
+    uint32_t write_count;
 } BglDescriptors;
+
+/* After the operation's barrier decision: its storage writes count as written in the current interval. */
+static void descriptors_wrote(BglContext *ctx, const BglDescriptors *d)
+{
+    for (uint32_t i = 0; i < d->write_count; ++i) bgl_wrote(ctx, d->writes[i]);
+}
 
 /* A 1x1 RGBA8 storage image for image uniforms whose unit has nothing bound. */
 static VkImageView dummy_storage_view(BglContext *ctx)
@@ -704,6 +722,12 @@ static VkImageView dummy_storage_view(BglContext *ctx)
 static int descriptors_resolve(BglContext *ctx, BglProgram *p, BglDescriptors *d)
 {
     uint32_t count = 0;
+    d->write_count = 0;
+    /* Uniform blocks: buffers that copies may have written. */
+    for (uint32_t k = 0; k < p->block_count; ++k) {
+        BglBuffer *ubo = ctx->ubo[p->blocks[k].point].buffer;
+        if (ubo) bgl_check(ctx, ubo->storage);
+    }
     for (uint32_t b = 0; b < p->binding_count; ++b) {
         d->first[b] = count;
         if (p->bindings[b].kind == BGL_BIND_SSBO) {
@@ -716,6 +740,8 @@ static int descriptors_resolve(BglContext *ctx, BglProgram *p, BglDescriptors *d
                 info->range = ctx->ssbo[block->point].size > 0 ? (VkDeviceSize)ctx->ssbo[block->point].size
                                                                 : VK_WHOLE_SIZE;
                 bgl_ref(ctx, buffer->storage);
+                bgl_check(ctx, buffer->storage);
+                if (d->write_count < 64) d->writes[d->write_count++] = buffer->storage;
             } else {
                 static int warned;
                 if (warned++ < 8)
@@ -745,6 +771,8 @@ static int descriptors_resolve(BglContext *ctx, BglProgram *p, BglDescriptors *d
                 if (view) {
                     bgl_image_init(ctx, texture->image);
                     bgl_ref(ctx, texture->image);
+                    bgl_check(ctx, texture->image);
+                    if (d->write_count < 64) d->writes[d->write_count++] = texture->image;
                     info->imageView = view;
                 } else {
                     static int warned;
@@ -758,6 +786,7 @@ static int descriptors_resolve(BglContext *ctx, BglProgram *p, BglDescriptors *d
             }
             BglTexture *texture = unit >= 0 && unit < BGL_MAX_UNITS ? ctx->units[unit][sampler_slot(u->type)] : NULL;
             if (u->texel_buffer) {
+                if (texture && texture->texel_buffer) bgl_check(ctx, texture->texel_buffer->storage);
                 VkBufferView view = bgl_texture_buffer_view(ctx, texture);
                 if (!view) {
                     view = bd12_buffer_view(g_bgl.dummy_buffer->buffer, VK_FORMAT_R32G32B32A32_SFLOAT, 0, 65536, 0);
@@ -772,6 +801,7 @@ static int descriptors_resolve(BglContext *ctx, BglProgram *p, BglDescriptors *d
             if (view) {
                 bgl_image_init(ctx, texture->image);
                 bgl_ref(ctx, texture->image);
+                bgl_check(ctx, texture->image);
                 info->imageView = view;
                 const BglSamplerState *state = ctx->samplers[unit] ? &ctx->samplers[unit]->state : &texture->sampler;
                 info->sampler = bgl_sampler_for(ctx, state, texture);
@@ -796,8 +826,7 @@ static int descriptors_write(BglContext *ctx, BglProgram *p, BglDescriptors *d, 
 {
     if (!p->binding_count) return 1;
     BD12Device *dev = g_bgl.device;
-    VkDescriptorSet set = bgl_descriptor_set(ctx, p->set_layout);
-    if (!set) return 0;
+    VkDescriptorSet set = VK_NULL_HANDLE;
     VkDescriptorBufferInfo defaults[BGL_MAX_STAGES], buffers[64];
     bgl_program_upload_defaults(ctx, p, defaults);
     VkWriteDescriptorSet writes[64];
@@ -853,7 +882,30 @@ static int descriptors_write(BglContext *ctx, BglProgram *p, BglDescriptors *d, 
         }
         ++write_count;
     }
-    dev->vk.UpdateDescriptorSets(dev->device, write_count, writes, 0, NULL);
+    /* Identical contents to this program's last set in this command list: bind that set again instead of
+     * allocating and writing a new one (most consecutive draws of a program change no binding). */
+    uint64_t hash = 1469598103934665603ull;
+#define HASH_BYTES(ptr, len) do { const uint8_t *hb = (const uint8_t *)(ptr); \
+        for (size_t hi = 0; hi < (size_t)(len); ++hi) { hash ^= hb[hi]; hash *= 1099511628211ull; } } while (0)
+    for (uint32_t i = 0; i < write_count; ++i) {
+        const VkWriteDescriptorSet *w = &writes[i];
+        HASH_BYTES(&w->dstBinding, sizeof(w->dstBinding));
+        if (w->pBufferInfo) HASH_BYTES(w->pBufferInfo, sizeof(*w->pBufferInfo) * w->descriptorCount);
+        if (w->pImageInfo) HASH_BYTES(w->pImageInfo, sizeof(*w->pImageInfo) * w->descriptorCount);
+        if (w->pTexelBufferView) HASH_BYTES(w->pTexelBufferView, sizeof(*w->pTexelBufferView) * w->descriptorCount);
+    }
+#undef HASH_BYTES
+    if (p->set && p->set_stamp == ctx->stamp && p->set_hash == hash) {
+        set = p->set;
+    } else {
+        set = bgl_descriptor_set(ctx, p->set_layout);
+        if (!set) return 0;
+        for (uint32_t i = 0; i < write_count; ++i) writes[i].dstSet = set;
+        dev->vk.UpdateDescriptorSets(dev->device, write_count, writes, 0, NULL);
+        p->set = set;
+        p->set_stamp = ctx->stamp;
+        p->set_hash = hash;
+    }
     dev->vk.CmdBindDescriptorSets(ctx->cmd->command_buffer, bind_point, p->layout, 0, 1, &set, 0, NULL);
     return 1;
 }
@@ -887,7 +939,15 @@ static int draw_prepare(BglContext *ctx, GLenum mode, int indexed)
     if (!bgl_cmd(ctx)) SKIP("command list");
     BglDescriptors desc;
     if (!descriptors_resolve(ctx, p, &desc)) SKIP("descriptor resources");
+    for (uint32_t i = 0; i < p->input_count; ++i) {   /* vertex buffers that copies may have written */
+        const BglAttrib *a = &ctx->vao->attribs[p->inputs[i].location];
+        if (a->enabled && a->buffer) bgl_check(ctx, a->buffer->storage);
+    }
+    /* Something this draw reads was written since the last barrier, inside an open pass: end it so the next begin
+     * barriers first. */
+    if (ctx->rendering && ctx->hazard) bgl_end_rendering(ctx);
     if (!bgl_begin_rendering(ctx)) SKIP("render pass (framebuffer)");
+    descriptors_wrote(ctx, &desc);
     const BglTarget *target = &ctx->target;
     if (ctx->draw_fbo && bgl_trace_texture(ctx->draw_fbo->color[0].texture)) {
         static int traced;
@@ -903,7 +963,7 @@ static int draw_prepare(BglContext *ctx, GLenum mode, int indexed)
             for (uint32_t k = 0; k < p->block_count; ++k) {
                 const BglBlock *block = &p->blocks[k];
                 BglBuffer *ubo = ctx->ubo[block->point].buffer;
-                if (!ubo || !ubo->storage) continue;
+                if (!ubo || !ubo->storage || !ubo->storage->buffer->cpu) continue;
                 const float *f = (const float *)((const uint8_t *)ubo->storage->buffer->cpu + ctx->ubo[block->point].offset);
                 fprintf(stderr, "[GLTRACE]   block %s point %u buffer %u offset %lld size %lld busy %d: m0 %.4f %.4f %.4f %.4f "
                                 "pad %.5f %.5f mip %d\n", block->name, block->point, ubo->name,
@@ -1032,7 +1092,10 @@ static int draw_prepare(BglContext *ctx, GLenum mode, int indexed)
 static void draw_arrays(BglContext *ctx, GLenum mode, GLint first, GLsizei count, GLsizei instances, GLuint base_instance)
 {
     if (count <= 0 || instances <= 0) return;
+    const uint64_t t0 = g_bgl_stats_on > 0 ? bgl_now_ns() : 0;
+    g_bgl_stats.draws++;
     if (!draw_prepare(ctx, mode, 0)) return;
+    if (t0) g_bgl_stats.draw_ns += bgl_now_ns() - t0;
     g_bgl.device->vk.CmdDraw(ctx->cmd->command_buffer, (uint32_t)count, (uint32_t)instances, (uint32_t)first, base_instance);
     if (g_bgl_dbg_pixel) bgl_debug_pixel_after(ctx, mode, count);
 }
@@ -1054,7 +1117,8 @@ static int bind_indices(BglContext *ctx, GLsizei count, GLenum type, const void 
         if (size != 1) {
             const VkDeviceSize offset = (VkDeviceSize)(uintptr_t)indices;
             if (offset % size) {   /* unaligned offset: copy through the upload ring */
-                source = (const uint8_t *)elements->storage->buffer->cpu + offset;
+                source = bgl_buffer_cpu(ctx, elements);
+                if (source) source += offset;
             } else {
                 g_bgl.device->vk.CmdBindIndexBuffer(ctx->cmd->command_buffer, elements->storage->buffer->buffer, 0, vk_type);
                 bgl_ref(ctx, elements->storage);
@@ -1062,7 +1126,8 @@ static int bind_indices(BglContext *ctx, GLsizei count, GLenum type, const void 
                 return 1;
             }
         } else {
-            source = (const uint8_t *)elements->storage->buffer->cpu + (uintptr_t)indices;
+            source = bgl_buffer_cpu(ctx, elements);
+            if (source) source += (uintptr_t)indices;
         }
     } else {
         source = indices;   /* client-side indices (compatibility) */
@@ -1085,9 +1150,13 @@ static void draw_elements(BglContext *ctx, GLenum mode, GLsizei count, GLenum ty
 {
     if (count <= 0 || instances <= 0) return;
     if (g_bgl_dbg_checkidx && ctx->blend[0].blend) bgl_debug_check_draw(ctx, count, type, indices, base_vertex);
+    if (ctx->vao->elements) bgl_check(ctx, ctx->vao->elements->storage);
+    const uint64_t t0 = g_bgl_stats_on > 0 ? bgl_now_ns() : 0;
+    g_bgl_stats.draws++;
     if (!draw_prepare(ctx, mode, 1)) return;
     uint32_t first = 0;
     if (!bind_indices(ctx, count, type, indices, &first)) { draw_skip("index binding", ctx->program); return; }
+    if (t0) g_bgl_stats.draw_ns += bgl_now_ns() - t0;
     g_bgl.device->vk.CmdDrawIndexed(ctx->cmd->command_buffer, (uint32_t)count, (uint32_t)instances, first, base_vertex,
                                     base_instance);
     if (g_bgl_dbg_pixel) bgl_debug_pixel_after(ctx, mode, count);
@@ -1124,17 +1193,50 @@ void BGL_MS bgl_glMultiDrawArrays(GLenum mode, const GLint *first, const GLsizei
     for (GLsizei i = 0; i < drawcount; ++i) draw_arrays(ctx, mode, first[i], count[i], 1, 0);
 }
 
+static int multi_draw_fast(BglContext *ctx, GLenum mode, const GLsizei *count, GLenum type, const void *const *indices,
+                           GLsizei drawcount, const GLint *base_vertex);
 void BGL_MS bgl_glMultiDrawElements(GLenum mode, const GLsizei *count, GLenum type, const void *const *indices,
                                     GLsizei drawcount)
 {
     BGL_CTX(ctx);
+    if (drawcount > 1 && multi_draw_fast(ctx, mode, count, type, indices, drawcount, NULL)) return;
     for (GLsizei i = 0; i < drawcount; ++i) draw_elements(ctx, mode, count[i], type, indices[i], 1, 0, 0);
+}
+
+/* Multi-draws share every piece of state: one draw_prepare (pipeline, descriptors, uniforms, dynamic state) and one
+ * index-buffer bind, then a vkCmdDrawIndexed per sub-draw. Sodium submits its terrain this way (thousands of
+ * sub-draws per frame); preparing each like a separate draw was most of Beer's CPU time. Falls back to separate draws
+ * for client-side, byte or unaligned indices. */
+static int multi_draw_fast(BglContext *ctx, GLenum mode, const GLsizei *count, GLenum type, const void *const *indices,
+                           GLsizei drawcount, const GLint *base_vertex)
+{
+    const uint32_t size = type == GL_UNSIGNED_INT ? 4 : type == GL_UNSIGNED_SHORT ? 2 : 0;
+    BglBuffer *elements = ctx->vao->elements;
+    if (!size || !elements || g_bgl_dbg_checkidx || g_bgl_dbg_pixel) return 0;
+    for (GLsizei i = 0; i < drawcount; ++i) if ((uintptr_t)indices[i] % size) return 0;
+    if (!bgl_buffer_ensure(ctx, elements)) return 0;
+    bgl_check(ctx, elements->storage);
+    const uint64_t t0 = g_bgl_stats_on > 0 ? bgl_now_ns() : 0;
+    if (!draw_prepare(ctx, mode, 1)) return 1;
+    VkCommandBuffer cb = ctx->cmd->command_buffer;
+    g_bgl.device->vk.CmdBindIndexBuffer(cb, elements->storage->buffer->buffer, 0,
+                                        size == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+    bgl_ref(ctx, elements->storage);
+    for (GLsizei i = 0; i < drawcount; ++i) {
+        if (count[i] <= 0) continue;
+        g_bgl.device->vk.CmdDrawIndexed(cb, (uint32_t)count[i], 1, (uint32_t)((uintptr_t)indices[i] / size),
+                                        base_vertex ? base_vertex[i] : 0, 0);
+        g_bgl_stats.draws++;
+    }
+    if (t0) g_bgl_stats.draw_ns += bgl_now_ns() - t0;
+    return 1;
 }
 
 void BGL_MS bgl_glMultiDrawElementsBaseVertex(GLenum mode, const GLsizei *count, GLenum type, const void *const *indices,
                                               GLsizei drawcount, const GLint *base_vertex)
 {
     BGL_CTX(ctx);
+    if (drawcount > 1 && multi_draw_fast(ctx, mode, count, type, indices, drawcount, base_vertex)) return;
     for (GLsizei i = 0; i < drawcount; ++i) draw_elements(ctx, mode, count[i], type, indices[i], 1, base_vertex[i], 0);
 }
 
@@ -1149,10 +1251,10 @@ static int dispatch_prepare(BglContext *ctx)
     bgl_end_rendering(ctx);
     BglDescriptors desc;
     if (!descriptors_resolve(ctx, p, &desc)) return 0;
-    if (ctx->barrier_pending) bgl_barrier(ctx);   /* earlier draws, copies and dispatches are visible */
+    bgl_sync(ctx);                                /* barrier only when the dispatch touches fresh writes */
+    descriptors_wrote(ctx, &desc);
     g_bgl.device->vk.CmdBindPipeline(ctx->cmd->command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, p->compute_pipeline);
     if (!descriptors_write(ctx, p, &desc, VK_PIPELINE_BIND_POINT_COMPUTE)) return 0;
-    ctx->barrier_pending = 1;                     /* the dispatch's writes, for whatever comes next */
     return 1;
 }
 
@@ -1160,6 +1262,7 @@ void BGL_MS bgl_glDispatchCompute(GLuint x, GLuint y, GLuint z)
 {
     BGL_CTX(ctx);
     if (!x || !y || !z) return;
+    g_bgl_stats.dispatches++;
     if (!dispatch_prepare(ctx)) return;
     g_bgl.device->vk.CmdDispatch(ctx->cmd->command_buffer, x, y, z);
 }
@@ -1182,6 +1285,7 @@ void BGL_MS bgl_glMemoryBarrier(GLbitfield barriers)
     (void)barriers;
     if (ctx->rendering) bgl_end_rendering(ctx);
     ctx->barrier_pending = 1;
+    ctx->hazard = 1;   /* conservative: the next operation barriers */
 }
 
 void BGL_MS bgl_glMemoryBarrierByRegion(GLbitfield barriers) { bgl_glMemoryBarrier(barriers); }

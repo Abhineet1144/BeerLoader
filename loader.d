@@ -55,7 +55,8 @@ loader.o: loader.c platform/beer_env.h graphics/d3d11/d3d11_compat.h \
  platform/win32_missing_exports_table.inc platform/beer_extra_exports.inc \
  platform/win32_process_security.inc platform/wow32.inc \
  platform/wow32_win32.inc platform/wow32_math.h platform/wow32_crt.inc \
- platform/wow32_shelllink.inc platform/wow32_signatures.inc \
+ platform/wow32_shelllink.inc platform/wow32_dsound.inc \
+ platform/wow32_7zip.inc platform/wow32_signatures.inc \
  platform/wow32_dll.inc
 platform/beer_env.h:
 graphics/d3d11/d3d11_compat.h:
@@ -177,5 +178,7 @@ platform/wow32_win32.inc:
 platform/wow32_math.h:
 platform/wow32_crt.inc:
 platform/wow32_shelllink.inc:
+platform/wow32_dsound.inc:
+platform/wow32_7zip.inc:
 platform/wow32_signatures.inc:
 platform/wow32_dll.inc:

@@ -6,6 +6,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <unistd.h>
 
 /* DXR state objects on VK_KHR_ray_tracing_pipeline.
  *
@@ -69,8 +71,135 @@ const uint8_t *bd12_rt_intern_blob(const uint8_t *code, size_t size)
     return b ? b->data : NULL;
 }
 
+static __thread uint64_t g_rt_translate_ns, g_rt_create_ns;   /* this thread's build-time totals */
+
+/* Persistent ray tracing pipeline cache. NVIDIA's shader disk cache did not shorten repeat ray tracing pipeline builds
+ * (PBZ: ~0.85 s each on every launch), while games time them: PBZ's boot probe treats a creation over 500 ms as "not
+ * cached" and keeps ray tracing off. A VkPipelineCache of ray tracing pipelines only (never rotated) is loaded from
+ * BEER_CACHE_DIR/rtpipelines-<program>.bin and saved by a background thread when a build burst has been quiet for 3 s
+ * (games often leave through TerminateProcess, which skips exit handlers). The driver ignores data from another GPU
+ * or driver version. BEER_RT_PIPELINE_CACHE=0 disables it. */
+static VkPipelineCache g_rt_cache;
+static char g_rt_cache_path[600];
+/* Writer-preferring: with the default reader preference the saver never got the
+ * lock while build threads kept taking read locks. */
+static pthread_rwlock_t g_rt_cache_lock = PTHREAD_RWLOCK_WRITER_NONRECURSIVE_INITIALIZER_NP;
+static uint64_t g_rt_cache_new, g_rt_cache_last_ns;
+static BD12Device *g_rt_cache_device;
+static uint64_t bd12_rt_now_ns(void);
+static void *rt_cache_saver(void *unused)
+{
+    (void)unused;
+    for (;;) {
+        sleep(1);
+        BD12Device *device = g_rt_cache_device;
+        if (!device || !__atomic_load_n(&g_rt_cache_new, __ATOMIC_ACQUIRE)) continue;
+        static uint64_t last_save_ns;
+        const uint64_t now = bd12_rt_now_ns();
+        if (!last_save_ns) last_save_ns = now;
+        /* quiet for 3 s, or every 30 s during a long burst (a boot replay can compile for minutes) */
+        if (now - __atomic_load_n(&g_rt_cache_last_ns, __ATOMIC_ACQUIRE) < 3000000000ull &&
+            now - last_save_ns < 30000000000ull)
+            continue;
+        last_save_ns = now;
+        const uint64_t saving = __atomic_exchange_n(&g_rt_cache_new, 0, __ATOMIC_ACQ_REL);
+        const uint64_t t_lock = bd12_rt_now_ns();
+        pthread_rwlock_wrlock(&g_rt_cache_lock);
+        const uint64_t t_locked = bd12_rt_now_ns();
+        size_t size = 0;
+        void *blob = NULL;
+        const VkResult r1 = device->vk.GetPipelineCacheData(device->device, g_rt_cache, &size, NULL);
+        VkResult r2 = VK_SUCCESS;
+        if (r1 == VK_SUCCESS && size && (blob = malloc(size)) &&
+            (r2 = device->vk.GetPipelineCacheData(device->device, g_rt_cache, &size, blob)) != VK_SUCCESS) {
+            free(blob);
+            blob = NULL;
+        }
+        pthread_rwlock_unlock(&g_rt_cache_lock);
+        fprintf(stderr, "[BD12 RT] pipeline cache save: lock waited %.1f ms, data %zu bytes (%d/%d), copy took %.1f ms\n",
+                (t_locked - t_lock) / 1e6, size, (int)r1, (int)r2, (bd12_rt_now_ns() - t_locked) / 1e6);
+        if (!blob) continue;
+        char tmp[620];
+        snprintf(tmp, sizeof(tmp), "%s.tmp", g_rt_cache_path);
+        FILE *f = fopen(tmp, "wb");
+        int ok = 0;
+        if (f) { ok = fwrite(blob, 1, size, f) == size; ok = fclose(f) == 0 && ok; }
+        if (!ok) fprintf(stderr, "[BD12 RT] pipeline cache: cannot write %s: %s\n", tmp, strerror(errno));
+        if (ok && rename(tmp, g_rt_cache_path) == 0)
+            fprintf(stderr, "[BD12 RT] pipeline cache saved: %zu MB (%llu new pipelines)\n", size >> 20,
+                    (unsigned long long)saving);
+        else unlink(tmp);
+        free(blob);
+    }
+    return NULL;
+}
+static BD12Device *g_rt_cache_init_device;
+static void rt_cache_init_once(void)
+{
+    BD12Device *device = g_rt_cache_init_device;
+    if (getenv("BEER_RT_PIPELINE_CACHE") && !strcmp(getenv("BEER_RT_PIPELINE_CACHE"), "0")) return;
+    const char *root = getenv("BEER_CACHE_DIR"), *xdg = getenv("XDG_CACHE_HOME"), *home = getenv("HOME");
+    char dir[400];
+    if (root && *root) snprintf(dir, sizeof(dir), "%s", root);
+    else if (xdg && *xdg) snprintf(dir, sizeof(dir), "%s/beer", xdg);
+    else snprintf(dir, sizeof(dir), "%s/.cache/beer", home ? home : "/tmp");
+    char program[96] = "unknown";
+    const char *guest = getenv("BEER_GUEST_EXE");
+    if (guest && *guest) {
+        const char *base = guest;
+        for (const char *c = guest; *c; ++c) if (*c == '/' || *c == '\\') base = c + 1;
+        size_t k = 0;
+        for (; base[k] && k + 1 < sizeof(program); ++k) {
+            const char ch = base[k];
+            program[k] = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+                         ch == '-' || ch == '_' || ch == '.' ? ch : '_';
+        }
+        program[k] = 0;
+    }
+    snprintf(g_rt_cache_path, sizeof(g_rt_cache_path), "%s/rtpipelines-%s.bin", dir, program);
+    void *blob = NULL;
+    size_t blob_size = 0;
+    FILE *f = fopen(g_rt_cache_path, "rb");
+    if (f) {
+        fseek(f, 0, SEEK_END);
+        const long n = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        if (n > 0 && (blob = malloc((size_t)n)) && fread(blob, 1, (size_t)n, f) == (size_t)n) blob_size = (size_t)n;
+        else { free(blob); blob = NULL; }
+        fclose(f);
+    }
+    VkPipelineCacheCreateInfo info = { .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+                                       .initialDataSize = blob_size, .pInitialData = blob };
+    if (device->vk.CreatePipelineCache(device->device, &info, NULL, &g_rt_cache) != VK_SUCCESS) {
+        info.initialDataSize = 0; info.pInitialData = NULL;
+        if (device->vk.CreatePipelineCache(device->device, &info, NULL, &g_rt_cache) != VK_SUCCESS) g_rt_cache = VK_NULL_HANDLE;
+    }
+    free(blob);
+    if (!g_rt_cache) return;
+    fprintf(stderr, "[BD12 RT] pipeline cache %s: %zu MB loaded\n", g_rt_cache_path, blob_size >> 20);
+    g_rt_cache_device = device;
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, rt_cache_saver, NULL) == 0) pthread_detach(thread);
+}
+static void rt_cache_init(BD12Device *device)
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lock);
+    if (!g_rt_cache_init_device) g_rt_cache_init_device = device;
+    pthread_mutex_unlock(&lock);
+    pthread_once(&once, rt_cache_init_once);
+}
+static uint64_t bd12_rt_now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+static void sbt_prepare(BD12Device *device);
 BD12RtPipeline *bd12_rt_pipeline_create(BD12Device *device, const BD12RtDesc *desc)
 {
+    sbt_prepare(device);
     BD12RtPipeline *p = calloc(1, sizeof(*p));
     if (!p) return NULL;
     p->device = device;
@@ -84,7 +213,11 @@ void bd12_rt_pipeline_destroy(BD12RtPipeline *p)
     if (!p) return;
     BD12Device *device = p->device;
     if (p->built && p->ok) {
+        /* Not while the saver reads the pipeline cache out: on NVIDIA, destroying a pipeline that came from the cache
+         * during vkGetPipelineCacheData crashed inside the driver (PBZ released precache state objects meanwhile). */
+        pthread_rwlock_wrlock(&g_rt_cache_lock);
         device->vk.DestroyPipeline(device->device, p->base.pipeline, NULL);
+        pthread_rwlock_unlock(&g_rt_cache_lock);
         device->vk.DestroyPipelineLayout(device->device, p->base.layout, NULL);
         if (p->base.set_layout) device->vk.DestroyDescriptorSetLayout(device->device, p->base.set_layout, NULL);
     }
@@ -197,8 +330,22 @@ static int build(BD12RtPipeline *p)
         uint32_t count = 0;
         const BD12RtLibrary *lib = &d->libraries[l];
         LocalLookup lookup = { d, lib };
-        if (!beer_d3d12_dxil_translate_library(lib->code, lib->size, shared, translated, LIBRARY_ENTRIES, &count,
-                                               local_lookup, &lookup)) {
+        const uint64_t t_translate = bd12_rt_now_ns();
+        const int translated_ok = beer_d3d12_dxil_translate_library(lib->code, lib->size, shared, translated,
+                                                                    LIBRARY_ENTRIES, &count, local_lookup, &lookup);
+        __atomic_add_fetch(&g_rt_translate_ns, bd12_rt_now_ns() - t_translate, __ATOMIC_RELAXED);
+        if (translated_ok && getenv("BEER_DXR_DUMP")) {   /* BEER_DXR_DUMP=<dir>: the library and its SPIR-V by name */
+            char path[640];
+            for (uint32_t i = 0; i < count; ++i) {
+                snprintf(path, sizeof(path), "%s/%s.spv", getenv("BEER_DXR_DUMP"), translated[i].name);
+                FILE *f = fopen(path, "wb");
+                if (f) { fwrite(translated[i].spirv, 1, translated[i].spirv_size, f); fclose(f); }
+                snprintf(path, sizeof(path), "%s/%s.dxil", getenv("BEER_DXR_DUMP"), translated[i].name);
+                f = fopen(path, "wb");
+                if (f) { fwrite(lib->code, 1, lib->size, f); fclose(f); }
+            }
+        }
+        if (!translated_ok) {
             fprintf(stderr, "[BD12 RT] DXIL library %u could not be translated\n", l);
             goto done;
         }
@@ -208,6 +355,13 @@ static int build(BD12RtPipeline *p)
             for (uint32_t e = 0; e < lib->export_count && !export_name; ++e) {
                 const char *from = lib->exports[e].rename_from[0] ? lib->exports[e].rename_from : lib->exports[e].name;
                 if (!strcmp(from, translated[i].name)) export_name = lib->exports[e].name;
+            }
+            if (export_name && getenv("BEER_DXR_DUMP")) {
+                char path[640];
+                snprintf(path, sizeof(path), "%s/%s.spv", getenv("BEER_DXR_DUMP"), export_name);
+                FILE *f = fopen(path, "wb");
+                if (f) { fwrite(translated[i].spirv, 1, translated[i].spirv_size, f); fclose(f); }
+                fprintf(stderr, "[DXR] export %s = %s\n", export_name, translated[i].name);
             }
             if (!export_name || find_shader(shaders, shader_count, export_name) >= 0) { free(translated[i].spirv); continue; }
             if (shader_count == shader_capacity) {
@@ -346,7 +500,17 @@ static int build(BD12RtPipeline *p)
             .maxPipelineRayRecursionDepth = d->max_recursion ? (d->max_recursion < device->rt_max_recursion ? d->max_recursion : device->rt_max_recursion) : 1,
             .layout = layout
         };
-        const VkResult r = device->vk_rt.CreateRayTracingPipelinesKHR(device->device, VK_NULL_HANDLE, VK_NULL_HANDLE, 1, &info, NULL, &pipeline);
+        const uint64_t t_create = bd12_rt_now_ns();
+        rt_cache_init(device);
+        pthread_rwlock_rdlock(&g_rt_cache_lock);
+        const VkResult r = device->vk_rt.CreateRayTracingPipelinesKHR(device->device, VK_NULL_HANDLE, g_rt_cache, 1, &info,
+                                                                      NULL, &pipeline);
+        pthread_rwlock_unlock(&g_rt_cache_lock);
+        if (r == VK_SUCCESS && g_rt_cache) {
+            __atomic_add_fetch(&g_rt_cache_new, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_rt_cache_last_ns, bd12_rt_now_ns(), __ATOMIC_RELEASE);
+        }
+        __atomic_add_fetch(&g_rt_create_ns, bd12_rt_now_ns() - t_create, __ATOMIC_RELAXED);
         if (r != VK_SUCCESS) { fprintf(stderr, "[BD12 RT] vkCreateRayTracingPipelinesKHR failed: %d\n", (int)r); goto done; }
     }
     p->handle_size = device->rt_handle_size;
@@ -398,15 +562,129 @@ done:
 static BD12RtPipeline *g_rt_built[512];
 static uint32_t g_rt_built_count;
 
+/* BEER_DXR_SBT_CHECK=1 (diagnostic): the first records of the raygen, miss and hit tables of the first dispatches are
+ * copied (on the GPU, before the trace) to a readback buffer; a thread names the pipeline and group each identifier
+ * belongs to, so a dispatch whose table holds another pipeline's identifiers shows up even when the trace hangs. */
+static pthread_mutex_t g_sbt_lock = PTHREAD_MUTEX_INITIALIZER;
+static BD12RtPipeline **g_all;
+static uint32_t g_all_count, g_all_capacity;
+#define SBT_SLOTS 16u
+static BD12Buffer *g_sbt_rb;
+static struct { BD12RtPipeline *bound; uint32_t dims[3]; int used, reported; uint64_t when_ns; } g_sbt_meta[SBT_SLOTS];
+static const char *sbt_name(const uint8_t *id, BD12RtPipeline *bound, char *out, size_t size)
+{
+    int zero = 1;
+    for (int k = 0; k < 32; ++k) zero &= !id[k];
+    if (zero) { snprintf(out, size, "zero"); return out; }
+    snprintf(out, size, "UNKNOWN %02x%02x%02x%02x", id[0], id[1], id[2], id[3]);
+    pthread_mutex_lock(&g_sbt_lock);
+    for (uint32_t i = 0; i < g_all_count; ++i) {
+        BD12RtPipeline *q = g_all[i];
+        if (!q || !q->handles) continue;
+        for (uint32_t g = 0; g < q->group_count; ++g)
+            if (!memcmp(q->handles + (size_t)g * q->handle_size, id, 32)) {
+                snprintf(out, size, "%s of %s%p", q->group_names[g], q == bound ? "the bound pipeline " : "OTHER pipeline ",
+                         (void *)q);
+                pthread_mutex_unlock(&g_sbt_lock);
+                return out;
+            }
+    }
+    pthread_mutex_unlock(&g_sbt_lock);
+    return out;
+}
+static void *sbt_poll(void *unused)
+{
+    (void)unused;
+    fprintf(stderr, "[DXR SBT] reporter running\n");
+    for (int round = 0; round < 3000; ++round) {
+        usleep(100000);
+        if (round == 50) fprintf(stderr, "[DXR SBT] reporter heartbeat (used %d %d)\n", g_sbt_meta[0].used, g_sbt_meta[1].used);
+        for (uint32_t k = 0; k < SBT_SLOTS; ++k) {
+            if (!g_sbt_meta[k].used || g_sbt_meta[k].reported) continue;
+            const uint8_t *rec = (const uint8_t *)g_sbt_rb->cpu + k * 96;
+            int any = 0;
+            for (int b = 0; b < 96; ++b) any |= rec[b];
+            if (!any && bd12_rt_now_ns() - g_sbt_meta[k].when_ns < 3000000000ull) continue;   /* not executed yet */
+            g_sbt_meta[k].reported = 1;
+            char a[200], b[200], c[200];
+            fprintf(stderr, "[DXR SBT] dispatch %u (%ux%ux%u, pipeline %p): raygen=%s miss=%s hit=%s\n", k + 1,
+                    g_sbt_meta[k].dims[0], g_sbt_meta[k].dims[1], g_sbt_meta[k].dims[2], (void *)g_sbt_meta[k].bound,
+                    sbt_name(rec, g_sbt_meta[k].bound, a, sizeof(a)), sbt_name(rec + 32, g_sbt_meta[k].bound, b, sizeof(b)),
+                    sbt_name(rec + 64, g_sbt_meta[k].bound, c, sizeof(c)));
+        }
+    }
+    return NULL;
+}
+static void sbt_capture(BD12CmdList *list, BD12RtPipeline *p, const uint64_t *v, const uint32_t *dims)
+{
+    static unsigned next;
+    if (!getenv("BEER_DXR_SBT_CHECK") || next >= SBT_SLOTS) return;
+    fprintf(stderr, "[DXR SBT] capture %u (readback %p cpu %p)\n", next + 1, (void *)g_sbt_rb, g_sbt_rb ? g_sbt_rb->cpu : NULL);
+    BD12Device *device = list->device;
+    if (!g_sbt_rb || !g_sbt_rb->cpu) { next = SBT_SLOTS; return; }   /* made at state object creation (sbt_prepare) */
+    const unsigned k = next++;
+    g_sbt_meta[k].bound = p;
+    memcpy(g_sbt_meta[k].dims, dims, sizeof(g_sbt_meta[k].dims));
+    g_sbt_meta[k].when_ns = bd12_rt_now_ns();
+    g_sbt_meta[k].used = 1;
+    const uint64_t vas[3] = { v[0], v[2], v[5] };
+    bd12_cmd_global_barrier(list);
+    for (int t = 0; t < 3; ++t) {
+        VkDeviceSize offset = 0;
+        BD12Buffer *src = vas[t] ? bd12_va_resolve(device, vas[t], &offset) : NULL;
+        if (src && offset + 32 <= src->size) bd12_cmd_copy_buffer(list, g_sbt_rb, k * 96 + t * 32, src, offset, 32);
+        else fprintf(stderr, "[DXR SBT] dispatch %u table %d at 0x%llx: %s\n", k + 1, t, (unsigned long long)vas[t],
+                     src ? "past its buffer" : "no buffer");
+    }
+    bd12_cmd_global_barrier(list);
+}
+
+/* Creating the readback buffer while a command list records deadlocked the game; it is made with the first state
+ * object instead. */
+static void sbt_prepare(BD12Device *device)
+{
+    static int done;
+    if (done || !getenv("BEER_DXR_SBT_CHECK")) return;
+    done = 1;
+    fprintf(stderr, "[DXR SBT] preparing readback buffer\n");
+    g_sbt_rb = bd12_buffer_create_committed(device, BD12_HEAP_UPLOAD, 65536);   /* host-coherent */
+    if (!g_sbt_rb || !g_sbt_rb->cpu) { fprintf(stderr, "[DXR SBT] readback buffer unavailable\n"); return; }
+    memset(g_sbt_rb->cpu, 0, SBT_SLOTS * 96);
+    pthread_t thread;
+    const int created = pthread_create(&thread, NULL, sbt_poll, NULL);
+    if (created == 0) pthread_detach(thread);
+    else fprintf(stderr, "[DXR SBT] reporter thread: %s\n", strerror(created));
+}
+
 static int ensure_built(BD12RtPipeline *p)
 {
     pthread_mutex_lock(&p->lock);
     if (!p->built) {
         p->built = 1;
+        const uint64_t t0 = bd12_rt_now_ns(), tr0 = g_rt_translate_ns, cr0 = g_rt_create_ns;
         p->ok = build(p);
+        {   /* first builds and every slow one: games time ray tracing PSO creation (PBZ's boot probe: 500 ms) */
+            const uint64_t total = bd12_rt_now_ns() - t0;
+            static unsigned logged;
+            if (logged < 30 || total > 400000000ull) {
+                ++logged;
+                fprintf(stderr, "[BD12 RT] pipeline %p built in %.1f ms (translate %.1f ms, vkCreate %.1f ms)%s\n", (void *)p,
+                        total / 1e6, (g_rt_translate_ns - tr0) / 1e6, (g_rt_create_ns - cr0) / 1e6, p->ok ? "" : " FAILED");
+            }
+        }
         if (p->ok) {
             const uint32_t at = __atomic_fetch_add(&g_rt_built_count, 1, __ATOMIC_RELAXED);
             if (at < 512) __atomic_store_n(&g_rt_built[at], p, __ATOMIC_RELEASE);
+            if (getenv("BEER_DXR_SBT_CHECK")) {   /* every pipeline, for the shader-table check */
+                pthread_mutex_lock(&g_sbt_lock);
+                if (g_all_count == g_all_capacity) {
+                    const uint32_t capacity = g_all_capacity ? g_all_capacity * 2 : 1024;
+                    BD12RtPipeline **grown = realloc(g_all, capacity * sizeof(*grown));
+                    if (grown) { g_all = grown; g_all_capacity = capacity; }
+                }
+                if (g_all_count < g_all_capacity) g_all[g_all_count++] = p;
+                pthread_mutex_unlock(&g_sbt_lock);
+            }
         }
     }
     const int ok = p->ok;
@@ -438,6 +716,24 @@ int bd12_cmd_dispatch_rays(BD12CmdList *list, BD12RtPipeline *p, const uint8_t *
     if (!p || !desc || !ensure_built(p)) return 0;
     { static unsigned shown; if (shown < 40 && getenv("BEER_DXR_PROBE")) { ++shown; fprintf(stderr, "[DXR] dispatch %ux%ux%u with pipeline %p\n", *(const uint32_t *)(desc + 88), *(const uint32_t *)(desc + 92), *(const uint32_t *)(desc + 96), (void *)p); } }
     { static void *last; if (last != (void *)p && getenv("BEER_DXR_PROBE")) { last = p; fprintf(stderr, "[DXR] dispatching pipeline %p (%u bindings, %u bindless words)\n", (void *)p, p->base.binding_count, p->base.bindless_words); } }
+    {   /* BEER_DXR_NAMES=1: the shader groups of the pipeline behind each of the first dispatches */
+        static int names = -1;
+        static unsigned shown;
+        if (names < 0) names = getenv("BEER_DXR_NAMES") != NULL;
+        if (names && shown < 12) {
+            ++shown;
+            fprintf(stderr, "[DXR] dispatch %u: %ux%ux%u pipeline %p groups:", shown, *(const uint32_t *)(desc + 88),
+                    *(const uint32_t *)(desc + 92), *(const uint32_t *)(desc + 96), (void *)p);
+            for (uint32_t g = 0; g < p->group_count && g < 8; ++g) fprintf(stderr, " %s", p->group_names[g]);
+            fprintf(stderr, " (miss stride %llu, hit stride %llu)\n", (unsigned long long)((const uint64_t *)desc)[3],
+                    (unsigned long long)((const uint64_t *)desc)[6]);
+        }
+    }
+    {   /* BEER_DXR_SKIP=<substring> (diagnostic): dispatches whose pipeline has a matching shader group are dropped */
+        const char *skip = getenv("BEER_DXR_SKIP");
+        for (uint32_t g = 0; skip && *skip && g < p->group_count; ++g)
+            if (strstr(p->group_names[g], skip)) return 1;
+    }
     bd12_canary_check("RT pipeline build");
     BD12Device *device = list->device;
     BD12ComputePipeline *pso = &p->base;
@@ -494,6 +790,7 @@ int bd12_cmd_dispatch_rays(BD12CmdList *list, BD12RtPipeline *p, const uint8_t *
             }
         }
     }
+    sbt_capture(list, p, v, dims);
     VkStridedDeviceAddressRegionKHR raygen = { v[0], v[1], v[1] };
     VkStridedDeviceAddressRegionKHR miss = { v[2], v[4], v[3] };
     VkStridedDeviceAddressRegionKHR hit = { v[5], v[7], v[6] };

@@ -1,5 +1,83 @@
 # Beer Loader — Active Development Context
 
+## FH6 startup (2026-11-29) — OPEN, supersedes the older OnlineFix error
+
+- Latest (session 2): hang is in the game's own task scheduler, not BD12/GPU. Main thread (lane 0) waits for the Render Thread (lane 1) startup semaphore; the Render Thread waits in a Sleep(1) loop (rva 0x30a56b0) on a task whose state byte +0x34 is 0 (never started). Scheduler lanes 2, 3, 4, 9 have no registered thread. Disproven: version-resource query, semaphore lost wake/overflow, NVAPI, DeleteTimerQueue stub, tid mismatch. Fixed along the way: ReleaseSemaphore now returns ERROR_TOO_MANY_POSTS (298) on overflow. Diagnostics: BEER_STACKS_RAW_RET, BEER_DUMP_GUEST_PTR/ABS, BEER_SEM_TRACE (see /memories/repo/beer-live-runs.md for the run recipe). Next: find why lanes 2/3/4/9 are never created (core count / affinity / CPU-set API results) and identify the stuck task.
+
+- The current install's process attaches and both executable TLS callbacks complete. FH6 creates a real D3D12 device on Vulkan and connects to XWayland. It still exits before creating a game swapchain or presenting a frame.
+- The original write AV was a syscall-dispatch bug: after the first `SIGILL`, host signal logging opened the selector and the guest's `NtProtectVirtualMemory` ran as Linux `chdir`. Re-arming interception on signal return restored the real protection request. Capturing the floating-point state in the exception context then fixed an invalid MXCSR restore on `NtContinue`. No game bytes or requested page protections were overridden. Logs: `/tmp/beer-fh6-strace.IBFRMD.log`, `/tmp/beer-fh6-gate-retest.D7hi95.log`.
+- Implemented real file basic metadata, CPU-set information, `CreateFile2`, executable ordinal imports (including `d3d12.dll` ordinal 101), ARP-cache lookup, volume enumeration, `GetComputerNameExW`, `GetProductInfo`, registry-backed `GetCurrentHwProfileW`, and `NtQueryPerformanceCounter`. With no guest hardware profile configured, its API reports the missing registry data rather than inventing a GUID. The native counter succeeds live but does not fix the latest crash.
+- The null SIMD store at `0x145322d68` disappeared after implementing `MEM_WRITE_WATCH` with Linux asynchronous userfaultfd write protection and pagemap scanning. FH6's previously rejected allocation and its subsequent `NtResetWriteWatch` now succeed. Log: `/tmp/beer-fh6-watch-seh.iojYbs.log`.
+- `EnumDisplayMonitors` now runs callbacks on the guest stack, so callback exceptions reach the guest dispatcher. Typed object directories, shared native/Win32 named mutexes, anonymous native semaphores, native single-object waits, `ImageNtHeader`, and `RtlGetCurrentDirectory_U` moved startup past the subsequent native API failures. Named mutexes remain process-local.
+- A high-CPU startup loop repeatedly got `STATUS_INVALID_INFO_CLASS` from `NtQuerySystemInformation(SystemProcessInformation)`. Class 5 now builds linked Win64 records from Beer's guest process registry and reports the current process's live guest thread IDs. Cross-process thread details and untracked accounting fields are not available. The live trace shows successful queries and no repeat of the spin. Anonymous `NtCreateEvent` with `OBJ_EXCLUSIVE` now succeeds too: there is no name to reserve. Log: `/tmp/beer-fh6-post-events.can9F9.log`.
+- FH6 now exits with a null guest instruction/stack pointer before swapchain creation. `NtOpenThread` and `NtCreateThreadEx` with flags `0x44` still fail in the trace; their relationship to the null context has not been established. No game-specific code, binary patches, or forced-success paths were added.
+- **2026-11-29 (later): the game now creates its window and gets into asset loading.** Fixed, in order:
+  1. `NtCreateThreadEx` rejected flags `0x44` (HIDE_FROM_DEBUGGER|BYPASS_PROCESS_FREEZE) and the PS_ATTRIBUTE_CLIENT_ID list → protector threads never started → null RIP/RSP. Now accepts flags 1/2/4/0x40 (SKIP_THREAD_ATTACH honoured via `WinThread.skip_thread_attach`), stack sizes, and fills CLIENT_ID; other flags/attributes still fail explicitly. `NtOpenThread` (CLIENT_ID → OpenThread handle) added.
+  2. PEB-walk resolver (FNV-1a hash `0x5baf20486d6dc273`) wanted `user32!GetShellWindow`; missing → tail-jump to 0. Added; returns NULL (no shell process).
+  3. Hooked-KiUserExceptionDispatcher delivery refused faults on the host-call stack (guest callbacks run there), so the protector's decrypt-on-SIGILL never ran for a callback during `sl.interposer.dll` load. Now delivered on that stack too.
+  4. Raw `NtWaitForMultipleObjects` was unimplemented (watchdog spin). Added over `WaitForMultipleObjectsEx`.
+  5. `NtQueryVirtualMemory(MemoryMappedFilenameInformation)` failed for built-in modules (ntdll at 0xfef50000...) that the protector finds in PEB->Ldr; now falls back to the loader entry's FullDllName.
+  6. xgameruntime.dll (OnlineFix shim; real one is `xgameruntime.rne`) calls `SHGetKnownFolderPath(FOLDERID_PublicDocuments)` and `wcslen`s the result unchecked → added Public / PublicDocuments (and CSIDL_COMMON_DOCUMENTS), created on demand.
+  7. `SteamAPI_Init` failed on missing `STEAMHTMLSURFACE_INTERFACE_VERSION_005` → game `TerminateProcess(self,-1)`. HTML surface now served by the offline object. (Self-TerminateProcess now logs its caller.)
+  8. `FindNextFileA` on a handle opened by `FindFirstFileW` wrote WIN32_FIND_DATAW (592 B) into the 320-byte A buffer (wide flag was per handle) → stack smash of a std::list. A/W now chosen per call.
+- **2026-11-29 (night): asset-loading corruption FIXED.** Root cause: `InitializeCriticalSection*` left `DebugInfo` NULL. FH6's allocator (`0x1429ae810`) enters a bucket's CRITICAL_SECTION only when `DebugInfo != NULL`, so every allocation ran unlocked and workers were handed the same blocks (vtables/map roots overwritten with path text, archive-index lookups returning NULL). Windows 8+ stores `(PVOID)-1`; Beer now does too (64-bit and wow32). Also fixed on the way: async-read completion read `hEvent` after publishing `Internal` (now captured at submit); re-Initialize of a section at a reused address now resets the backend; ThreadBasicInformation now reports other threads' TEB; raw `NtSuspendThread`/`NtResumeThread` added (missing ones made the protector watchdog jump to 0); `D3D12CreateDevice` now returns any device IID that QueryInterface serves. Ruled out by experiment: async I/O (BEER_SYNC_FILE_IO=1), SRW fast path (BEER_FAST_SYNC=0), VirtualAlloc overlap, bcrypt.
+- **2026-12-01: past device creation → swapchain + first Enhanced Barrier; now a silent SIGSEGV kill.**
+  Fixed, in order: (1) **event handles were odd** (`0x60000000 + slot`): Windows handles are multiples of 4 and
+  `OVERLAPPED.hEvent | 1` is a tag, so async ReadFile completions signalled the neighbouring event → FH6's archive
+  streaming waited forever after queue creation (`BEER_SYNC_FILE_IO=1` hid it). Now `0x60000000 + 4*slot`
+  (`event_handle_for_id` / `event_index_of_handle`). (2) `Windows.Gaming.Input` Gamepad/RacingWheel/ArcadeStick/
+  FlightStick/RawGameController statics (no controllers; empty IVectorView/IIterable/IIterator, pinterface IIDs verified
+  against Wine) — C++/WinRT threw on CLASSNOTREG. (3) `CoCreateInstanceEx` (was a generic stub: S_OK, NULL pItf). (4) WIC
+  `CreateStream` / IWICStream (memory/file) / `CreateDecoderFromStream` (BMP only; FH6 passes a 1-byte buffer → no codec,
+  as Windows). (5) `Windows.Media.SpeechSynthesis.SpeechSynthesizer` statics (IInstalledVoicesStatic: one en-US voice;
+  no synthesizer instance). (6) `NetworkListManager` (connectivity from the host default route). (7)
+  `CallNtPowerInformation` ProcessorInformation (was S_OK stub). Diagnostics: `BEER_ASYNC_LOG`, `BEER_SIGNAL_DEPTH_LOG`,
+  `BEER_FAULT_DUMP_RIP=av` now also logs first SIGSEGVs in on_crash and works without BEER_EXCEPTION_DIAGNOSTICS,
+  `BEER_CXX_THROW_TRACE` prints ThrowInfo + image return addresses, WMI NotImpl names the object, CLASSNOTREG logs the IID.
+- **2026-12-01 (later): silent kill FIXED — guest SYSCALLs ran as Linux system calls.** Kernel log showed
+  `bad frame in rt_sigreturn` from RIP 0xfef611f4 = fake-ntdll NtClose stub: Windows service 0xF executed natively as
+  Linux rt_sigreturn. Guest code ran with the SUD selector off because (a) the SIGSYS handler's host-code branch
+  re-ran host calls natively and left the selector off, and above all (b) handlers that block guest calls just before
+  returning (beer_prepare_direct_guest_resume) trap on their own rt_sigreturn, which was re-run natively — every guest
+  exception return resumed the guest unprotected. Fixes (platform/win32_syscall.c): host calls trapped while blocked
+  are performed inside the handler (raw syscall; rt_sigprocmask applied to uc_sigmask and never blocking SIGSYS) and
+  resumed through the resume stub; a trapped rt_sigreturn routes the frame it restores (at RSP) through the resume
+  stub when it returns to guest code; plus a seccomp filter (SECCOMP_RET_TRAP for x86-64 syscalls from IPs below
+  4 GiB or in 0x1_0000_0000..0x1_7fff_ffff; BEER_GUEST_SECCOMP=0 to disable) so a guest SYSCALL is never executed by
+  Linux. Diagnostics: `BEER_SYSCALL_HOST_STATS`, `[SIGSYS-ENTRY]`, FATAL report if the handler is entered without a
+  kernel context. Result: no more kills; FH6 runs ~3 min in the Splash scene (PLM STARTUP), ~2800 PSOs, no Present at
+  all, all GPU fence waits matched, then the protector exits with NtTerminateProcess(self, 100) from 0x14546dffb.
+  Busy CPU meanwhile: sl.dlss_g.dll worker polls a signaled event; job-system semaphore released ~240k/s.
+  NEXT: why no first frame / what the exit-100 watchdog waits for.
+- **Earlier OPEN (fixed above): silent kill ~12 s after the swapchain** (systemd: dumped SEGV, no Beer [CRASH]/[FAULT] line ⇒ the kernel could
+  not deliver the signal). Under strace: first SIGSEGV at `beer_win32_syscall_signal+0x27` reading `ucontext` with
+  rdx = 0xd/0x11 (the SIGSYS handler entered at its first instruction with non-kernel registers, i.e. a resumed context
+  whose RIP is the handler entry), then FH6's crash code faults at 0x142003839 ([rdi+8], rdi=0) and recurses. Ruled out:
+  guest debug registers (protector only clears Dr0-7), thread suspension (`BEER_THREAD_SUSPEND=0` same), async I/O,
+  the WinRT/COM/WIC/power fixes above. Next: find who resumes a context with RIP = handler entry (NtContinue /
+  beer_restore_context paths, contexts captured while a thread is entering the SIGSYS handler).
+- **2026-11-30: Enhanced Barriers implemented in BD12** (untested in rendering: FH6 never calls Barrier yet).
+  `ID3D12GraphicsCommandList7::Barrier` (vtable slot 80, IID dd171223-…, always exposed): GLOBAL/BUFFER barriers =
+  one merged memory dependency from the access masks; TEXTURE = that plus a legacy transition between the states the
+  two layouts stand for (per subresource range; whole image when the range covers it). Access/layout -> legacy state
+  helpers in bd12.h (`bd12_state_for_barrier_access/_layout`), so bd12_state_sync / bd12_layout_for_state apply.
+  SyncBefore NONE / NO_ACCESS: no source scope; SyncAfter NONE / NO_ACCESS: no barrier. `ID3D12Device10`
+  (slots 76-78: CreateCommittedResource3 / CreatePlacedResource2 / CreateReservedResource2 → Device8 calls with the
+  initial layout as a state; castable formats need nothing, textures are MUTABLE_FORMAT). OPTIONS12 now reports
+  EnhancedBarriersSupported=1 (no relaxed format casting). `D3D12CreateDevice` returns any IID dev_query serves.
+  Result: no FH205, Device10 + List7 + 3 queues created, then the game idles (no heaps/PSOs/swapchain; all threads in
+  Win32 waits, ~16 in ReadDirectoryChangesW, main thread is a message pump) — next investigation, not BD12.
+- **2026-11-30: fake-ntdll layout regression fixed.** Today's FastPebLock change put ntdll's RW data page on the "spare"
+  last page; FH6's protector hooks KiUserExceptionDispatcher with a 2-page NtProtectVirtualMemory (RWX→RX) from the
+  private page, leaving the loader lock RX → EnterCriticalSection faulted in TLS callbacks every run. Data page moved to
+  FAKE_PE_SIZE-0x3000 (ntdll stubs stop below it). Also raw NtTerminateProcess (self / child handles) added.
+- **Earlier OPEN (superseded): Enhanced Barriers.** FH6 now reaches D3D12/NVAPI/MF init and then shows "Your graphics card is not supported (FH205)" because BD12 answers OPTIONS12.EnhancedBarriersSupported = 0. With `BEER_FAKE_FEATURES=41,45 BEER_FAKE_OPTIONS12=1 BEER_FAKE_OPTIONS16=1` (new diagnostic switches) the check passes, the game goes borderless 2560x1440 and calls `D3D12CreateDevice(12_1, ID3D12Device10 {517f8718-aa66-49f9-b02b-a7ab89c06031})` → E_NOINTERFACE → crash dialog FHE01. Needs ID3D12Device10 (CreateCommittedResource3 / CreatePlacedResource2 / CreateReservedResource2 with initial layouts) and ID3D12GraphicsCommandList7::Barrier in BD12. Unidentified NVAPI ids seen: 0xC7026A87 GPU_GetAllOutputs, 0xBC371EE0 DRS_GetNumProfiles, 0xDCB616C3 GPU_GetOverclockStatus, 0xC0599498 OGL_ExpertModeSet (none decide support).
+- `make test-d3d12v` does not link (bd12_gpuprof_mark / bd12_live_has missing from its source list) — pre-existing Makefile issue.
+- **Earlier OPEN (superseded):** after `media\UI\*.zip` enumeration, crashes at varying addresses (0x14302c004, 0x14302255f, 0x14301805f lookup of `raceLine.swatchbin` returning NULL, 0x143022630 on several threads with a garbage pointer) → likely another memory corruption in asset-index setup. Also a 0-byte file literally named `\` is (re)created in the game dir each run, not via traced Win32 file APIs (raw NtCreateFile?).
+- New diagnostics: `BEER_FAULT_DUMP_RIP=<hex>|av` (+ `BEER_FAULT_DUMP_SPAN=<hex bytes before rip>`) dumps regs/stack/code for faults delivered through a hooked KiUserExceptionDispatcher (code is decrypted only at run time). FH6 is not in the manager library: launch with `systemd-run --user --working-directory=<game dir> -p MemoryMax=11G ... loader "<dir>/forzahorizon6.exe"`; a SIGSEGV kill shows up as systemd-run rc=1.
+- Tests: native-sync (incl. new NtCreateThreadEx flags/CLIENT_ID, NtOpenThread, NtWaitForMultipleObjects cases), startup contracts, ki-dispatcher, filesystem-policy pass.
+- Focused startup contracts (`make test-native-loader NATIVE_LOADER_TEST_ARGS=--startup-contracts`), native sync, virtual-memory, syscall, and `test-ki-dispatcher` pass. The unfiltered native-loader suite still reproduces its previously observed later segfault.
+
 ## SIFU: dark/flickering translucent cards (2026-11-26) — OPEN, likely NVIDIA 595+ driver regression
 
 Symptom (user): translucent smoke/light-shaft cards render as dark boxes (blue smoke visible inside), coloured flicker
@@ -7183,3 +7261,142 @@ Continued in [docs/performance-progress.md](docs/performance-progress.md), which
 
 - Later 2026-11-24/25: MF decoders now start on first read, rewinds of unread readers keep the decoder, stale `/tmp/beer-mf-decode-*`
   files are swept by owner pid, `BEER_MF_HWDEC=1` opt-in GPU decode. Details and measurements: docs/performance-progress.md.
+
+## 2026-11-30 Phantom Blade Zero (UE5, Voices38 crack): boots and plays; ray tracing still hangs
+
+Launch path (all fixed, game reaches gameplay with RT off):
+- **Guest debug registers**: the crack arms DR3 in TLS callback 8 and redirects from its SEH handler. perf breakpoints need
+  perf_event_paranoid <= 2 (machine has 4), so NtSetContextThread(CONTEXT_DEBUG_REGISTERS) arms Dr0-3/Dr7 through a forked
+  ptrace helper (PR_SET_PTRACER, POKEUSER u_debugreg); hits (SIGTRAP TRAP_HWBKPT) dispatch as EXCEPTION_SINGLE_STEP.
+  BEER_DR_TRACE, BEER_DR_WATCH=<hex> (+BEER_BP) for a Beer-owned write watch.
+- **Unwinder**: offset == SizeOfProlog is no longer "in prolog" (a breakpoint on byte 0 of a zero-length-prolog function
+  skipped its handler). Unwind tests updated.
+- **PE headers copied page-granular** (PBZ.exe: SizeOfHeaders 0x400, section table ends 0x408; .v38 lost its Characteristics
+  and the entry page was PROT_NONE).
+- LoadLibraryA/W("") fails with 126; NtQueryVirtualMemory above 0x7FFFFFFEFFFF returns STATUS_INVALID_PARAMETER (the
+  crack's VA walk looped at 0xFFFFFFFFFFFFFFFF).
+- **Synthetic system modules report MEM_IMAGE** (kernel32/ntdll/...): the protection's integrity check poisoned its keys on
+  MEM_PRIVATE and crashed later. NtQSI class 76 (SMBIOS, RawSMBIOSData) added; SMBIOS table now has chassis (3) and
+  processor (4) structures. SetupDiGetDevicePropertyW (DEVPKEY_Device_Driver*) implemented.
+- **D3D12**: OPTIONS9 AtomicInt64OnTypedResource (UE5 SM6 preflight "atomic64"); CreateRootSignature accepts DXBC RTS0 blobs
+  (XeSS shipped them; an escaping runtime_error aborted the game); RtlAdd/Grow/DeleteGrowableFunctionTable.
+- Compatibility modules fall back to any free slot below 4 GiB (0xF0000000 range was taken: xinput1_4 delay-load failed).
+- Diagnostics added: [UE] assert message (RaiseException 0x4000 FAssertInfo), BEER_CXX_THROW_TRACE (MSVC throw type +
+  what()), BEER_DUMP_IMAGE_AT_FAULT / BEER_DUMP_IMAGE_ON_RAISE, BEER_BP_STEP + BEER_BP_STEP_RING (ring-buffered
+  single step), BEER_WATCH_PROT, BEER_VQ_TRACE, host module + backtrace in [SEH] first-pass lines.
+
+Rendering / memory:
+- **Attachment-less draws used a 1x1 render area** -> Nanite hardware raster (near, large triangles) drew nothing; terrain and
+  rocks around the player vanished with camera turns. Now the max framebuffer size (16384 cap). User verified fixed.
+- BC footprints rounded to 4x4 blocks (UE's block-alignment checks); buffer<->image and compressed image copies clip to the mip.
+- Memory: shader translation cache drops SPIR-V idle 30 s above BEER_SHADER_CACHE_MB (512) and reloads from the disk cache;
+  the in-memory VkPipelineCache is replaced past BEER_BD12_PIPELINE_CACHE_MB (512). PBZ ~10-11 GB -> ~5.6 GB.
+- BEER_BD12_OCCLUSION_VISIBLE=1 diagnostic (every occlusion query reads visible).
+
+Ray tracing (NOT working yet; RT left off in the user's GameUserSettings):
+- Done: DXR library SM 6.6 heap SRV/UAV/TLAS access (mirror binding 6 = TLAS array, binding 7 = raw/structured as SSBO; RT
+  libraries retry whole with storage buffers for 64-bit raw access); translator lock no longer held for library translation;
+  persistent RT pipeline cache `BEER_CACHE_DIR/rtpipelines-<exe>.bin` (saved every 30 s; BEER_RT_PIPELINE_CACHE=0 off), needed
+  because PBZ's boot probe keeps RT off unless a sampled RT PSO creation takes < 500 ms (pbz.PSO.RayTracingProbeHitMs);
+  RT vkDestroyPipeline takes the cache lock exclusively (NVIDIA crashed destroying cache-hit pipelines during creations);
+  ID3D12Device7::AddToStateObject (merge as existing collection).
+- Open 1: GPU hang at DispatchRays #2 (76544x1x1) = InjectShadowedDirectionalLightRGS (volumetric fog: one ray query +
+  RWTexture3D write through mirror binding 1). OcclusionRGS (ray queries + TraceRay) completes. Ruled out: barriers (full
+  drains still hang), TLAS instances (31, all valid built BLAS), TLAS layers (5 per frame, 4 empty, all built), misaligned
+  SSBOs. BEER_DXR_SKIP=RayGen_10f2bbcd4a2a2d6f avoids it. Next: that shader's 3D UAV descriptor / its inputs.
+- Open 2: AddToStateObject results get new shader identifiers; D3D12 keeps the parent's valid. First dispatch with a grown
+  pipeline loses the device. Needs pipeline libraries + VK_EXT_pipeline_library_group_handles or identifier remapping.
+- Repro without gameplay: RT saved on (gq.Ind.RayTracingQualityLevel>0, bRTBootReplayCompleted=True) -> title screen
+  dispatches rays. RT diagnostics: BEER_DXR_NAMES, BEER_DXR_DUMP=<dir>, BEER_DXR_TLAS_LOG, BEER_DXR_SKIP, BEER_VK_CHECKPOINTS
+  (+BEER_BD12_TLAS_CHECK), BEER_DXR_SBT_CHECK (unfinished: the game stalls once captures run).
+
+Also: the shader cache drive /mnt/56A4064AA4062CD5 filled to 100% (driver and RT caches failed silently); a stray 0-byte
+file `e` appeared in PBZ's platform/steam during these runs (likely the same path bug as the earlier `/` file). Not committed.
+
+## 2026-12-01 Forza Horizon 6: D3D12 initializes; startup can deadlock in the guest scheduler
+
+- **Current status:** After the WinRT `HSTRING` layout fix in `platform/win32_native_info.inc`, FH6 reaches window creation,
+  BD12 device and command queue creation on the RTX 4070 Ti SUPER. Some runs also record graphics/compute pipeline and tile
+  mapping work. No observed `CreateSwapChain` or `Present`; no boot fix yet. An intermittent early crash (~8 s) is separate
+  from the timed-out runs and remains unclassified.
+- **Confirmed wait cycle** (baseline runs y2/y4): render lane 1 waits for shader task X (class 2, running on lane 6);
+  X waits for task I (running on lane 5); I waits for task T (class 3, queued in Q1). Lane 3 is not bound yet, and Q1's
+  only normal consumer, lane 6, is blocked inside X. Lane 5's wait path reprioritizes T but does not execute it inline.
+  Lanes 7/8 consume the separate Q2, which was empty. The cycle does not require a lost host semaphore wake.
+- **Startup ordering:** Render proc `0x1428e1aa0` calls slot `+0x298` before `+0x280`. In the cycle, `+0x298` enters
+  `0x14285c760` and waits on a future at `0x143510c43` (return RVA `0x3510c48`). Lane 3/4 startup (`0x1435d1fe0`)
+  is reached via `+0x280` only afterward; the game thread is still waiting for the render-ready semaphore. Forcing
+  lane 3/4 startup early faults at `0x14357f591` because the singleton at `0x14a98f280` has not been constructed.
+- **Scheduler landmarks for this build:** Singleton pointer at image RVA `0xa936be8`; lane TIDs at scheduler `+0x2680`
+  (`0xffffffff` = unbound). Q1 is scheduler `+0x90` (count `+0xf0`; labeled `queue0` by the dump); Q2 is `+0x108`
+  (count `+0x178`). Init `0x14309e3f0` explicitly creates one worker each for lanes 6, 7 and 8, not a CPU-count-based pool.
+  Task `+0x30` holds the lane/class; bytes `+0x34/+0x35` were `00/04` for queued T and `03/04` for running X/I.
+- **Other stall states:** Baseline y1 had lane 6 idle and a different render wait (return RVA `0x16bbee6`);
+  y3/z2 did not yield the same render-thread snapshot. The cycle above does not explain every run.
+- **Extra-worker experiment, not a fix:** A forced duplicate of the lane-6 proc (`BEER_FORCE_THREAD=0x143096f80@12`)
+  started in all three ~50 s runs. The snapshots no longer showed Q1 backlog; in f1, lane 5 returned to its timed event
+  wait, but lane 6 was still sleeping inside X and render still waited at RVA `0x3510c48`. The snapshots are consistent
+  with movement past T, but do not prove which worker ran it. None reached swapchain creation.
+- **Resume with:** Trace why class-3 T lands in Q1 (enqueue `0x14309a090`, reprioritize `0x143094530`); inspect the
+  new wait after the extra-worker experiment and the alternate wait at RVA `0x16bbee6`. Check whether the allocator-pressure
+  guard on lane 6's nested-wait pump (`0x14309f0e0`) differs from Windows; the reason Windows avoids the cycle is unverified.
+  Validate any fix in several 60–110 s runs and confirm actual swapchain creation and presentation.
+- **Diagnostics:** SIGUSR1 with `BEER_THREAD_DIAGNOSTICS=1`, `BEER_STACKS_RAW=26,52,58`, and `BEER_DUMP_SCHED_Q=1`.
+  `BEER_DUMP_GUEST_PTR=a936be8:40,2680` uses hex arguments; use an early arming delay and an expected-byte guard for
+  `BEER_BP` on the packed image. Logs: `/tmp/beer-fh6-y[1-4].log`, `/tmp/beer-fh6-z[1-3].log`, and
+  `/tmp/beer-fh6-f[1-3].log`. Temporary diagnostics and the stray backslash-named file suspected to come from raw
+  `NtCreateFile` dispatch remain follow-up work.
+
+### Follow-up: check the syscall leak before changing the scheduler
+
+- The saved strace confirms repeated Linux `creat("\\", ...)` calls returning file descriptors (and `creat(".", ...)`
+  returning `EISDIR`). Beer’s SIGSYS handler already dispatches service `0x55` as `NtCreateFile` when it intercepts a
+  guest call; the old trace lacks the instruction pointer, so it does not yet show which caller escaped dispatch.
+  This is a separate confirmed symptom, not yet an explanation for the scheduler deadlock.
+- A 23 s run with `strace -f -i -e trace=creat` reproduced the leak on multiple threads with post-syscall RIP
+  `0xfef61ab4`, inside synthetic ntdll (base `0xfef50000`). Other guest syscalls in the same run were intercepted.
+  This narrows the issue to a path where interception is inactive, not a missing `NtCreateFile` service number.
+  Evidence: `/tmp/beer-fh6-creat-ip.log` and `/tmp/beer-fh6-creat-run.log`. Next test: existing short ntdll export stubs,
+  which dispatch through the compatibility entrypoint without issuing a host syscall at that address.
+- **A/B result:** `BEER_SHORT_NT_STUBS=1` eliminated every traced `creat` call in a 35 s run. FH6 still reached BD12
+  device/queues and timed out without `CreateSwapChain`. This is a workaround for the observed file leak, not a startup
+  fix or a reason to change default stubs for other titles. Logs: `/tmp/beer-fh6-short-creat-{run,ip}.log`.
+- **Lane 6 can reach the pump check:** The return RVA `0x3029735` in X's stack is a direct call to the scheduler’s
+  `0x1430a5510` polling wait, not a blocking kernel event call. The `0x2300000` gate compares the allocator's
+  `+0x00` minus `+0x10`, plus the reclaim helper’s returned byte count if needed. That is not host RSS or free RAM.
+  A second gate checks two counters, and the pump only selects tasks with descriptor `[*0x14a936c58]`; making it run
+  would not automatically drain Q1. Need a live counter snapshot and a descriptor match before testing a workaround.
+- First short-stub allocator probe exited after 7.9 s with the same unhandled `0xc0000005` at `0x1459dd805` seen in
+  prior baselines; no scheduler snapshot was taken. The short-stub workaround does not eliminate the early-crash variant.
+- The retry reproduced the lane 6/5/render wait cycle under short stubs with two Q1 tasks. At ~20 s the allocator
+  fields `+0x00/+0x10` were `0xd200000/0x40f009`, giving `0xcdf0ff7`, above the pump's `0x2300000` threshold.
+  Low allocator headroom does not explain why the pump did not clear Q1 in this sample. Isolate the second gate or
+  descriptor filter next. Log: `/tmp/beer-fh6-alloc-short-2.log`.
+- **Pump hypothesis narrowed:** Both queued tasks have vtable RVA `0x6972930`; its `+0x100` accessor (`0x143099860`)
+  returns `[*0x14a936e38]`. The pump selects `[*0x14a936c58]`, a different descriptor initialized separately.
+  Relaxing the allocator gate alone would not select T. Trace the normal route into Q1 instead.
+- **Q1 is an intentional route:** `0x1430a2710` enqueues directly at scheduler `+0x90` and wakes the associated
+  worker; `0x1430a2420` also routes eligible priority submissions there. `0x143094530` removes and reinserts on
+  the *same* queue, not a lane-to-Q1 migration. Which submission path queued T in the recorded run is still unverified.
+- **CPU placement experiment:** Disabling Beer’s P-core steering (`BEER_PCORE_MAIN/PRIORITY/RENDER=0`, short stubs
+  still enabled) reached graphics and compute pipelines but timed out at 39 s without swapchain. Lane 6 was idle,
+  Q1 had no reported backlog, and render was in the previously observed alternate wait at RVA `0x16bbee6`.
+  Its raw stack contains a pending class-8 task (`+0x34/+0x35 = 00/04`); verify that it is the actual wait target
+  and find its queue/consumer next. One run does not show steering caused the first cycle. Log: `/tmp/beer-fh6-nosteer.log`.
+- **Alternate wait confirmed:** The future's `+0x08` field and the saved wait-wrapper argument both point to the
+  pending class-8 object (vtable RVA `0x662ed20`). Lanes 7/8 were in their normal waits and Q2 did not report a
+  backlog. The dump only printed the first 64 of 144 lane-0 entries, so absence from that dump does not prove
+  the object is unqueued. The object's class does not by itself identify its queue.
+- **Lane 8 wait detail:** At RVA `0x30a5cfa` the guest actually calls `WaitForMultipleObjects(3, ..., TRUE, 1000)`;
+  the generic `[STACKS]` line carries a stale single-wait timeout, not an infinite wait here. The worker polls its
+  dedicated queue at `sched+0x5b0` after a timeout and calls the Q2 worker path on success. Beer’s wait-all uses
+  separate readiness and consumption passes, which can race other consumers, but no such race was observed in this
+  run. Use `BEER_WAIT_DIAGNOSTICS=1` to validate returns before changing synchronization semantics.
+- The first wait-traced soak hit the known early AV at 8.6 s. Before exit, lane 8 returned both success (776 ms)
+  and `WAIT_TIMEOUT` (1000 ms, twice) at `0x1430a5cfa`, confirming the call does not wait indefinitely in Beer.
+  Log: `/tmp/beer-fh6-waitall.log`.
+- Updated the opt-in `BEER_DUMP_SCHED_Q` diagnostic to scan up to 4096 entries per queue, print pending/running entries
+  beyond the first 64, and report omitted or incomplete entries. No default scheduling behavior was changed.
+  `make -j4` passed; existing unrelated compiler warnings remain. Build log: `/tmp/beer-fh6-qscan-build.log`.
+- First run of the rebuilt diagnostic exited on the known AV at 9.6 s, before the scheduled snapshot. Lane 8 again
+  returned ordinary ~1 s timeouts. Log: `/tmp/beer-fh6-qscan.log`.

@@ -46,7 +46,8 @@ void beer_win32_shared_data_refresh(void *memory, size_t size,
     put_system_time(data, 0x008, monotonic_100ns); /* InterruptTime */
     put_system_time(data, 0x014, realtime_100ns);  /* SystemTime */
     uint64_t tick_ms = monotonic_100ns / 10000u;
-    put_u32(data, 0x2f4, (uint32_t)tick_ms); /* LastSystemRITEventTickCount */
+    put_u32(data, 0x2e4, (uint32_t)tick_ms); /* LastSystemRITEventTickCount */
+    put_u32(data, 0x000, (uint32_t)tick_ms); /* TickCountLowDeprecated (TickCountMultiplier 1<<24: milliseconds) */
     put_system_time(data, 0x320, tick_ms); /* TickCount */
 }
 
@@ -97,11 +98,22 @@ void beer_win32_shared_data_initialize(void *memory, size_t size)
     data[0x274 + 8] = 1;                                              /* RDTSC */
     data[0x274 + 9] = 1;                                              /* PAE */
     data[0x274 + 10] = __builtin_cpu_supports("sse2") != 0;
+    data[0x274 + 11] = __builtin_cpu_supports("sse2") != 0;            /* SSE_DAZ_MODE (every SSE2-era x64 CPU) */
     data[0x274 + 12] = 1;                                             /* NX */
     data[0x274 + 13] = __builtin_cpu_supports("sse3") != 0;
     data[0x274 + 14] = 1;                                             /* CMPXCHG16B */
     data[0x274 + 17] = __builtin_cpu_supports("xsave") != 0;
+    {   /* SECOND_LEVEL_ADDRESS_TRANSLATION: the CPU's EPT/NPT (cpuinfo flags "ept"/"npt") */
+        FILE *cpuinfo = fopen("/proc/cpuinfo", "r");
+        char line[4096];
+        int slat = 0;
+        while (cpuinfo && !slat && fgets(line, sizeof(line), cpuinfo))
+            if (!strncmp(line, "flags", 5) && (strstr(line, " ept") || strstr(line, " npt"))) slat = 1;
+        if (cpuinfo) fclose(cpuinfo);
+        data[0x274 + 21] = (uint8_t)slat;
+    }
     data[0x274 + 22] = 1;                                             /* RDWRFSGSBASE */
+    data[0x274 + 23] = 1;                                             /* FASTFAIL (__fastfail: always on Windows 8+) */
     data[0x274 + 28] = __builtin_cpu_supports("rdrnd") != 0;
     data[0x274 + 32] = 1;                                             /* RDTSCP */
     data[0x274 + 36] = __builtin_cpu_supports("ssse3") != 0;
@@ -131,12 +143,32 @@ void beer_win32_shared_data_initialize(void *memory, size_t size)
     /* These offsets are part of the stable x64 KUSER_SHARED_DATA user ABI.
      * Code may read them without an imported API, so an internally plausible
      * value at the wrong offset is still an ABI failure. */
-    put_u16(data, 0x2e6, 64); /* CyclesPerYield */
+    /* 0x2d4..0x320 (Windows 10 x64): KdDebuggerEnabled, MitigationPolicies, CyclesPerYield, ActiveConsoleId,
+     * DismountCount, ComPlusPackage, LastSystemRITEventTickCount, NumberOfPhysicalPages, SafeBootMode,
+     * VirtualizationFlags, SharedDataFlags, TestRetInstruction, QpcFrequency, SystemCall, SystemCallPad, TickCount.
+     * These used to sit 16 bytes too high: NumberOfPhysicalPages read as 0 at 0x2e8, and Phantom Blade Zero's
+     * protection (which reads it with ActiveProcessorCount) failed its first TLS callback. */
+    data[0x2d5] = 2;                 /* MitigationPolicies: NX OptIn, the Windows client default */
+    put_u16(data, 0x2d6, 64);        /* CyclesPerYield */
+    put_u32(data, 0x2d8, 1);         /* ActiveConsoleId: the local console session */
     long physical_pages = sysconf(_SC_PHYS_PAGES);
     if (physical_pages < 1) physical_pages = 1;
     if ((uint64_t)physical_pages > UINT32_MAX) physical_pages = UINT32_MAX;
-    put_u32(data, 0x2f8, (uint32_t)physical_pages); /* NumberOfPhysicalPages */
-    put_u64(data, 0x310, 10000000u); /* QpcFrequency */
+    put_u32(data, 0x2e8, (uint32_t)physical_pages); /* NumberOfPhysicalPages */
+    put_u64(data, 0x300, 10000000u); /* QpcFrequency */
+    long processors = sysconf(_SC_NPROCESSORS_ONLN);
+    if (processors < 1) processors = 1;
+    put_u32(data, 0x3c0, (uint32_t)processors); /* ActiveProcessorCount */
+    put_u32(data, 0x3c4, 1);                    /* ActiveGroupCount */
+    {   /* TimeZoneBias (KSYSTEM_TIME, 100 ns units, UTC = local + bias) */
+        time_t now = time(NULL);
+        struct tm local;
+        int64_t bias = 0;
+        if (localtime_r(&now, &local)) bias = -(int64_t)local.tm_gmtoff * 10000000;
+        put_u32(data, 0x020, (uint32_t)bias);
+        put_u32(data, 0x024, (uint32_t)((uint64_t)bias >> 32));
+        put_u32(data, 0x028, (uint32_t)((uint64_t)bias >> 32));
+    }
 }
 
 static _Atomic int shared_data_updater_running;

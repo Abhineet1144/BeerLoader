@@ -510,7 +510,14 @@ void BGL_MS bgl_glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GL
             if (!res) continue;
             bgl_image_init(ctx, res);
         }
-        bgl_transfer_begin(ctx);
+        if (!bgl_cmd(ctx)) return;
+        bgl_end_rendering(ctx);
+        /* Check what the blit reads and writes, barrier if any of it was written in this interval, mark writes. */
+        bgl_check(ctx, src.res);
+        for (uint32_t i = 0; i < (depth ? 1u : dst.color_count); ++i) bgl_check(ctx, depth ? dst.depth_res : dst.color_res[i]);
+        bgl_sync(ctx);
+        for (uint32_t i = 0; i < (depth ? 1u : dst.color_count); ++i) bgl_wrote(ctx, depth ? dst.depth_res : dst.color_res[i]);
+        g_bgl_stats.transfers++;
         for (uint32_t i = 0; i < (depth ? 1u : dst.color_count); ++i) {
             BglRes *res = depth ? dst.depth_res : dst.color_res[i];
             if (!res) continue;
@@ -582,7 +589,7 @@ void BGL_MS bgl_glCopyTexSubImage2D(GLenum target, GLint level, GLint xoffset, G
     if (!read_ref(ctx, texture->format->depth, &src)) return;
     bgl_image_init(ctx, src.res);
     bgl_image_init(ctx, texture->image);
-    bgl_transfer_begin(ctx);
+    bgl_transfer(ctx, src.res, texture->image, 0, 0);
     const uint32_t layer = texture->target == GL_TEXTURE_CUBE_MAP ? target - GL_TEXTURE_CUBE_MAP_POSITIVE_X : 0;
     const VkImageAspectFlags aspect = texture->format->depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
     const VkImageBlit blit = {
@@ -627,7 +634,9 @@ void BGL_MS bgl_glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GL
     if (ctx->pixel_pack) {
         if (!bgl_buffer_ensure(ctx, ctx->pixel_pack)) { bgl_res_release(ctx, readback); return; }
         bgl_wait_serial(ctx->pixel_pack->storage->use_serial);
-        out = (uint8_t *)ctx->pixel_pack->storage->buffer->cpu + (uintptr_t)pixels;
+        out = bgl_buffer_cpu(ctx, ctx->pixel_pack);
+        if (!out) { bgl_res_release(ctx, readback); return; }
+        out += (uintptr_t)pixels;
     }
     const uint8_t *in = readback->buffer->cpu;
     const uint32_t align = ctx->pack.alignment > 0 ? (uint32_t)ctx->pack.alignment : 4;

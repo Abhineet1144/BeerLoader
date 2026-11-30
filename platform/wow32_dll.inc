@@ -168,6 +168,7 @@ static int w32_dll_bind(W32Dll *dll, DataDir dir)
             const char *proc = NULL;
             if (!(symbol & 0x80000000u) && w32_dll_range(dll->size, symbol, 3))
                 proc = w32_dll_string(dll, symbol + 2);
+            else if (symbol & 0x80000000u) proc = w32_ordinal_name(name, symbol & 0xffffu);   /* OLEAUT32 by number */
             const u32 data_address = proc ? w32_data_import(proc) : 0;      /* exported variables (_iob) */
             if (data_address) { memcpy(dll->image + out, &data_address, 4); continue; }
             const W32Api *api = proc ? w32_find_api(proc) : NULL;

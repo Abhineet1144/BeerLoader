@@ -8,6 +8,10 @@
 
 static int g_cmd_errorlevel;
 static int g_cmd_exit_requested;
+/* GOTO anywhere in a line (IF ... GOTO x, a && GOTO x): the label is kept here, the rest of the line is skipped and
+ * the batch loop jumps. g_cmd_batch_depth > 0 while a batch file runs; outside one GOTO does nothing. */
+static char g_cmd_goto[256];
+static int g_cmd_batch_depth;
 
 static int cmd_ieq(const char *a, const char *b) { return !strcasecmp(a, b); }
 
@@ -299,6 +303,13 @@ static int cmd_builtin(const char *raw, int argc, char w[][PATH_MAX])
     rest += strcspn(rest, " \t");
     if (*rest) ++rest;
 
+    if (cmd_ieq(verb, "goto")) {
+        const char *label = argc > 1 ? w[1] : "";
+        while (*label == ':') ++label;
+        if (!*label) { fprintf(stderr, "The syntax of the command is incorrect.\n"); return 1; }
+        if (g_cmd_batch_depth) snprintf(g_cmd_goto, sizeof(g_cmd_goto), "%s", label);
+        return 0;
+    }
     if (cmd_ieq(verb, "rem") || cmd_ieq(verb, "::") || cmd_ieq(verb, "cls") || cmd_ieq(verb, "pause") ||
         cmd_ieq(verb, "title") || cmd_ieq(verb, "color") || cmd_ieq(verb, "chcp") || cmd_ieq(verb, "setlocal") ||
         cmd_ieq(verb, "endlocal") || cmd_ieq(verb, "attrib") || cmd_ieq(verb, "mode") || cmd_ieq(verb, "verify"))
@@ -433,6 +444,13 @@ static int cmd_builtin(const char *raw, int argc, char w[][PATH_MAX])
         for (int i = 1; i + 1 < argc; ++i)
             if (cmd_ieq(w[i], "/t")) { const int s = atoi(w[i + 1]); if (s > 0) sleep((unsigned)s); }
         return 0;
+    }
+    if (cmd_ieq(verb, "taskkill") || cmd_ieq(verb, "taskkill.exe")) {   /* shared with CreateProcess("taskkill ...") */
+        char text[2048];
+        u32 code = 0;
+        beer_taskkill(raw, text, sizeof(text), &code);
+        fputs(text, code ? stderr : stdout);
+        return (int)code;
     }
     if (cmd_ieq(verb, "ping") || cmd_ieq(verb, "ping.exe")) {   /* "ping -n N 127.0.0.1": an N-1 second delay */
         int count = 4;
@@ -619,7 +637,7 @@ static int cmd_run_line(const char *raw)
     int rc = g_cmd_errorlevel;
     char op = '&';
     const char *p = line;
-    while (*p && !g_cmd_exit_requested) {
+    while (*p && !g_cmd_exit_requested && !g_cmd_goto[0]) {
         const char *start = p;
         int quoted = 0, depth = 0;
         while (*p) {
@@ -691,23 +709,33 @@ static int cmd_run_batch(const char *host, int argc, char args[][PATH_MAX])
         text[o] = 0;
         const char *t = text;
         while (*t == ' ' || *t == '@') ++t;
-        if (!strncasecmp(t, "goto ", 5)) {
-            const char *label = t + 5;
-            while (*label == ' ' || *label == ':') ++label;
-            if (cmd_ieq(label, "eof")) break;
-            int found = -1;
-            for (int k = 0; k < count && found < 0; ++k) {
-                const char *l = lines[k];
-                while (*l == ' ') ++l;
-                if (*l == ':' && !strncasecmp(l + 1, label, strlen(label)) &&
-                    (l[1 + strlen(label)] == 0 || l[1 + strlen(label)] == ' ')) found = k;
-            }
-            if (found < 0) { rc = 1; break; }
-            i = found;
-            continue;
-        }
-        rc = cmd_run_line(t);
+        ++g_cmd_batch_depth;
+        rc = cmd_run_line(t);                                    /* a GOTO in it (alone, after IF, &&) sets g_cmd_goto */
+        --g_cmd_batch_depth;
         g_cmd_errorlevel = rc;
+        if (g_cmd_goto[0]) {
+            char label[256];
+            snprintf(label, sizeof(label), "%s", g_cmd_goto);
+            g_cmd_goto[0] = 0;
+            if (cmd_ieq(label, "eof")) break;
+            /* cmd.exe searches forward from the GOTO and wraps to the top, so a label name used several times
+             * (FitGirl's per-section ":global" wait loops) finds the next one, not the first in the file. */
+            const size_t len = strlen(label);
+            int found = -1;
+            for (int n = 1; n <= count && found < 0; ++n) {
+                const int k = (i + n) % count;
+                const char *l = lines[k];
+                while (*l == ' ' || *l == '\t') ++l;
+                if (*l == ':' && !strncasecmp(l + 1, label, len) &&
+                    (l[1 + len] == 0 || l[1 + len] == ' ' || l[1 + len] == '\t')) found = k;
+            }
+            if (found < 0) {
+                fprintf(stderr, "The system cannot find the batch label specified - %s\n", label);
+                rc = 1;
+                break;
+            }
+            i = found;                                           /* the loop's ++i runs the line after the label */
+        }
     }
     for (int i = 0; i < count; ++i) free(lines[i]);
     g_cmd_exit_requested = 0;
