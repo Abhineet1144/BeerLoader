@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "d3d12_shader_translator.h"
 #include "d3d12_dxil_translator.h"
+#include "bsc/bsc.h"
 
 #include <dlfcn.h>
 #include <glob.h>
@@ -724,11 +725,26 @@ static const char *disk_cache_dir(void)
     return dir;
 }
 
+/* The options in the cache key, read once at load: the game's SetEnvironmentVariable reaches the host environment
+ * (win32_environment.c), and a lazy getenv at the first cache access, racing those calls, gave PBZ a different key
+ * on every launch (each launch translated everything again). */
+static const char *const g_key_opt_names[] = { "BEER_SPV_FLOAT_CONTROLS", "BEER_SPV_INVARIANT_POSITION", "BEER_SPV_SYNC",
+                           "BEER_DXIL_LEGACY_STRUCTURIZER", "BEER_SHADER_TRANSLATOR", "BEER_BSC_ONLY", "BEER_BSC_SKIP", "BEER_BSC_UAV_ACCESS",
+                           "BEER_DUMP_SHADERS" };   /* a dump run translates (and so dumps) every shader again */
+static char *g_key_opts[sizeof(g_key_opt_names) / sizeof(*g_key_opt_names)];
+__attribute__((constructor)) static void snapshot_key_opts(void)
+{
+    for (size_t i = 0; i < sizeof(g_key_opt_names) / sizeof(*g_key_opt_names); ++i) {
+        const char *v = getenv(g_key_opt_names[i]);
+        g_key_opts[i] = strdup(v ? v : "<unset>");
+    }
+}
+
 static uint64_t disk_cache_build_key(void)
 {
     static uint64_t key;
     if (key) return key;
-    uint64_t h = 1469598103934665603ull ^ DISK_CACHE_VERSION;
+    uint64_t h = 1469598103934665603ull ^ DISK_CACHE_VERSION, caps_key = 0;
 #ifdef BEER_TRANSLATOR_SOURCE_KEY
     {   /* the translator's sources (Makefile): unrelated loader rebuilds keep the cache */
         const uint64_t source_key = BEER_TRANSLATOR_SOURCE_KEY;
@@ -745,17 +761,17 @@ static uint64_t disk_cache_build_key(void)
         h = file_key(h, load_api() && dladdr((void *)g_api.compile, &info) ? info.dli_fname : NULL);
     }
     {
-        const uint64_t caps = beer_d3d12_dxil_caps_key();   /* device-dependent dxil-spirv options */
-        h = fnv64_seed((const uint8_t *)&caps, sizeof(caps), h);
+        caps_key = beer_d3d12_dxil_caps_key();   /* device-dependent dxil-spirv options */
+        h = fnv64_seed((const uint8_t *)&caps_key, sizeof(caps_key), h);
     }
-    const char *opts[] = { "BEER_SPV_FLOAT_CONTROLS", "BEER_SPV_INVARIANT_POSITION", "BEER_SPV_SYNC",
-                           "BEER_DXIL_LEGACY_STRUCTURIZER",
-                           "BEER_DUMP_SHADERS" };   /* a dump run translates (and so dumps) every shader again */
-    for (size_t i = 0; i < sizeof(opts) / sizeof(*opts); ++i) {
-        const char *v = getenv(opts[i]);
-        h = fnv64_seed((const uint8_t *)(v ? v : "<unset>"), strlen(v ? v : "<unset>") + 1, h);
+    for (size_t i = 0; i < sizeof(g_key_opts) / sizeof(*g_key_opts); ++i) {
+        const char *v = g_key_opts[i] ? g_key_opts[i] : "<unset>";
+        h = fnv64_seed((const uint8_t *)v, strlen(v) + 1, h);
     }
-    return key = h ? h : 1;
+    h = h ? h : 1;
+    fprintf(stderr, "[SHADER-CACHE] build key %016llx (caps %016llx, translator %s)\n", (unsigned long long)h,
+            (unsigned long long)caps_key, g_key_opts[4] ? g_key_opts[4] : "<unset>");
+    return key = h;
 }
 
 static void disk_cache_path(char *path, size_t size, const char *dir, const uint8_t *dxbc, size_t dxbc_size,
@@ -1143,6 +1159,27 @@ static int rs_skip(uint64_t shader_hash, const uint32_t *w, size_t bytes)
 
 /* Root-signature translations (see the header). Entries carry the layout hash; a failed translation is cached too
  * (spirv NULL) so the shader is not retried for every pipeline that uses it. */
+/* Text form of a root layout (BEER_DUMP_SHADERS <hash>.rs.layout), read back by the BSC corpus tool. */
+static void dump_layout(FILE *f, const BeerD3D12RootLayout *l)
+{
+    fprintf(f, "beer-root-layout 1\n");
+    fprintf(f, "heap_model %u accel_in_heap %u ssbo_heap %u ssbo_alignment %u cbv_push_set %u\n", l->heap_model,
+            l->accel_in_heap, l->ssbo_heap, l->ssbo_alignment, l->cbv_push_set);
+    fprintf(f, "descriptor_count %u word_count %u zero_word %u\n", l->descriptor_count, l->word_count, l->zero_word);
+    fprintf(f, "static %u\n", l->static_count);
+    for (uint32_t i = 0; i < l->static_count && i < 64; ++i) fprintf(f, "  %u %u\n", l->static_register[i], l->static_space[i]);
+    fprintf(f, "params %u\n", l->param_count);
+    for (uint32_t i = 0; i < l->param_count && i < 64; ++i) {
+        const BeerD3D12RootParam *p = &l->params[i];
+        fprintf(f, "  %u %u %u %u %u %u %u\n", p->type, p->visibility, p->shader_register, p->space, p->dword_count,
+                p->push_index, p->range_count);
+        for (uint32_t r = 0; r < p->range_count; ++r)
+            fprintf(f, "    %u %u %u %u %u\n", p->ranges[r].type, p->ranges[r].count, p->ranges[r].base_register,
+                    p->ranges[r].space, p->ranges[r].offset);
+    }
+    if (l->sampler_table_set) fprintf(f, "sampler_table_set %u\n", l->sampler_table_set);   /* optional last line */
+}
+
 static const BeerD3D12TranslatedShader *translate_rs(const uint8_t *dxbc, size_t dxbc_size, uint64_t shader_hash,
                                                     const BeerD3D12RootLayout *layout, const uint8_t *ms,
                                                     size_t ms_size);
@@ -1162,7 +1199,18 @@ static const BeerD3D12TranslatedShader *translate_rs(const uint8_t *dxbc, size_t
                                                     const BeerD3D12RootLayout *layout, const uint8_t *ms,
                                                     size_t ms_size)
 {
-    if (!dxbc || !layout || !layout->hash || !beer_d3d12_is_dxil(dxbc, dxbc_size)) return NULL;
+    if (!dxbc || !layout || !layout->hash) return NULL;
+    /* DXBC (SM 5.x) shaders on the root-signature path: dxil-spirv parses DXBC containers too (its DXBC frontend, the
+     * path vkd3d-proton uses for DXBC), so they get the same descriptor-buffer heap model as DXIL instead of a
+     * per-draw descriptor set through vkd3d-shader. RDR2 (all DXBC): 0 root-push pipelines, CPU-bound in per-draw
+     * resolve at 31 fps vs 100 on its Vulkan renderer. On by default since 2026-12-16 (RDR2 31 -> 58 fps; RDR2 and SIFU all pipelines, pictures correct, 2,618
+     * shaders valid); a shader dxil-spirv refuses still takes the per-draw path. BEER_BD12_DXBC_RS=0 turns it off. */
+    const int is_dxil = beer_d3d12_is_dxil(dxbc, dxbc_size);
+    if (!is_dxil) {
+        static int dxbc_rs = -1;
+        if (dxbc_rs < 0) { const char *v = getenv("BEER_BD12_DXBC_RS"); dxbc_rs = !(v && !strcmp(v, "0")); }
+        if (!dxbc_rs || ms) return NULL;
+    }
     const uint64_t link_hash = ms ? beer_d3d12_dxil_stage_link_hash(ms, ms_size) : 0;
     if (!link_hash) ms = NULL;
     const uint64_t chash = content_hash(dxbc, dxbc_size);
@@ -1189,8 +1237,23 @@ static const BeerD3D12TranslatedShader *translate_rs(const uint8_t *dxbc, size_t
     entry->content_hash = chash;
     entry->dxbc_size = dxbc_size;
     entry->link_hash = link_hash;
-    if (ms ? beer_d3d12_dxil_translate_rs_linked(dxbc, dxbc_size, ~0u, layout, ms, ms_size, &entry->shader)
-           : beer_d3d12_dxil_translate_rs(dxbc, dxbc_size, ~0u, layout, &entry->shader)) {
+    int translated = 0;
+    if (is_dxil && bsc_mode() != BSC_MODE_OFF && bsc_wants(shader_hash)) {   /* experimental: BEER_SHADER_TRANSLATOR (DXIL only) */
+        char reason[160];
+        /* a mesh pipeline's pixel shader links to the mesh shader's outputs (same layout as the dxil-spirv link) */
+        translated = ms ? bsc_translate_rs_linked(dxbc, dxbc_size, layout, ms, ms_size, &entry->shader, reason, sizeof(reason))
+                        : bsc_translate_rs(dxbc, dxbc_size, layout, &entry->shader, reason, sizeof(reason));
+        bsc_note_result(translated, reason);
+        if (translated) bsc_log_translated(shader_hash, entry->shader.spirv_size);
+        if (!translated) {
+            free(entry->shader.spirv);
+            memset(&entry->shader, 0, sizeof(entry->shader));
+        }
+    }
+    if (!translated && (bsc_mode() != BSC_MODE_STRICT || !is_dxil))
+        translated = ms ? beer_d3d12_dxil_translate_rs_linked(dxbc, dxbc_size, ~0u, layout, ms, ms_size, &entry->shader)
+                        : beer_d3d12_dxil_translate_rs(dxbc, dxbc_size, ~0u, layout, &entry->shader);
+    if (translated) {
         if (spirv_float_controls_enabled()) {
             size_t size = 0;
             uint32_t *patched = spirv_preserve_inf_nan((const uint32_t *)entry->shader.spirv,
@@ -1214,6 +1277,9 @@ static const BeerD3D12TranslatedShader *translate_rs(const uint8_t *dxbc, size_t
                 snprintf(path, sizeof(path), "%s/%016llx.rs.spv", dir, (unsigned long long)shader_hash);
                 f = fopen(path, "wb");
                 if (f) { fwrite(entry->shader.spirv, 1, entry->shader.spirv_size, f); fclose(f); }
+                snprintf(path, sizeof(path), "%s/%016llx.rs.layout", dir, (unsigned long long)shader_hash);
+                f = fopen(path, "w");
+                if (f) { dump_layout(f, layout); fclose(f); }
             }
         }
     } else {
@@ -1221,6 +1287,30 @@ static const BeerD3D12TranslatedShader *translate_rs(const uint8_t *dxbc, size_t
         entry->shader.spirv = NULL;
         entry->shader.spirv_size = 0;
         entry->shader.descriptor_count = 0;
+        if (!is_dxil) {   /* DXBC on the root-signature path refused: the pipeline falls back to per-draw descriptors */
+            const char *dir = getenv("BEER_DUMP_SHADERS");
+            if (dir) {
+                char path[512];
+                snprintf(path, sizeof(path), "%s/%016llx.rsfail.dxbc", dir, (unsigned long long)shader_hash);
+                FILE *f = fopen(path, "wb");
+                if (f) { fwrite(dxbc, 1, dxbc_size, f); fclose(f); }
+                snprintf(path, sizeof(path), "%s/%016llx.rsfail.layout", dir, (unsigned long long)shader_hash);
+                f = fopen(path, "w");
+                if (f) { dump_layout(f, layout); fclose(f); }
+            }
+        }
+    }
+    if (!is_dxil) {
+        static uint64_t ok, failed;
+        const uint64_t n = __atomic_add_fetch(entry->shader.spirv ? &ok : &failed, 1, __ATOMIC_RELAXED);
+        if (!entry->shader.spirv && n <= 20)
+            fprintf(stderr, "[DXBC-RS] %016llx not translated on the root-signature path: %s\n",
+                    (unsigned long long)shader_hash, beer_d3d12_shader_translation_error());
+        const uint64_t total = __atomic_load_n(&ok, __ATOMIC_RELAXED) + __atomic_load_n(&failed, __ATOMIC_RELAXED);
+        if (total == 1 || total % 500 == 0)
+            fprintf(stderr, "[DXBC-RS] DXBC shaders on the root-signature path: %llu translated, %llu refused\n",
+                    (unsigned long long)__atomic_load_n(&ok, __ATOMIC_RELAXED),
+                    (unsigned long long)__atomic_load_n(&failed, __ATOMIC_RELAXED));
     }
     entry->shader.shader_hash = shader_hash;
     entry->shader.root_layout_hash = layout->hash;

@@ -64,6 +64,46 @@ uint16_t *beer_win32_environment_block_w(char *const environment[])
     return block;
 }
 
+uint16_t *beer_win32_environment_block_after_set_w(char *const environment[],
+                                                   const char *name, const char *value)
+{
+    if (!name || !*name || strchr(name, '=')) return NULL;
+    size_t count = 0;
+    while (environment && environment[count]) ++count;
+    if (count > SIZE_MAX / sizeof(char *) - 2) return NULL;
+    char **view = calloc(count + 2, sizeof(*view));
+    if (!view) return NULL;
+    size_t name_length = strlen(name);
+    char *replacement = NULL;
+    if (value) {
+        size_t length = strlen(value);
+        if (name_length > SIZE_MAX - 2 || length > SIZE_MAX - name_length - 2) {
+            free(view); return NULL;
+        }
+        replacement = calloc(name_length + length + 2, 1);
+        if (!replacement) { free(view); return NULL; }
+        memcpy(replacement, name, name_length);
+        replacement[name_length] = '=';
+        memcpy(replacement + name_length + 1, value, length);
+    }
+    size_t used = 0;
+    int replaced = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const char *equals = strchr(environment[i], '=');
+        int match = equals && (size_t)(equals - environment[i]) == name_length &&
+                    !memcmp(environment[i], name, name_length);
+        if (match && !value) continue; /* unsetenv removes all exact matches */
+        if (match && !replaced) { view[used++] = replacement; replaced = 1; }
+        else view[used++] = environment[i];
+    }
+    if (value && !replaced) view[used++] = replacement;
+    view[used] = NULL;
+    uint16_t *block = beer_win32_environment_block_w(view);
+    free(replacement);
+    free(view);
+    return block;
+}
+
 void beer_win32_environment_block_free(void *block)
 {
     free(block);

@@ -60,6 +60,7 @@ static void __attribute__((noinline)) global_barrier_at(BD12CmdList *list, VkPip
         bd12_cmd_add_memory_barrier(list, src_stage, src_access, dst_stage, dst_access);
         return;
     }
+    bd12_cmd_barrier_flush(list);   /* barriers kept pending (BEER_BD12_BARRIER_DEFER) come first */
     VkMemoryBarrier2 barrier = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
         .srcStageMask = src_stage,
@@ -261,9 +262,81 @@ void bd12_cmd_begin_query(BD12CmdList *list, VkQueryPool pool, uint32_t index)
     list->device->vk.CmdBeginQuery(list->command_buffer, pool, index, 0);
 }
 
+/* BEER_BD12_QUERY_IN_PASS=1 (opt-in): occlusion queries inside render passes. A query slot known to be reset (heap
+ * creation resets the pool; a resolve resets the slots it read, bd12_cmd_reset_queries) needs no vkCmdResetQueryPool
+ * at BeginQuery, so the open pass stays open: the query starts with the next draw, inside that draw's pass, and
+ * EndQuery ends it there. Unreal Engine 4 wraps nearly every draw in a query; ending the pass at each one cost SIFU
+ * 7,600 render passes per frame for 16,000 draws, every pass reloading its full-screen attachments. */
+int bd12_query_in_pass_enabled(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("BEER_BD12_QUERY_IN_PASS");
+        on = v && *v && strcmp(v, "0");
+        if (on) fprintf(stderr, "[BD12] occlusion queries recorded inside render passes\n");
+    }
+    return on;
+}
+
+int bd12_cmd_begin_query_in_pass(BD12CmdList *list, VkQueryPool pool, uint32_t index)
+{
+    if (!pool || list->pass_query_count >= sizeof(list->pass_queries) / sizeof(list->pass_queries[0])) return 0;
+    list->pass_queries[list->pass_query_count].pool = pool;
+    list->pass_queries[list->pass_query_count].index = index;
+    list->pass_queries[list->pass_query_count].state = 1;
+    list->pass_query_count++;
+    return 1;
+}
+
+/* After a draw opened (or kept) its pass: queries waiting for a draw begin inside it. */
+void bd12_cmd_pass_queries_start(BD12CmdList *list)
+{
+    for (uint32_t i = 0; i < list->pass_query_count; ++i)
+        if (list->pass_queries[i].state == 1) {
+            list->device->vk.CmdBeginQuery(list->command_buffer, list->pass_queries[i].pool,
+                                           list->pass_queries[i].index, 0);
+            list->pass_queries[i].state = 2;
+        }
+}
+
+/* Before the pass ends: a Vulkan query begun inside a pass must end inside it. Draws after this point are not
+ * counted (D3D12 lets a query span passes); logged, since an undercount could make a title cull visible objects. */
+void bd12_cmd_pass_queries_stop(BD12CmdList *list)
+{
+    for (uint32_t i = 0; i < list->pass_query_count; ++i)
+        if (list->pass_queries[i].state == 2) {
+            list->device->vk.CmdEndQuery(list->command_buffer, list->pass_queries[i].pool, list->pass_queries[i].index);
+            list->pass_queries[i].state = 3;
+            static _Atomic unsigned long early;
+            const unsigned long n = ++early;
+            if (n <= 5 || !(n % 10000))
+                fprintf(stderr, "[BD12] occlusion query ended early: its render pass closed before EndQuery (%lu so far)\n", n);
+        }
+}
+
+/* After a resolve read the slots: reset them for their next BeginQuery (outside a pass, ordered after the copy). */
+void bd12_cmd_reset_queries(BD12CmdList *list, VkQueryPool pool, uint32_t first, uint32_t count)
+{
+    if (!pool || !count) return;
+    bd12_cmd_end_rendering(list);
+    list->device->vk.CmdResetQueryPool(list->command_buffer, pool, first, count);
+}
+
 void bd12_cmd_end_query(BD12CmdList *list, VkQueryPool pool, uint32_t index)
 {
     if (!pool) return;
+    for (uint32_t i = 0; i < list->pass_query_count; ++i) {
+        if (list->pass_queries[i].pool != pool || list->pass_queries[i].index != index) continue;
+        const uint32_t state = list->pass_queries[i].state;
+        if (state == 1) {   /* no draw since BeginQuery: an empty query, wherever we are */
+            list->device->vk.CmdBeginQuery(list->command_buffer, pool, index, 0);
+            list->device->vk.CmdEndQuery(list->command_buffer, pool, index);
+        } else if (state == 2) {
+            list->device->vk.CmdEndQuery(list->command_buffer, pool, index);
+        }
+        list->pass_queries[i] = list->pass_queries[--list->pass_query_count];
+        return;
+    }
     bd12_cmd_end_rendering(list);
     list->device->vk.CmdEndQuery(list->command_buffer, pool, index);
 }

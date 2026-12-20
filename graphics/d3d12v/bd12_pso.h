@@ -31,6 +31,7 @@ typedef struct {
     float depth_bias_clamp, slope_bias;
     uint32_t depth_clip;
     uint32_t depth_enable, depth_write_mask, depth_func, stencil_enable;
+    uint32_t depth_bounds;                      /* DEPTH_STENCIL_DESC1.DepthBoundsTestEnable */
     uint8_t stencil_read_mask, stencil_write_mask;
     BD12PsoStencil stencil_front, stencil_back;
     uint32_t strip_cut, topology_type;

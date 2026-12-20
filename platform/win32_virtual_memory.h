@@ -40,6 +40,9 @@ void *beer_virtual_alloc(void *address, size_t size, uint32_t allocation_type,
 void *beer_virtual_alloc_aligned(size_t size, size_t alignment, uint32_t allocation_type,
                                  uint32_t protection);
 int beer_virtual_free(void *address, size_t size, uint32_t free_type);
+/* NT reservation-only surface: no legacy Win32 host-heap decommit fallback.
+ * Ownership validation and decommit execute under the same allocation lock. */
+int beer_virtual_free_tracked(void *address, size_t size, uint32_t free_type);
 /* Return 0 on success or an errno value. A NULL pages array resets the entire range. */
 int beer_virtual_write_watch(void *address, size_t size, int reset,
                              void **pages, size_t *count, uint32_t *granularity);

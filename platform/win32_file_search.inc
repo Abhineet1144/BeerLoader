@@ -238,9 +238,12 @@ static u64 __attribute__((ms_abi)) beer_GetFileAttributesExW(const u16 *name, u3
     struct stat sb;
     if (synthetic_system_module_base(narrow)) {
         /* CreateFile on this name opens Beer's generated module image (see synthetic_system_module_file),
-         * so its attributes describe that file too, never a same-named host file. The timestamps are
-         * the loader binary's, which produced the image. */
-        if (stat("/proc/self/exe", &sb) != 0) memset(&sb, 0, sizeof(sb));
+         * so its attributes describe that file too, never a same-named host file. The timestamps are fixed
+         * (2019-12-07, Windows 10 19045's release): copy protection hashes system-file attributes into its
+         * machine fingerprint (Denuvo queries ntdll.dll with NtQueryFullAttributesFile), and the loader
+         * binary's times used before changed with every build, so each rebuild re-activated the game. */
+        memset(&sb, 0, sizeof(sb));
+        sb.st_ctim.tv_sec = sb.st_atim.tv_sec = sb.st_mtim.tv_sec = 1575709800;
         sb.st_mode = S_IFREG | 0444;
         sb.st_size = FAKE_PE_SIZE;
     } else {
@@ -726,10 +729,12 @@ static u64 __attribute__((ms_abi)) beer_OpenProcess(u32 access, u32 inherit, u32
     if (pid && (pid == (u32)impl_GetCurrentProcessId() || kill((pid_t)pid, 0) == 0)) {
         u64 handle = beer_proc_alloc((pid_t)pid, 0);
         if (handle && inherit) handle_set_inheritable(handle, 1);
-        return handle;
+        return beer_process_query_trace(&g_last_error, BEER_PROCESS_QUERY_OPEN,
+                                        0, pid, 0, handle);
     }
     g_last_error = 87;                                      /* ERROR_INVALID_PARAMETER: no such process */
-    return 0;
+    return beer_process_query_trace(&g_last_error, BEER_PROCESS_QUERY_OPEN,
+                                    0, pid, 0, 0);
 }
 static u64 __attribute__((ms_abi)) beer_GetExitCodeProcess(u64 process, u32 *code)
 {
@@ -993,6 +998,19 @@ static u64 __attribute__((ms_abi)) beer_MessageBoxW(u64 owner, const u16 *text, 
     reg_narrow(title, t, sizeof(t)); reg_narrow(text, c, sizeof(c));
     fprintf(stderr, "[MSGBOX] \"%s\": %s\n", t, c);
     beer_log_guest_stack("MSGBOX");
+    if (getenv("BEER_MSGBOX_DUMP_IMAGE") && g_img) {   /* directory: the (decrypted) main image as it is now */
+        char path[512];
+        snprintf(path, sizeof(path), "%s/msgbox-image-%d.bin", getenv("BEER_MSGBOX_DUMP_IMAGE"), (int)getpid());
+        const int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        static u8 page[0x1000];
+        for (u64 off = 0; fd >= 0 && off < g_img_size; off += 0x1000) {
+            struct iovec local = { page, 0x1000 }, remote = { g_img + off, 0x1000 };
+            if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) != 0x1000) memset(page, 0, sizeof(page));
+            if (write(fd, page, 0x1000) != 0x1000) break;
+        }
+        if (fd >= 0) close(fd);
+        fprintf(stderr, "[MSGBOX] main image written to %s\n", path);
+    }
     { u64 automatic; if (beer_message_box_auto(type, &automatic)) return automatic; }
     int chosen = beer_message_box_dialog(t, c, type);
     return chosen >= 0 ? (u64)chosen : beer_message_box_result(type);

@@ -594,6 +594,14 @@ static VkResult com_bind_sparse(ComDevice *dev, uint32_t lane, VkImage image, co
     return result;
 }
 
+/* Signal-only queue operations without a submission (BEER_BD12_SIGNAL_CPU=1, see kept_process_locked). */
+static void kept_service(ComDevice *dev, int force);
+static uint32_t g_kept_count;       /* kept Signals not yet delivered */
+static uint32_t g_blocking_waits;   /* threads blocked in a fence wait outside the waiter list */
+static uint32_t kept_wait_list(ComDevice *dev, VkSemaphore *semaphores, uint64_t *values, uint32_t max);
+/* The waiter thread delivers kept Signals: it waits for their lanes' serials along with the fences. */
+static int waiter_delivers(const ComDevice *dev) { return dev->waiter_started && dev->waiter_wake; }
+
 /* Fence waiter: signals guest events when timeline values are reached. */
 
 /* Whether a waiter's condition holds: its fence reached the value, or (multiple fences) all / any of them did. */
@@ -671,7 +679,13 @@ static void *waiter_main(void *arg)
     ComDevice *dev = arg;
     pthread_mutex_lock(&dev->wait_lock);
     for (;;) {
-        while (!dev->waiters) pthread_cond_wait(&dev->wait_cond, &dev->wait_lock);
+        while (!dev->waiters && !(dev->waiter_wake && __atomic_load_n(&g_kept_count, __ATOMIC_ACQUIRE)))
+            pthread_cond_wait(&dev->wait_cond, &dev->wait_lock);
+        if (__atomic_load_n(&g_kept_count, __ATOMIC_ACQUIRE)) {   /* kept Signals whose serial has retired */
+            pthread_mutex_unlock(&dev->wait_lock);
+            kept_service(dev, 0);
+            pthread_mutex_lock(&dev->wait_lock);
+        }
         ComWaiter *ready = NULL, **link = &dev->waiters;
         while (*link) {
             ComWaiter *w = *link;
@@ -696,6 +710,7 @@ static void *waiter_main(void *arg)
             pthread_mutex_lock(&dev->wait_lock);
             continue;
         }
+        if (!dev->waiter_wake && !dev->waiters) continue;
         if (!dev->waiter_wake) {   /* no wake semaphore: poll the first pending fence (1 ms steps) */
             uint64_t value = 0;
             ComFence *first = waiter_pending(dev->waiters, &value);
@@ -727,6 +742,7 @@ static void *waiter_main(void *arg)
             }
         }
         const uint32_t fence_count = n;
+        n += kept_wait_list(dev, semaphores + n, values + n, MAX_WAIT - 1 - n);   /* lanes of kept Signals */
         semaphores[n] = dev->waiter_wake->semaphore;
         values[n++] = dev->waiter_wake_value + 1;
         BD12Device *bd = dev->waiter_wake->device;
@@ -780,7 +796,9 @@ static void queue_waiter(ComDevice *dev, ComWaiter *w)
                                        .value = ++dev->waiter_wake_value };
         bd->vk.SignalSemaphore(bd->device, &info);
     }
+    const int delivers = waiter_delivers(dev);
     pthread_mutex_unlock(&dev->wait_lock);
+    kept_service(dev, !delivers);   /* without the thread's delivery, a kept Signal this waiter needs goes to the GPU */
 }
 
 /* Fence ------------------------------------------------------------------- */
@@ -810,6 +828,7 @@ static HR MS fence_query(ComObj *s, const uint8_t *r, void **o)
 { return com_obj_query(s, r, o, iid_fence, NULL); }
 static uint64_t MS fence_completed(ComFence *f)
 {
+    kept_service(f->obj.dev, 0);
     const uint64_t calls = __atomic_add_fetch(&g_bd12_fence_completed_calls, 1, __ATOMIC_RELAXED);
     const uint64_t value = bd12_fence_completed(f->fence);
     if (fence_diag() && ++f->polls == 100000)   /* a fence a polling loop keeps waiting on */
@@ -835,13 +854,17 @@ static HR MS fence_set_event(ComFence *f, uint64_t value, uint64_t event)
     if (fence_diag())
         fprintf(stderr, "[FENCE] SetEventOnCompletion fence=%p value=%llu completed=%llu event=0x%llx\n", (void *)f,
                 (unsigned long long)value, (unsigned long long)bd12_fence_completed(f->fence), (unsigned long long)event);
+    kept_service(f->obj.dev, 0);
     if (bd12_fence_completed(f->fence) >= value) {
         SignalEventFn signal = beer_d3d12_get_event_signaler();
         if (signal && event) signal(event);
         return HR_OK;
     }
     if (!event) {
+        __atomic_add_fetch(&g_blocking_waits, 1, __ATOMIC_SEQ_CST);
+        kept_service(f->obj.dev, 1);
         bd12_fence_wait(f->fence, value, UINT64_MAX);
+        __atomic_sub_fetch(&g_blocking_waits, 1, __ATOMIC_SEQ_CST);
         return HR_OK;
     }
     add_waiter(f->obj.dev, f, value, event);
@@ -879,6 +902,7 @@ static HR MS dev_set_event_multiple(ComDevice *self, ComFence *const *fences, co
     if (fence_diag())
         fprintf(stderr, "[FENCE] SetEventOnMultipleFenceCompletion count=%u %s event=0x%llx\n", count,
                 w->any ? "any" : "all", (unsigned long long)event);
+    kept_service(self, 0);
     if (waiter_ready(w)) {
         SignalEventFn signal = beer_d3d12_get_event_signaler();
         if (signal && event) signal(event);
@@ -886,11 +910,14 @@ static HR MS dev_set_event_multiple(ComDevice *self, ComFence *const *fences, co
         return HR_OK;
     }
     if (!event) {                                  /* block until the condition holds */
+        __atomic_add_fetch(&g_blocking_waits, 1, __ATOMIC_SEQ_CST);
+        kept_service(self, 1);
         while (!waiter_ready(w)) {
             uint64_t value = 0;
             ComFence *pending = waiter_pending(w, &value);
             bd12_fence_wait(pending->fence, value, w->any ? 1000000 : UINT64_MAX);
         }
+        __atomic_sub_fetch(&g_blocking_waits, 1, __ATOMIC_SEQ_CST);
         waiter_free(w);
         return HR_OK;
     }
@@ -936,8 +963,21 @@ typedef struct QueueOp {
     ComResource *texture;         /* QUEUE_OP_PRESENT (referenced while held) */
     uint64_t call_ns;             /* BEER_FENCE_LATENCY: when the game called Signal */
     long call_tid;                /* BEER_FENCE_LATENCY: host thread that called it */
+    struct QueueTiles *tiles;     /* QUEUE_OP_TILES: UpdateTileMappings arguments (resource and heap referenced) */
 } QueueOp;
-enum { QUEUE_OP_EXECUTE, QUEUE_OP_SIGNAL, QUEUE_OP_WAIT, QUEUE_OP_PRESENT };
+enum { QUEUE_OP_EXECUTE, QUEUE_OP_SIGNAL, QUEUE_OP_WAIT, QUEUE_OP_PRESENT, QUEUE_OP_TILES };
+
+/* UpdateTileMappings is a queue operation: a queue holding earlier work (behind a Wait) applies it in order, after
+ * that work, or held lists still writing a heap tile's previous owner would land in the tile's new resource. */
+typedef struct QueueTiles {
+    struct ComResource *res;
+    struct ComHeap *heap;
+    uint32_t regions, ranges;
+    uint32_t *coords, *range_flags, *heap_starts, *range_counts;
+    uint8_t *sizes;
+} QueueTiles;
+static void queue_tiles_apply(struct ComQueue *q, QueueTiles *t);
+static void queue_tiles_free(QueueTiles *t);
 
 typedef struct ComQueue {
     ComObj obj;
@@ -947,7 +987,18 @@ typedef struct ComQueue {
     QueueOp *held;                /* in submission order; guarded by dev->defer_lock */
     uint32_t held_count, held_capacity;
     struct ComQueue *next_deferred;
+    int last_kind;                /* previous queue_run_op kind (submit-mix counters, BEER_BD12_PROF) */
+    /* BEER_BD12_SUBMIT_BATCH: Waits and lists held for the next submission on this queue (queue_batch_*). */
+    pthread_mutex_t batch_lock;
+    BD12CmdList *batch_lists[64];
+    uint32_t batch_list_count;
+    BD12FenceOp batch_waits[8];
+    uint32_t batch_wait_count;
 } ComQueue;
+
+/* Submit mix per BEER_BD12_PROF window: executes, signals, signals right after an execute on the same queue,
+ * waits, presents. */
+uint64_t g_bd12_qop_counts[5];
 
 static Bd12ImagePresenter g_presenter;
 void bd12_com_set_image_presenter(Bd12ImagePresenter p) { g_presenter = p; }
@@ -955,14 +1006,17 @@ Bd12ImagePresenter bd12_com_get_image_presenter(void) { return g_presenter; }
 
 static void queue_release_op(QueueOp *op)
 {
+    if (op->tiles) queue_tiles_free(op->tiles);
     free(op->lists);
     if (op->fence) com_release(&op->fence->obj);
     if (op->texture) com_release(&op->texture->obj);
 }
+static void queue_batch_flush(struct ComQueue *q);
 static void queue_destroy(ComObj *o)
 {
     ComQueue *q = (ComQueue *)o;
     ComDevice *dev = q->obj.dev;
+    queue_batch_flush(q);
     if (dev) {
         pthread_mutex_lock(&dev->defer_lock);
         for (ComQueue **link = &dev->deferred; *link; link = &(*link)->next_deferred)
@@ -998,9 +1052,239 @@ static int queue_wait_ready(const QueueOp *op)
     return __atomic_load_n(&op->fence->fence->signaled, __ATOMIC_ACQUIRE) >= op->value;
 }
 
+/* Signal-only operations without a submission (opt-in BEER_BD12_SIGNAL_CPU=1). A Signal with no list before it on
+ * its queue was a vkQueueSubmit of its own: PBZ makes ~47 per frame, and each submission leaves the GPU idle for
+ * ~6-13 us (submitbench: 100 extra signal-only submissions cost 0.7 ms). D3D12 completes such a Signal when the
+ * queue's earlier work has finished, so:
+ *  - the lane's last submission has already retired: the fence is signalled from the CPU at once;
+ *  - otherwise the Signal is kept with that submission's serial and signalled from the CPU once the serial has
+ *    retired: by the fence waiter thread, which waits for the lanes' serials of kept Signals along with the fences
+ *    (waiter_main), or by the next look at any fence (GetCompletedValue, SetEventOnCompletion, a queue operation).
+ * Nothing but the waiter thread's events may block on a kept Signal: one is kept only while no blocking fence wait
+ * and no held queue operation exists (and, before the waiter thread runs, no event waiter), and registering any of
+ * those (or a queue Wait) first sends every kept Signal as the submission it used to be. A kept Signal whose fence gets a higher value submitted
+ * meanwhile is dropped: that value covers it (it then completes with that submission, not before it). */
+typedef struct KeptSignal { ComDevice *dev; ComFence *fence; uint64_t value, after; uint32_t lane; } KeptSignal;
+enum { KEPT_MAX = 16 };
+static pthread_mutex_t g_kept_lock = PTHREAD_MUTEX_INITIALIZER;
+static KeptSignal g_kept[KEPT_MAX];
+static uint64_t g_signal_stats[6];   /* signalled at once, kept, delivered by a look, sent as a submission, covered, refused */
+static int signal_cpu_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("BEER_BD12_SIGNAL_CPU"); on = v && *v && strcmp(v, "0"); }
+    return on;
+}
+static void signal_stats_note(uint32_t slot)
+{
+    const uint64_t n = __atomic_add_fetch(&g_signal_stats[slot], 1, __ATOMIC_RELAXED);
+    if (slot <= 1 && !((g_signal_stats[0] + g_signal_stats[1]) & 8191) && n)
+        fprintf(stderr, "[BD12] signal-only operations: %llu signalled from the CPU at once, %llu kept (%llu delivered by "
+                "a look, %llu sent as a submission, %llu covered by a later value), %llu submitted as before\n",
+                (unsigned long long)g_signal_stats[0], (unsigned long long)g_signal_stats[1],
+                (unsigned long long)g_signal_stats[2], (unsigned long long)g_signal_stats[3],
+                (unsigned long long)g_signal_stats[4], (unsigned long long)g_signal_stats[5]);
+}
+/* CPU signal, serialized with submissions so no higher value of the fence is submitted between claim and signal. */
+static void signal_from_cpu(ComDevice *dev, BD12Fence *fence, uint64_t value)
+{
+    pthread_mutex_lock(&dev->submit_lock);
+    bd12_fence_signal_cpu(fence, value);
+    pthread_mutex_unlock(&dev->submit_lock);
+}
+/* Delivers kept Signals whose lane has retired their serial; with `force`, sends the others as submissions.
+ * Returns nonzero when a fence was signalled or submitted. Caller holds g_kept_lock. */
+static int kept_process_locked(int force)
+{
+    uint32_t keep = 0;
+    int delivered = 0;
+    const uint32_t count = g_kept_count;
+    for (uint32_t i = 0; i < count; ++i) {
+        KeptSignal k = g_kept[i];
+        ComLane *l = &k.dev->lanes[k.lane];
+        if (__atomic_load_n(&k.fence->fence->signaled, __ATOMIC_ACQUIRE) >= k.value) {
+            signal_stats_note(4);
+        } else if (bd12_fence_completed(l->retire) >= k.after) {
+            signal_from_cpu(k.dev, k.fence->fence, k.value);
+            signal_stats_note(2);
+            delivered = 1;
+        } else if (force) {
+            const BD12FenceOp signal = { k.fence->fence, k.value };
+            com_submit(k.dev, k.lane, NULL, 0, NULL, 0, &signal, 1);
+            signal_stats_note(3);
+            delivered = 1;
+        } else {
+            g_kept[keep++] = k;
+            continue;
+        }
+        com_release(&k.fence->obj);
+    }
+    __atomic_store_n(&g_kept_count, keep, __ATOMIC_RELEASE);
+    return delivered;
+}
+static void kept_service(ComDevice *dev, int force)
+{
+    if (!__atomic_load_n(&g_kept_count, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&g_kept_lock);
+    const int delivered = kept_process_locked(force);
+    pthread_mutex_unlock(&g_kept_lock);
+    if (delivered) queue_flush_deferred(dev);   /* a queue Wait held for it can go */
+}
+/* For the waiter thread: the lane serials kept Signals wait for. */
+static uint32_t kept_wait_list(ComDevice *dev, VkSemaphore *semaphores, uint64_t *values, uint32_t max)
+{
+    uint32_t n = 0;
+    if (!__atomic_load_n(&g_kept_count, __ATOMIC_ACQUIRE)) return 0;
+    pthread_mutex_lock(&g_kept_lock);
+    for (uint32_t i = 0; i < g_kept_count && n < max; ++i) {
+        if (g_kept[i].dev != dev) continue;
+        semaphores[n] = dev->lanes[g_kept[i].lane].retire->semaphore;
+        values[n++] = g_kept[i].after;
+    }
+    pthread_mutex_unlock(&g_kept_lock);
+    return n;
+}
+/* Makes the waiter thread look at the kept Signals again. */
+static void waiter_poke(ComDevice *dev)
+{
+    pthread_mutex_lock(&dev->wait_lock);
+    if (waiter_delivers(dev)) {
+        pthread_cond_signal(&dev->wait_cond);
+        BD12Device *bd = dev->waiter_wake->device;
+        VkSemaphoreSignalInfo info = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
+                                       .semaphore = dev->waiter_wake->semaphore,
+                                       .value = ++dev->waiter_wake_value };
+        bd->vk.SignalSemaphore(bd->device, &info);
+    }
+    pthread_mutex_unlock(&dev->wait_lock);
+}
+/* A Signal with nothing pending on its queue: 1 when it was signalled from the CPU or kept, 0 to submit it. */
+static int signal_without_submit(ComQueue *q, const QueueOp *op)
+{
+    ComDevice *dev = q->obj.dev;
+    const uint32_t lane = q->lane < dev->lane_count ? q->lane : 0;
+    ComLane *l = &dev->lanes[lane];
+    BD12Fence *fence = op->fence->fence;
+    if (!l->retire) return 0;
+    const uint64_t after = __atomic_load_n(&l->submitted, __ATOMIC_ACQUIRE);
+    int done = 0, kept = 0;
+    const int delivers = waiter_delivers(dev);
+    pthread_mutex_lock(&g_kept_lock);
+    if (__atomic_load_n(&fence->signaled, __ATOMIC_ACQUIRE) >= op->value) {
+        done = 1;                                   /* cannot advance the fence: nothing to deliver */
+    } else if (!after || bd12_fence_completed(l->retire) >= after) {
+        signal_from_cpu(dev, fence, op->value);
+        signal_stats_note(0);
+        done = 1;
+    } else if ((delivers || !dev->waiters) && !dev->deferred && !__atomic_load_n(&g_blocking_waits, __ATOMIC_SEQ_CST)) {
+        uint32_t i = 0;
+        while (i < g_kept_count && g_kept[i].fence != op->fence) ++i;
+        if (i < g_kept_count) {
+            if (g_kept[i].dev == dev && g_kept[i].lane == lane) {   /* a higher value of a fence already kept */
+                g_kept[i].value = op->value;
+                g_kept[i].after = after;
+                done = 1;
+            }
+        } else if (g_kept_count < KEPT_MAX) {
+            com_add_ref(&op->fence->obj);
+            g_kept[g_kept_count] = (KeptSignal){ dev, op->fence, op->value, after, lane };
+            __atomic_store_n(&g_kept_count, g_kept_count + 1, __ATOMIC_RELEASE);
+            done = 1;
+        }
+        if (done) { signal_stats_note(1); kept = 1; }
+    }
+    if (!done) signal_stats_note(5);
+    pthread_mutex_unlock(&g_kept_lock);
+    if (kept && delivers) waiter_poke(dev);
+    return done;
+}
+
+/* Submission batching (default on; BEER_BD12_SUBMIT_BATCH=0 sends every operation on its own). Each Execute, Signal
+ * and Wait used to be its own vkQueueSubmit2: PBZ makes ~225 per frame (52 Execute, each followed by a Signal; 71
+ * cross-queue Waits) and the GPU had nothing in flight ~15% of the frame. Now a Wait is kept for the next Execute on its queue and an Execute for the next
+ * operation on it, so Wait + Execute + Signal go out as one submission. A Signal is never kept: it submits what is
+ * pending with it at once, so fences (other queues' Waits, CPU waits) see it exactly as soon as before; kept lists
+ * can only be awaited through a later Signal, which sends them. Present, tile mappings and queue destruction send
+ * what is pending first. */
+static int submit_batch_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("BEER_BD12_SUBMIT_BATCH"); on = !(v && !strcmp(v, "0")); }
+    return on;
+}
+/* Sends what this queue holds, with `signal` (may be NULL) at the end. Caller holds q->batch_lock. */
+static HR queue_batch_send_locked(ComQueue *q, const BD12FenceOp *signal)
+{
+    if (!q->batch_list_count && !q->batch_wait_count && !signal) return HR_OK;
+    const VkResult r = com_submit(q->obj.dev, q->lane, q->batch_lists, q->batch_list_count, q->batch_waits,
+                                  q->batch_wait_count, signal, signal ? 1u : 0u);
+    q->batch_list_count = q->batch_wait_count = 0;
+    return r == VK_SUCCESS ? HR_OK : HR_E_FAIL;
+}
+static void queue_batch_flush(ComQueue *q)
+{
+    if (!submit_batch_on()) return;
+    pthread_mutex_lock(&q->batch_lock);
+    queue_batch_send_locked(q, NULL);
+    pthread_mutex_unlock(&q->batch_lock);
+}
+static HR queue_batch_op(ComQueue *q, QueueOp *op)
+{
+    HR hr = HR_OK;
+    pthread_mutex_lock(&q->batch_lock);
+    switch (op->kind) {
+    case QUEUE_OP_EXECUTE:
+        for (uint32_t i = 0; i < op->count && hr == HR_OK; ++i) {
+            if (q->batch_list_count == 64) hr = queue_batch_send_locked(q, NULL);
+            q->batch_lists[q->batch_list_count++] = op->lists[i];
+        }
+        break;
+    case QUEUE_OP_WAIT:
+        /* Waits go before the lists of their submission: send held lists first (D3D12 orders them before it). */
+        if (q->batch_list_count || q->batch_wait_count == 8) hr = queue_batch_send_locked(q, NULL);
+        q->batch_waits[q->batch_wait_count++] = (BD12FenceOp){ op->fence->fence, op->value };
+        break;
+    case QUEUE_OP_SIGNAL: {
+        if (signal_cpu_on() && !q->batch_list_count && !q->batch_wait_count && signal_without_submit(q, op)) break;
+        const BD12FenceOp signal = { op->fence->fence, op->value };
+        hr = queue_batch_send_locked(q, &signal);
+        break;
+    }
+    default:
+        hr = queue_batch_send_locked(q, NULL);
+        break;
+    }
+    pthread_mutex_unlock(&q->batch_lock);
+    return hr;
+}
+
 static HR queue_run_op(ComQueue *q, QueueOp *op)
 {
     ComDevice *dev = q->obj.dev;
+    {
+        static const int slot[] = { 0, 1, 3, 4 };
+        if (op->kind >= 0 && op->kind <= QUEUE_OP_PRESENT)
+            __atomic_add_fetch(&g_bd12_qop_counts[slot[op->kind]], 1, __ATOMIC_RELAXED);
+        if (op->kind == QUEUE_OP_SIGNAL && q->last_kind == QUEUE_OP_EXECUTE)
+            __atomic_add_fetch(&g_bd12_qop_counts[2], 1, __ATOMIC_RELAXED);
+        q->last_kind = op->kind;
+    }
+    if (op->kind == QUEUE_OP_TILES) {   /* flushes the batch itself, then binds in queue order */
+        queue_tiles_apply(q, op->tiles);
+        return HR_OK;
+    }
+    if (submit_batch_on()) {
+        if (op->kind == QUEUE_OP_SIGNAL && fence_latency_ns()) {
+            const uint32_t i = (uint32_t)(op->value & 15);
+            op->fence->sig_ns[i] = mono_ns();
+            op->fence->sig_call_ns[i] = op->call_ns ? op->call_ns : op->fence->sig_ns[i];
+            op->fence->sig_value[i] = op->value;
+        }
+        const HR hr = queue_batch_op(q, op);
+        if (op->kind != QUEUE_OP_PRESENT) return hr;
+        if (hr != HR_OK) return hr;   /* PRESENT: pending work sent, now present */
+        return present_epilogue(q, op->texture);
+    }
     switch (op->kind) {
     case QUEUE_OP_EXECUTE:
         for (uint32_t done = 0; done < op->count; done += 64) {
@@ -1079,6 +1363,7 @@ static void queue_flush_deferred(ComDevice *dev)
 static HR queue_push(ComQueue *q, QueueOp *op)
 {
     ComDevice *dev = q->obj.dev;
+    kept_service(dev, op->kind == QUEUE_OP_WAIT);   /* a Wait may be for a kept Signal: send those first */
     pthread_mutex_lock(&dev->defer_lock);
     if (!q->held_count && !(op->kind == QUEUE_OP_WAIT && !queue_wait_ready(op))) {
         pthread_mutex_unlock(&dev->defer_lock);
@@ -1108,6 +1393,7 @@ static HR queue_push(ComQueue *q, QueueOp *op)
     }
     q->held[q->held_count++] = *op;
     pthread_mutex_unlock(&dev->defer_lock);
+    kept_service(dev, 1);   /* held work may be waiting for a Signal kept since the check above */
     return HR_OK;
 }
 static void MS queue_execute(ComQueue *q, uint32_t count, ComObj *const *lists)
@@ -1224,9 +1510,11 @@ static void MS dev_get_resource_tiling(ComDevice *self, ComResource *r, uint32_t
                                        uint8_t *tilings);
 static uint32_t rd32(const uint8_t *p);
 /* A heap whose tiles a sparse resource maps must outlive the resource's use of it: the resource holds it. */
+static pthread_mutex_t g_tile_hold_lock = PTHREAD_MUTEX_INITIALIZER;   /* not defer_lock: runs under it (QUEUE_OP_TILES) */
 static void sparse_hold_heap(ComDevice *dev, ComResource *r, ComHeap *heap)
 {
-    pthread_mutex_lock(&dev->defer_lock);
+    (void)dev;
+    pthread_mutex_lock(&g_tile_hold_lock);
     int known = 0;
     for (uint32_t i = 0; i < r->tile_heap_count; ++i) known |= r->tile_heaps[i] == heap;
     if (!known && r->tile_heap_count == r->tile_heap_capacity) {
@@ -1238,7 +1526,7 @@ static void sparse_hold_heap(ComDevice *dev, ComResource *r, ComHeap *heap)
         r->tile_heaps[r->tile_heap_count++] = heap;
         com_add_ref(&heap->obj);
     }
-    pthread_mutex_unlock(&dev->defer_lock);
+    pthread_mutex_unlock(&g_tile_hold_lock);
 }
 
 /* UpdateTileMappings on a sparse buffer: tile n is bytes [n * 64 KiB, (n + 1) * 64 KiB); a region's start
@@ -1293,9 +1581,18 @@ static void sparse_update_buffer_tiles(ComQueue *q, ComResource *r, uint32_t reg
             }
             binds[bound++] = (VkSparseMemoryBind){ .resourceOffset = tile * 65536, .size = 65536,
                                                    .memory = memory, .memoryOffset = offset };
+            {   static int full = -1;   /* BEER_TILE_LOG=2: every buffer tile bind */
+                if (full < 0) { const char *v = getenv("BEER_TILE_LOG"); full = v && atoi(v) >= 2; }
+                if (full)
+                    fprintf(stderr, "[BD12 TILEB] buf=%p tile %llu -> %s heap=%p heap tile %llu (flag %u, lane %u)\n",
+                            (void *)b, (unsigned long long)tile, memory ? "map" : "NULL", (void *)heap,
+                            memory ? (unsigned long long)(offset - heap->heap->base) / 65536 : 0ull, flag,
+                            (unsigned)q->lane);
+            }
         }
     }
     if (mapped_any && heap) sparse_hold_heap(q->obj.dev, r, heap);
+    if (bound) queue_batch_flush(q);   /* held lists come before the bind in queue order */
     if (bound) com_bind_sparse(q->obj.dev, q->lane, VK_NULL_HANDLE, NULL, b->buffer, binds, bound);
     {   static _Atomic uint64_t calls, tiles;
         const uint64_t n = atomic_fetch_add(&calls, 1) + 1, t = atomic_fetch_add(&tiles, bound) + bound;
@@ -1411,6 +1708,7 @@ static void sparse_update_tile_mappings(ComQueue *q, ComResource *r, uint32_t re
         }
     }
     if (mapped_any && heap) sparse_hold_heap(q->obj.dev, r, heap);
+    if (bound) queue_batch_flush(q);   /* held lists come before the bind in queue order */
     if (bound) com_bind_sparse(q->obj.dev, q->lane, im->image, binds, VK_NULL_HANDLE, NULL, bound);
     {   static _Atomic uint64_t calls, tiles;
         const uint64_t n = atomic_fetch_add(&calls, 1) + 1, t = atomic_fetch_add(&tiles, bound) + bound;
@@ -1422,6 +1720,23 @@ static void sparse_update_tile_mappings(ComQueue *q, ComResource *r, uint32_t re
     free(binds);
 }
 
+static void queue_tiles_apply(ComQueue *q, QueueTiles *t)
+{
+    ComResource *r = t->res;
+    if (r->image && r->image->sparse)
+        sparse_update_tile_mappings(q, r, t->regions, t->coords, t->sizes, t->heap, t->ranges, t->range_flags,
+                                    t->heap_starts, t->range_counts);
+    else if (r->buffer && r->buffer->sparse)
+        sparse_update_buffer_tiles(q, r, t->regions, t->coords, t->sizes, t->heap, t->ranges, t->range_flags,
+                                   t->heap_starts, t->range_counts);
+}
+static void queue_tiles_free(QueueTiles *t)
+{
+    com_release(&t->res->obj);
+    if (t->heap) com_release(&t->heap->obj);
+    free(t);
+}
+
 /* UpdateTileMappings: still a no-op (fully resident). BEER_TILE_LOG=1 logs what is asked for (first calls in detail,
  * then at powers of two) and any placed resource sharing a tile-mapped heap. */
 static void MS queue_update_tile_mappings(ComQueue *q, ComResource *r, uint32_t regions, const uint32_t *coords,
@@ -1429,12 +1744,36 @@ static void MS queue_update_tile_mappings(ComQueue *q, ComResource *r, uint32_t 
                                           const uint32_t *range_flags, const uint32_t *heap_starts,
                                           const uint32_t *range_counts, uint32_t flags)
 {
-    if (r && r->obj.kind == COM_RESOURCE && r->image && r->image->sparse)
-        sparse_update_tile_mappings(q, r, regions, coords, sizes, heap, ranges, range_flags, heap_starts, range_counts);
-    else if (r && r->obj.kind == COM_RESOURCE && r->buffer && r->buffer->sparse)
-        sparse_update_buffer_tiles(q, r, regions, coords, sizes, heap, ranges, range_flags, heap_starts, range_counts);
-    else
+    {   /* Diagnostic: a tile mapping while this queue still holds earlier operations (behind an unsatisfied Wait)
+         * is held behind them (QUEUE_OP_TILES). */
+        pthread_mutex_lock(&q->obj.dev->defer_lock);
+        const uint32_t held = q->held_count;
+        pthread_mutex_unlock(&q->obj.dev->defer_lock);
+        static _Atomic uint32_t early;
+        if (held && atomic_fetch_add(&early, 1) < 64)
+            fprintf(stderr, "[BD12 TILE] UpdateTileMappings on queue type %u while it holds %u ops: applied after them (queue order)\n",
+                    q->desc[0], held);
+    }
+    if (r && r->obj.kind == COM_RESOURCE && ((r->image && r->image->sparse) || (r->buffer && r->buffer->sparse))) {
+        const uint32_t nr = ranges ? ranges : 0;
+        const size_t bytes = sizeof(QueueTiles) + (coords ? 16ull * regions : 0) + (sizes ? 16ull * regions : 0) +
+                             4ull * nr * ((range_flags != NULL) + (heap_starts != NULL) + (range_counts != NULL));
+        QueueTiles *t = calloc(1, bytes);
+        if (!t) return;
+        uint8_t *p = (uint8_t *)(t + 1);
+        t->regions = regions; t->ranges = ranges;
+        if (coords) { t->coords = (uint32_t *)p; memcpy(p, coords, 16ull * regions); p += 16ull * regions; }
+        if (sizes) { t->sizes = p; memcpy(p, sizes, 16ull * regions); p += 16ull * regions; }
+        if (range_flags) { t->range_flags = (uint32_t *)p; memcpy(p, range_flags, 4ull * nr); p += 4ull * nr; }
+        if (heap_starts) { t->heap_starts = (uint32_t *)p; memcpy(p, heap_starts, 4ull * nr); p += 4ull * nr; }
+        if (range_counts) { t->range_counts = (uint32_t *)p; memcpy(p, range_counts, 4ull * nr); p += 4ull * nr; }
+        t->res = r; com_add_ref(&r->obj);
+        t->heap = heap; if (heap) com_add_ref(&heap->obj);
+        QueueOp op = { .kind = QUEUE_OP_TILES, .tiles = t };
+        queue_push(q, &op);
+    } else {
         queue_tile_noop();
+    }
     static int log = -1;
     if (log < 0) log = getenv("BEER_TILE_LOG") != NULL;
     if (heap && !atomic_load(&heap->tile_mapped) && !atomic_exchange(&heap->tile_mapped, 1)) {
@@ -1888,6 +2227,7 @@ static HR create_resource_impl(ComDevice *dev, ComHeap *heap, uint64_t heap_offs
             if (!r->buffer) r->buffer = bd12_buffer_create_committed(dev->bd, type, r->width);
         }
         if (!r->buffer) goto fail;
+        if (state == 0x400000u) bd12_mon_retag_buffer(r->buffer, BD12_MON_RAYTRACING);   /* acceleration structure */
     } else {
         BD12ImageDesc image_desc;
         if (getenv("BEER_BD12_RES_LOG"))
@@ -2310,6 +2650,7 @@ static HR MS dev_create_queue(ComDevice *self, const uint32_t *desc,
     ComQueue *q = calloc(1, sizeof(*q));
     if (!q) return HR_E_OUTOFMEMORY;
     com_obj_init(&q->obj, COM_QUEUE, queue_vtable, self, queue_destroy);
+    pthread_mutex_init(&q->batch_lock, NULL);
     q->downlevel.vtable = downlevel_vtable;
     if (desc) memcpy(q->desc, desc, sizeof(q->desc));
     /* D3D12_COMMAND_LIST_TYPE: 0 DIRECT, 2 COMPUTE, 3 COPY. Each type gets its own Vulkan queue when there are
@@ -2589,6 +2930,11 @@ static HR dev_check_feature_impl(ComDevice *self, uint32_t feature, void *data, 
         uint32_t *f = data;
         if (f[0] > 3) f[0] = 3;
         if (!f[0]) return HR_E_INVALIDARG;
+        return HR_OK;
+    }
+    if (feature == 18 && size >= 8) {                              /* OPTIONS2 */
+        memset(data, 0, size);
+        ((uint32_t *)data)[0] = bd12_depth_bounds_enabled();       /* DepthBoundsTestSupported */
         return HR_OK;
     }
     if (feature == 21 && size >= 20) {                             /* OPTIONS3 */
@@ -3429,7 +3775,7 @@ static HR MS dev_create_query_heap(ComDevice *self, const uint32_t *desc,
     if (!h) return HR_E_OUTOFMEMORY;
     h->heap_type = desc[0];
     h->count = desc[1];
-    h->written = calloc(h->count ? h->count : 1, 1);
+    h->written = calloc(h->count ? 2 * (size_t)h->count : 1, 1);   /* + per-slot "begun since reset" (QUERY_IN_PASS) */
     /* Occlusion and timestamp heaps are real Vulkan pools; pipeline and
      * stream-output statistics keep the zero-filled behaviour. */
     if (h->written && h->count && (h->heap_type == 0 || h->heap_type == 1)) {
@@ -4310,11 +4656,20 @@ typedef struct ComSwapChain {
     ComResource *buffers[SC_MAX_BUFFERS];
     uint32_t index, present_count, max_latency, fullscreen, source_w, source_h;
     uint64_t waitable;
+    int waitable_is_semaphore;
 } ComSwapChain;
 
 static uint64_t (*g_event_factory)(void);
 static void *g_dxgi_factory_object;
 void bd12_com_set_event_factory(uint64_t (*fn)(void)) { g_event_factory = fn; }
+static uint64_t (*g_latency_create)(uint32_t, uint32_t);
+static void (*g_latency_release)(uint64_t, uint32_t);
+static void (*g_latency_close)(uint64_t);
+void bd12_com_set_latency_semaphore(uint64_t (*create)(uint32_t, uint32_t), void (*release_bounded)(uint64_t, uint32_t),
+                                    void (*close)(uint64_t))
+{
+    g_latency_create = create; g_latency_release = release_bounded; g_latency_close = close;
+}
 void bd12_com_set_dxgi_factory(void *factory) { g_dxgi_factory_object = factory; }
 /* The loader's IDXGIOutput for the one monitor: GetContainingOutput answers it, as Windows answers the output the
  * window is on. RE Engine leaves borderless and fullscreen modes (back to a captioned window) when it gets none. */
@@ -4365,6 +4720,7 @@ static void swapchain_destroy(ComObj *o)
 {
     ComSwapChain *sc = (ComSwapChain *)o;
     swapchain_release_buffers(sc);
+    if (sc->waitable && sc->waitable_is_semaphore && g_latency_close) g_latency_close(sc->waitable);
     if (sc->queue) com_release(&sc->queue->obj);
     free(sc);
 }
@@ -4428,6 +4784,8 @@ static HR MS sc_present(ComSwapChain *sc, uint32_t sync, uint32_t flags)
     }
     sc->index = (sc->index + 1) % (sc->buffer_count ? sc->buffer_count : 1);
     ++sc->present_count;
+    /* A queued frame returns its latency slot (bounded by the maximum frame latency). */
+    if (sc->waitable_is_semaphore && g_latency_release) g_latency_release(sc->waitable, sc->max_latency);
     return hr == HR_E_NOTIMPL ? HR_OK : hr;     /* no presenter attached: nothing to show, not an error */
 }
 static HR MS sc_present1(ComSwapChain *sc, uint32_t sync, uint32_t flags, const void *params)
@@ -4578,7 +4936,10 @@ static HR MS sc_get_source_size(ComSwapChain *sc, uint32_t *w, uint32_t *h)
 static HR MS sc_set_max_latency(ComSwapChain *sc, uint32_t n)
 {
     if (!n || n > 16) return HR_E_INVALIDARG;
+    const uint32_t old = sc->max_latency;
     sc->max_latency = n;
+    if (sc->waitable_is_semaphore && g_latency_release)       /* a larger budget is available at once */
+        for (uint32_t i = old; i < n; ++i) g_latency_release(sc->waitable, n);
     return HR_OK;
 }
 static HR MS sc_get_max_latency(ComSwapChain *sc, uint32_t *n)
@@ -4661,7 +5022,14 @@ uint64_t bd12_com_create_swapchain(void *queue_object, const uint8_t *desc, void
     com_obj_init(&sc->obj, COM_SWAPCHAIN_KIND, swapchain_vtable, queue->obj.dev, swapchain_destroy);
     HR hr = swapchain_create_buffers(sc);
     if (hr != HR_OK) { swapchain_destroy(&sc->obj); return hr; }
-    if ((sc->flags & 0x40 /* FRAME_LATENCY_WAITABLE_OBJECT */) && g_event_factory) sc->waitable = g_event_factory();
+    /* DXGI's waitable object is a semaphore holding the free frame-latency slots (initially the maximum latency, 1):
+     * a wait takes a slot and each Present returns one. Streamline DLSS-G drains it with WaitForSingleObject(h, 0)
+     * until WAIT_TIMEOUT; the always-signaled event used before never ran out and FH6's render thread spun forever. */
+    if ((sc->flags & 0x40 /* FRAME_LATENCY_WAITABLE_OBJECT */) && g_latency_create) {
+        sc->waitable = g_latency_create(sc->max_latency, 16);
+        sc->waitable_is_semaphore = sc->waitable != 0;
+    }
+    if ((sc->flags & 0x40) && !sc->waitable && g_event_factory) sc->waitable = g_event_factory();
     fprintf(stderr, "[BD12] swapchain %ux%u format=%u buffers=%u hwnd=%llx flags=0x%x waitable=%llx\n", sc->width,
             sc->height, sc->format, sc->buffer_count, (unsigned long long)sc->hwnd, sc->flags,
             (unsigned long long)sc->waitable);

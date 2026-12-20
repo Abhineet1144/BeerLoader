@@ -36,6 +36,7 @@ VkInstance beer_vulkan_instance(void);
 VkPhysicalDevice beer_vulkan_physical_device(void);
 /* Device-local budget/usage from VK_EXT_memory_budget (bytes); 0 when unavailable. */
 int beer_vulkan_memory_budget(uint64_t *budget, uint64_t *usage);
+int beer_vulkan_memory_budget_shared(uint64_t *budget, uint64_t *usage, uint64_t *shared_budget, uint64_t *shared_usage);
 VkDevice beer_vulkan_device(void);
 VkQueue beer_vulkan_queue(void);
 uint32_t beer_vulkan_queue_family(void);
@@ -87,6 +88,8 @@ typedef struct {
     uint32_t uab_storage_buffers_max;    /* min of the set and per-stage update-after-bind storage-buffer limits */
     int shared_int64_atomics;  /* shaderInt64 + shaderSharedInt64Atomics */
     int descriptor_buffer;     /* VK_EXT_descriptor_buffer + VK_EXT_mutable_descriptor_type (descriptor heaps) */
+    int db_push_descriptors;   /* descriptorBufferPushDescriptors + VK_KHR_push_descriptor */
+    int pipeline_exec_stats;   /* VK_KHR_pipeline_executable_properties enabled (BEER_BD12_PIPE_STATS) */
     int null_descriptor;       /* robustness2 nullDescriptor */
     int vrs_tier;              /* D3D12 variable-rate shading tier backed by VK_KHR_fragment_shading_rate (0 = none) */
     uint32_t vrs_tile;         /* tier 2: shading-rate image tile size in pixels */

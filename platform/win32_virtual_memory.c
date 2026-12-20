@@ -597,7 +597,7 @@ void *beer_virtual_alloc_aligned(size_t size, size_t alignment, uint32_t allocat
     return virtual_alloc_aligned(NULL, size, allocation_type, protection, alignment);
 }
 
-int beer_virtual_free(void *address, size_t size, uint32_t free_type)
+static int virtual_free(void *address, size_t size, uint32_t free_type, int allow_host_fallback)
 {
     if (!address) { errno = EINVAL; return 0; }
     if (free_type == BEER_MEM_RELEASE) {
@@ -637,7 +637,7 @@ int beer_virtual_free(void *address, size_t size, uint32_t free_type)
             }
             length = allocation->size;
         }
-        if (!allocation) {
+        if (!allocation && allow_host_fallback) {
             pthread_mutex_unlock(&g_allocation_mutex);
             /* Pages of host-owned memory (see host_owned_writable_range): drop their contents, which read back
              * as zeros like freshly committed pages. They stay mapped: the host allocator still owns them. */
@@ -680,6 +680,16 @@ int beer_virtual_free(void *address, size_t size, uint32_t free_type)
     }
     errno = EINVAL;
     return 0;
+}
+
+int beer_virtual_free(void *address, size_t size, uint32_t free_type)
+{
+    return virtual_free(address, size, free_type, 1);
+}
+
+int beer_virtual_free_tracked(void *address, size_t size, uint32_t free_type)
+{
+    return virtual_free(address, size, free_type, 0);
 }
 
 int beer_virtual_write_watch(void *address, size_t size, int reset,

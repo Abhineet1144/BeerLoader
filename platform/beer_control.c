@@ -5,6 +5,8 @@
 #include "beer_overlay.h"
 #include "beer_post.h"
 #include "beer_capture.h"
+#include "beer_gamepad.h"
+#include "beer_evdev.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -16,7 +18,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <time.h>
@@ -61,8 +66,13 @@ static Setting settings[] = {
       SET_INT, 0, 65536, 300, 300 },
     { "memguard_auto_resume", "Resume automatically", "Continue by itself once memory has recovered.",
       SET_BOOL, 0, 1, 0, 0 },
+    /* Audio speed (audio/audio_backend.c resamples, audio/wasapi_compat.c scales its device clock). */
+    { "audio_follows_speed", "Sound follows game speed",
+      "Plays the game's sound at the game speed (pitch changes with it), so cutscenes and videos timed by their sound "
+      "keep up with the rest of the game.", SET_BOOL, 0, 1, 0, 0 },
 };
-enum { SET_PAUSED = 2, SET_FPS = 1, SET_MEMGUARD = 8, SET_MG_FREE = 9, SET_MG_MARGIN = 10, SET_MG_AUTO = 11 };
+enum { SET_PAUSED = 2, SET_FPS = 1, SET_MEMGUARD = 8, SET_MG_FREE = 9, SET_MG_MARGIN = 10, SET_MG_AUTO = 11,
+       SET_AUDIO_SPEED = 12 };
 #define SETTING_COUNT (sizeof(settings) / sizeof(settings[0]))
 
 static void apply_time(void)
@@ -97,6 +107,14 @@ static uint64_t wall_ns(void)
  * (a visible hitch).  The average fps hides stutter. */
 static _Atomic uint64_t g_last_present_ns, g_max_frame_ns, g_hitches;
 
+/* Frame times for the manager's Monitor page ({"cmd":"monitor"}): a ring of present-to-present gaps in
+ * microseconds. Recorded only while a monitor asked within the last few seconds (g_mon_until_ns), so a game nobody
+ * watches pays one compare per frame. */
+#define FT_RING 8192u
+static uint32_t g_ft_us[FT_RING];
+static _Atomic uint32_t g_ft_head;
+static _Atomic uint64_t g_mon_until_ns;
+
 void beer_control_note_frame(void)
 {
     atomic_fetch_add_explicit(&g_frames, 1, memory_order_relaxed);
@@ -104,6 +122,10 @@ void beer_control_note_frame(void)
     const uint64_t last = atomic_exchange_explicit(&g_last_present_ns, now, memory_order_relaxed);
     if (last && now > last) {
         const uint64_t gap = now - last;
+        if (now < atomic_load_explicit(&g_mon_until_ns, memory_order_relaxed)) {
+            const uint32_t slot = atomic_fetch_add_explicit(&g_ft_head, 1, memory_order_relaxed);
+            g_ft_us[slot % FT_RING] = gap / 1000u > 0xffffffffull ? 0xffffffffu : (uint32_t)(gap / 1000u);
+        }
         uint64_t max = atomic_load_explicit(&g_max_frame_ns, memory_order_relaxed);
         while (gap > max && !atomic_compare_exchange_weak_explicit(&g_max_frame_ns, &max, gap, memory_order_relaxed,
                                                                    memory_order_relaxed)) {}
@@ -116,6 +138,12 @@ uint64_t beer_control_frames(void) { return atomic_load_explicit(&g_frames, memo
 uint64_t beer_control_uptime_s(void) { return g_start_ns ? (wall_ns() - g_start_ns) / 1000000000ull : 0; }
 int beer_control_time_scale_milli(void) { return atomic_load(&settings[0].value); }
 int beer_control_paused(void) { return atomic_load(&settings[2].value); }
+/* Speed the audio backend plays at, in permille: the game speed while "Sound follows game speed" is on, else 1x. */
+int beer_audio_speed_permille(void)
+{
+    if (!atomic_load_explicit(&settings[SET_AUDIO_SPEED].value, memory_order_relaxed)) return 1000;
+    return atomic_load_explicit(&settings[0].value, memory_order_relaxed);
+}
 void beer_control_dlss(int32_t *ratio_milli_percent, int32_t *width, int32_t *height, int32_t *preset)
 {
     *ratio_milli_percent = atomic_load(&settings[3].value);
@@ -501,16 +529,263 @@ static void mg_status_json(char *out, size_t size)
 void beer_w32_set_trace(int level) __attribute__((weak));
 size_t beer_w32_thread_report(char *out, size_t size) __attribute__((weak));
 #define REPLY_SIZE (256 * 1024)
-typedef struct { Sample last; } Session;
+typedef struct {
+    Sample last; uint32_t ft_seen; int ft_valid;
+    int fd;
+    int remote;          /* TCP client: must authenticate and may only use the pad commands */
+    int authed;
+    int pad_source;      /* claimed gamepad source, -1 before the first pad command */
+    BeerGamepadState pad;
+} Session;
+
+size_t bd12_monitor_json(char *out, size_t size) __attribute__((weak));
+
+static int cmp_u32(const void *a, const void *b)
+{
+    const uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+    return x < y ? -1 : x > y;
+}
+
+/* {"cmd":"monitor"}: frame-time statistics over the last 10 s (at most FT_RING frames), the frame times added
+ * since this connection's previous request (for the graph), and the graphics core's memory accounting. Every
+ * number is an integer: microseconds, bytes, counts. The first request starts the recording. */
+static void monitor_reply(Session *session, char *out, size_t size)
+{
+    const uint64_t now = wall_ns();
+    const uint64_t until = atomic_load(&g_mon_until_ns);
+    if (now >= until) {   /* recording was off: old ring contents are from another time */
+        atomic_store(&g_ft_head, 0);
+        session->ft_seen = 0;
+        session->ft_valid = 1;
+        memset(g_ft_us, 0, sizeof(g_ft_us));
+    }
+    atomic_store(&g_mon_until_ns, now + 5000000000ull);
+    const uint32_t head = atomic_load(&g_ft_head);
+    const uint32_t have = head < FT_RING ? head : FT_RING;
+    static uint32_t sorted[FT_RING];   /* control requests are rare; one at a time is enough */
+    static pthread_mutex_t sort_lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&sort_lock);
+    uint32_t count = 0;
+    uint64_t sum = 0;
+    for (uint32_t i = 0; i < have; ++i) {   /* newest first, back to 10 s */
+        const uint32_t v = g_ft_us[(head - 1u - i) % FT_RING];
+        if (sum + v > 10000000ull && count) break;
+        sum += v;
+        sorted[count++] = v;
+    }
+    uint32_t p50 = 0, p99 = 0, p999 = 0, worst = 0, best = 0;
+    uint64_t avg = 0, low1_sum = 0, low01_sum = 0;
+    uint32_t low1_n = 0, low01_n = 0, stutters = 0;
+    if (count) {
+        qsort(sorted, count, sizeof(sorted[0]), cmp_u32);
+        avg = sum / count;
+        best = sorted[0];
+        worst = sorted[count - 1];
+        p50 = sorted[count / 2];
+        p99 = sorted[(uint64_t)count * 99 / 100];
+        p999 = sorted[(uint64_t)count * 999 / 1000];
+        low1_n = count / 100 ? count / 100 : 1;
+        low01_n = count / 1000 ? count / 1000 : 1;
+        for (uint32_t i = 0; i < low1_n; ++i) low1_sum += sorted[count - 1 - i];
+        for (uint32_t i = 0; i < low01_n; ++i) low01_sum += sorted[count - 1 - i];
+        for (uint32_t i = 0; i < count; ++i) stutters += (uint64_t)sorted[i] > (uint64_t)p50 * 2 + 4000u;
+    }
+    pthread_mutex_unlock(&sort_lock);
+    size_t n = (size_t)snprintf(out, size,
+        "{\"ok\":true,\"frames\":%llu,\"uptime_s\":%llu,\"fps_limit\":%d,\"time_scale_milli\":%d,\"paused\":%d,"
+        "\"window\":{\"frames\":%u,\"us\":%llu,\"avg_us\":%llu,\"p50_us\":%u,\"p99_us\":%u,\"p999_us\":%u,"
+        "\"low1_us\":%llu,\"low01_us\":%llu,\"best_us\":%u,\"worst_us\":%u,\"stutters\":%u},\"ft\":[",
+        (unsigned long long)atomic_load(&g_frames), (unsigned long long)((now - g_start_ns) / 1000000000ull),
+        (int)atomic_load(&settings[1].value), (int)atomic_load(&settings[0].value), (int)atomic_load(&settings[2].value),
+        count, (unsigned long long)sum, (unsigned long long)avg, p50, p99, p999,
+        (unsigned long long)(low1_n ? low1_sum / low1_n : 0), (unsigned long long)(low01_n ? low01_sum / low01_n : 0),
+        best, worst, stutters);
+    /* Frame times since the previous request on this connection, oldest first (at most 1000). */
+    uint32_t from = session->ft_valid ? session->ft_seen : head;
+    if (head - from > 1000u) from = head - 1000u;
+    if (head - from > have) from = head - have;
+    for (uint32_t i = from; i != head && n + 16 < size; ++i)
+        n += (size_t)snprintf(out + n, size - n, "%s%u", i == from ? "" : ",", g_ft_us[i % FT_RING]);
+    session->ft_seen = head;
+    session->ft_valid = 1;
+    if (n + 8 < size) n += (size_t)snprintf(out + n, size - n, "]");
+    if (bd12_monitor_json && n + 64 < size) {
+        n += (size_t)snprintf(out + n, size - n, ",\"gpu_memory\":");
+        n += bd12_monitor_json(out + n, size - n - 4);
+    }
+    if (n + 3 < size) snprintf(out + n, size - n, "}\n");
+}
+
+
+/* ---- remote controller -------------------------------------------------------------------------
+ * A client (a phone app, a script) claims a virtual controller by sending pad commands and keeps it until it
+ * disconnects or goes quiet; the state it sends is merged with every other controller source (beer_gamepad.c).
+ *   {"cmd":"pad","buttons":4096,"lt":0,"rt":255,"lx":0,"ly":-32768,"rx":0,"ry":0}   whole state (absent fields keep their value)
+ *   {"cmd":"pad","player":2,...}  the first pad command may pick the controller number 1..4 (default: first free one)
+ *   {"cmd":"pad_button","name":"a","down":true}                                        one button (a b x y lb rb ls rs
+ *                                                                                      back start up down left right)
+ *   {"cmd":"pad_release"}   {"cmd":"pad_info"}   {"cmd":"pad_status"} (all players)   {"cmd":"ping"}
+ * Rumble the game requests arrives unprompted as {"event":"rumble","left":0..65535,"right":0..65535}. */
+
+static char g_pad_token[64];   /* TCP pairing token (BEER_PAD_TOKEN, or generated) */
+static int g_pad_port;         /* TCP port when listening */
+
+static pthread_mutex_t g_pad_write_mtx = PTHREAD_MUTEX_INITIALIZER;
+static int g_pad_fds[BEER_PAD_SOURCES];       /* fd of the client that owns each source, 0 = none (fd 0 is never a socket here) */
+
+static void pad_rumble_hook(int player, uint16_t left, uint16_t right)
+{
+    char line[112];
+    const int n = snprintf(line, sizeof(line), "{\"event\":\"rumble\",\"player\":%d,\"left\":%u,\"right\":%u}\n",
+                           player, left, right);
+    pthread_mutex_lock(&g_pad_write_mtx);
+    for (int i = 0; i < BEER_PAD_SOURCES; ++i)
+        if (g_pad_fds[i] > 0 && beer_gamepad_player_of(i) == player)
+            send(g_pad_fds[i], line, (size_t)n, MSG_DONTWAIT | MSG_NOSIGNAL);
+    pthread_mutex_unlock(&g_pad_write_mtx);
+}
+
+static void pad_session_release(Session *session)
+{
+    if (session->pad_source < 0) return;
+    pthread_mutex_lock(&g_pad_write_mtx);
+    g_pad_fds[session->pad_source] = 0;
+    pthread_mutex_unlock(&g_pad_write_mtx);
+    beer_gamepad_release_source(session->pad_source);
+    session->pad_source = -1;
+}
+
+static int pad_session_claim(Session *session, int player)
+{
+    if (session->pad_source >= 0) return 1;
+    const int source = beer_gamepad_claim_source(player, BEER_PAD_KIND_REMOTE);
+    if (source < 0) return 0;
+    session->pad_source = source;
+    memset(&session->pad, 0, sizeof(session->pad));
+    pthread_mutex_lock(&g_pad_write_mtx);
+    g_pad_fds[source] = session->fd;
+    pthread_mutex_unlock(&g_pad_write_mtx);
+    beer_gamepad_add_vibration_hook(pad_rumble_hook);
+    fprintf(stderr, "[PAD] remote controller connected as player %d (source %d)\n", beer_gamepad_player_of(source) + 1, source);
+    return 1;
+}
+
+static int pad_clamp(int32_t value, int lo, int hi) { return value < lo ? lo : value > hi ? hi : value; }
+
+static uint16_t pad_button_bit(const char *name)
+{
+    static const struct { const char *name; uint16_t bit; } map[] = {
+        { "a", BEER_PAD_A }, { "b", BEER_PAD_B }, { "x", BEER_PAD_X }, { "y", BEER_PAD_Y },
+        { "lb", BEER_PAD_LEFT_SHOULDER }, { "rb", BEER_PAD_RIGHT_SHOULDER },
+        { "ls", BEER_PAD_LEFT_THUMB }, { "rs", BEER_PAD_RIGHT_THUMB },
+        { "back", BEER_PAD_BACK }, { "start", BEER_PAD_START },
+        { "up", BEER_PAD_DPAD_UP }, { "down", BEER_PAD_DPAD_DOWN },
+        { "left", BEER_PAD_DPAD_LEFT }, { "right", BEER_PAD_DPAD_RIGHT },
+    };
+    for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); ++i)
+        if (!strcasecmp(map[i].name, name)) return map[i].bit;
+    return 0;
+}
+
+static void pad_handle(Session *session, const char *cmd, const char *request, char *out, size_t size)
+{
+    if (!strcmp(cmd, "pad_release")) {
+        pad_session_release(session);
+        snprintf(out, size, "{\"ok\":true}\n");
+        return;
+    }
+    if (!strcmp(cmd, "pad_status")) {
+        /* Every player's state, for the manager: {"players":[{"player":1,"connected":true,"sources":2,"remote":1,...}]} */
+        size_t n = (size_t)snprintf(out, size, "{\"ok\":true,\"tcp_port\":%d,\"players\":[", g_pad_port);
+        for (int p = 0; p < BEER_PAD_PLAYERS && n + 200 < size; ++p) {
+            uint32_t mask = 0;
+            uint16_t left = 0, right = 0;
+            const int sources = beer_gamepad_sources(p, &mask);
+            int remote = 0;
+            for (int i = 0; i < BEER_PAD_SOURCES; ++i)
+                if ((mask >> i & 1u) && beer_gamepad_kind_of(i) == BEER_PAD_KIND_REMOTE) ++remote;
+            beer_gamepad_get_vibration(p, &left, &right);
+            BeerGamepadState st;
+            beer_gamepad_read(p, &st, NULL);
+            n += (size_t)snprintf(out + n, size - n,
+                                  "%s{\"player\":%d,\"connected\":%s,\"sources\":%d,\"remote\":%d,\"buttons\":%u,\"rumble\":%u,\"polls\":%u}",
+                                  p ? "," : "", p + 1, sources ? "true" : "false", sources,
+                                  remote, st.buttons,
+                                  left > right ? left : right, beer_gamepad_polls(p));
+        }
+        snprintf(out + n, size - n, "]}\n");
+        return;
+    }
+    if (!strcmp(cmd, "pad_info")) {
+        uint16_t left = 0, right = 0;
+        const int player = session->pad_source >= 0 ? beer_gamepad_player_of(session->pad_source) : -1;
+        if (player >= 0) beer_gamepad_get_vibration(player, &left, &right);
+        snprintf(out, size, "{\"ok\":true,\"claimed\":%s,\"player\":%d,\"rumble_left\":%u,\"rumble_right\":%u}\n",
+                 player >= 0 ? "true" : "false", player + 1, left, right);
+        return;
+    }
+    /* "player":1..4 on the first pad command picks the controller number; without it the first free one is used. */
+    int32_t wanted = 0;
+    const int player = beer_json_milli(request, "player", &wanted) && wanted >= 1000 && wanted <= 4000 ? wanted / 1000 - 1 : -1;
+    if (!pad_session_claim(session, player)) { reply_error(out, size, player < 0 ? "all four controllers are taken" : "no free controller slot"); return; }
+    BeerGamepadState *pad = &session->pad;
+    int32_t v;
+    if (!strcmp(cmd, "pad")) {
+        if (beer_json_milli(request, "buttons", &v)) pad->buttons = (uint16_t)pad_clamp(v / 1000, 0, 0xffff);
+        if (beer_json_milli(request, "lt", &v)) pad->left_trigger = (uint8_t)pad_clamp(v / 1000, 0, 255);
+        if (beer_json_milli(request, "rt", &v)) pad->right_trigger = (uint8_t)pad_clamp(v / 1000, 0, 255);
+        if (beer_json_milli(request, "lx", &v)) pad->lx = (int16_t)pad_clamp(v / 1000, -32768, 32767);
+        if (beer_json_milli(request, "ly", &v)) pad->ly = (int16_t)pad_clamp(v / 1000, -32768, 32767);
+        if (beer_json_milli(request, "rx", &v)) pad->rx = (int16_t)pad_clamp(v / 1000, -32768, 32767);
+        if (beer_json_milli(request, "ry", &v)) pad->ry = (int16_t)pad_clamp(v / 1000, -32768, 32767);
+    } else if (!strcmp(cmd, "pad_button")) {
+        char name[16] = "";
+        int32_t down = 1000;
+        if (!beer_json_string(request, "name", name, sizeof(name)) || !pad_button_bit(name)) {
+            reply_error(out, size, "pad_button needs a known name");
+            return;
+        }
+        beer_json_milli(request, "down", &down);
+        if (down) pad->buttons |= pad_button_bit(name);
+        else pad->buttons &= (uint16_t)~pad_button_bit(name);
+    }
+    beer_gamepad_update(session->pad_source, 1, pad);
+    snprintf(out, size, "{\"ok\":true,\"player\":%d}\n", beer_gamepad_player_of(session->pad_source) + 1);
+}
+
+static int token_equal(const char *a, const char *b)
+{
+    const size_t la = strlen(a), lb = strlen(b);
+    unsigned diff = (unsigned)(la ^ lb);
+    for (size_t i = 0; i < la; ++i) diff |= (unsigned char)a[i] ^ (unsigned char)b[i % (lb ? lb : 1)];
+    return diff == 0;
+}
+
 
 static void handle(Session *session, const char *request, char *out, size_t size)
 {
     char cmd[32] = "";
     if (!beer_json_string(request, "cmd", cmd, sizeof(cmd))) { reply_error(out, size, "missing cmd"); return; }
+    if (session->remote) {
+        /* Network clients can pair and drive a controller, nothing else. */
+        if (!strcmp(cmd, "auth")) {
+            char token[sizeof(g_pad_token)] = "";
+            beer_json_string(request, "token", token, sizeof(token));
+            session->authed = token[0] && token_equal(token, g_pad_token);
+            if (session->authed) snprintf(out, size, "{\"ok\":true,\"protocol\":1}\n");
+            else reply_error(out, size, "bad token");
+            return;
+        }
+        if (!session->authed) { reply_error(out, size, "auth required"); return; }
+        const int pad_command = !strncmp(cmd, "pad", 3) && strcmp(cmd, "pad_status");   /* pad_status is the manager's */
+        if (!pad_command && strcmp(cmd, "ping") && strcmp(cmd, "hello")) { reply_error(out, size, "not allowed"); return; }
+    }
+    if (!strcmp(cmd, "ping")) { snprintf(out, size, "{\"ok\":true}\n"); return; }
+    if (!strncmp(cmd, "pad", 3)) { pad_handle(session, cmd, request, out, size); return; }
     if (!strcmp(cmd, "hello")) {
         char exe[600];
         json_escape(exe, sizeof(exe), g_exe);
-        snprintf(out, size, "{\"ok\":true,\"protocol\":1,\"pid\":%d,\"exe\":\"%s\"}\n", (int)getpid(), exe);
+        snprintf(out, size, "{\"ok\":true,\"protocol\":1,\"pid\":%d,\"exe\":\"%s\",\"pad\":true}\n", (int)getpid(), exe);
     } else if (!strcmp(cmd, "w32_trace")) {
         /* {"cmd":"w32_trace","value":0|1|2}: the 32-bit API trace (to standard error) in a running process. */
         int32_t milli = 1000;
@@ -561,6 +836,8 @@ static void handle(Session *session, const char *request, char *out, size_t size
                  (unsigned long long)(rss / 1024), (unsigned long long)threads, scale,
                  (int)atomic_load(&settings[1].value), atomic_load(&settings[2].value) ? "true" : "false",
                  (unsigned long long)(max_frame_ns / 1000000u), (unsigned long long)hitches, memguard);
+    } else if (!strcmp(cmd, "monitor")) {
+        monitor_reply(session, out, size);
     } else if (!strcmp(cmd, "settings")) {
         size_t used = (size_t)snprintf(out, size, "{\"ok\":true,\"settings\":[");
         for (size_t i = 0; i < SETTING_COUNT && used + 600 < size; ++i) {
@@ -623,10 +900,12 @@ static void handle(Session *session, const char *request, char *out, size_t size
     }
 }
 
-static void *client_thread(void *opaque)
+static void *client_thread_run(int fd, int remote)
 {
-    const int fd = (int)(intptr_t)opaque;
     Session session = {0};
+    session.fd = fd;
+    session.remote = remote;
+    session.pad_source = -1;
     char *reply = malloc(REPLY_SIZE);
     if (!reply) { close(fd); return NULL; }
     char buffer[32768];
@@ -643,8 +922,15 @@ static void *client_thread(void *opaque)
             const size_t length = strlen(reply);
             size_t sent = 0;
             while (sent < length) {
-                const ssize_t w = write(fd, reply + sent, length - sent);
-                if (w <= 0) { free(reply); close(fd); return NULL; }
+                ssize_t w;
+                if (session.pad_source >= 0) {   /* shares the socket with rumble events: never block the game thread */
+                    pthread_mutex_lock(&g_pad_write_mtx);
+                    w = send(fd, reply + sent, length - sent, MSG_DONTWAIT | MSG_NOSIGNAL);
+                    pthread_mutex_unlock(&g_pad_write_mtx);
+                } else {
+                    w = write(fd, reply + sent, length - sent);
+                }
+                if (w <= 0) { pad_session_release(&session); free(reply); close(fd); return NULL; }
                 sent += (size_t)w;
             }
             const size_t consumed = (size_t)(newline - buffer) + 1;
@@ -653,9 +939,77 @@ static void *client_thread(void *opaque)
         }
         if (have >= sizeof(buffer) - 1) have = 0;   /* oversized line: drop it */
     }
+    pad_session_release(&session);   /* a vanished client must not leave buttons held down */
     free(reply);
     close(fd);
     return NULL;
+}
+
+static void *client_thread(void *opaque) { return client_thread_run((int)(intptr_t)opaque, 0); }
+static void *tcp_client_thread(void *opaque)
+{
+    const int fd = (int)(intptr_t)opaque;
+    const int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+    /* A phone that fell off the network must not keep a button held: the client has to send something at least
+     * every 10 seconds (state, or {"cmd":"ping"}). */
+    const struct timeval timeout = { 10, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    return client_thread_run(fd, 1);
+}
+
+static void *tcp_accept_thread(void *opaque)
+{
+    const int listen_fd = (int)(intptr_t)opaque;
+    for (;;) {
+        const int fd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
+        if (fd < 0) {
+            if (errno == EINTR || errno == ECONNABORTED) continue;
+            break;
+        }
+        pthread_t thread;
+        if (pthread_create(&thread, NULL, tcp_client_thread, (void *)(intptr_t)fd) == 0) pthread_detach(thread);
+        else close(fd);
+    }
+    return NULL;
+}
+
+/* BEER_PAD_PORT=<port> opens a TCP listener (all interfaces) for remote controllers such as a phone. Clients must
+ * send {"cmd":"auth","token":"..."} first; the token is BEER_PAD_TOKEN, or a random one printed to the log. */
+static void start_pad_tcp(void)
+{
+    const char *port_text = getenv("BEER_PAD_PORT");
+    const int port = port_text ? atoi(port_text) : 0;
+    if (port <= 0 || port > 65535) return;
+    const char *token = getenv("BEER_PAD_TOKEN");
+    if (token && *token) snprintf(g_pad_token, sizeof(g_pad_token), "%s", token);
+    else {
+        static const char alphabet[] = "abcdefghjkmnpqrstuvwxyz23456789";
+        unsigned char random[8] = {0};
+        FILE *urandom = fopen("/dev/urandom", "rb");
+        if (!urandom || fread(random, 1, sizeof(random), urandom) != sizeof(random)) {
+            fprintf(stderr, "[PAD] no randomness for a token; set BEER_PAD_TOKEN. Remote controller disabled\n");
+            if (urandom) fclose(urandom);
+            return;
+        }
+        fclose(urandom);
+        for (size_t i = 0; i < sizeof(random); ++i) g_pad_token[i] = alphabet[random[i] % (sizeof(alphabet) - 1)];
+    }
+    const int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    const int one = 1;
+    struct sockaddr_in address = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port) };
+    address.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (fd >= 0) setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    if (fd < 0 || bind(fd, (struct sockaddr *)&address, sizeof(address)) != 0 || listen(fd, 4) != 0) {
+        fprintf(stderr, "[PAD] cannot listen on TCP port %d: %s\n", port, strerror(errno));
+        if (fd >= 0) close(fd);
+        return;
+    }
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, tcp_accept_thread, (void *)(intptr_t)fd) == 0) pthread_detach(thread);
+    g_pad_port = port;
+    fprintf(stderr, "[PAD] remote controller listening on TCP port %d, token %s\n", port, g_pad_token);
 }
 
 static char g_socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
@@ -725,6 +1079,10 @@ void beer_control_start(const char *exe_path)
         pthread_t thread;
         if (pthread_create(&thread, NULL, memguard_thread, NULL) == 0) pthread_detach(thread);
     }
+    {   /* BEER_AUDIO_FOLLOWS_SPEED=1: start with sound following the game speed */
+        const char *v = getenv("BEER_AUDIO_FOLLOWS_SPEED");
+        if (v && *v) atomic_store(&settings[SET_AUDIO_SPEED].value, atoi(v) != 0);
+    }
     const char *initial = getenv("BEER_TIME_SCALE");
     if (initial) {
         char json[64];
@@ -760,6 +1118,8 @@ void beer_control_start(const char *exe_path)
         if (!strcasecmp(dlss_preset, "none")) atomic_store(&settings[7].value, 1);
         else if (value >= 0 && value <= 26) atomic_store(&settings[6].value, value);
     }
+    start_pad_tcp();
+    beer_evdev_start();
     const char *runtime = getenv("XDG_RUNTIME_DIR");
     char directory[256];
     if (runtime && *runtime) snprintf(directory, sizeof(directory), "%s/beer", runtime);

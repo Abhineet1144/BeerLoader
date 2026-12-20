@@ -46,6 +46,7 @@ typedef uint64_t (__attribute__((ms_abi)) *BeerWin32SyscallFn)(
  * and the resume stub can address them through %fs. */
 extern __thread uint8_t beer_win32_syscall_selector;
 extern __thread uint64_t beer_win32_syscall_resume_rip;
+extern __thread uint64_t beer_win32_syscall_guest_rsp;
 
 /* Returns the service number for a native routine. Nt<Name> and Zw<Name>
  * share one number, as on Windows. A NULL implementation is valid: the service

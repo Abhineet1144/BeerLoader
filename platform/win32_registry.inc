@@ -10,7 +10,15 @@ typedef struct { const char *path; const char *name; u32 type; char text[160]; u
 #define BEER_REG_HIDDEN(v) ((v)->name[0] == 1)
 
 #define BEER_REG_MAX_VALUES 2048
-#define BEER_REG_MAX_HANDLES 64
+#define BEER_REG_MAX_HANDLES 256
+/* Open key handles: BASE + 4 * slot. Windows handle values are multiples of 4 (callers use the low bits as tags). */
+#define BEER_REG_HANDLE_BASE 0x71000u
+static int reg_handle_slot(u32 low)
+{
+    if (low < BEER_REG_HANDLE_BASE || ((low - BEER_REG_HANDLE_BASE) & 3u)) return -1;
+    const u32 slot = (low - BEER_REG_HANDLE_BASE) / 4u;
+    return slot < BEER_REG_MAX_HANDLES ? (int)slot : -1;
+}
 static BeerRegValue g_reg_values[BEER_REG_MAX_VALUES];
 static int g_reg_value_count;
 static char g_reg_open_paths[BEER_REG_MAX_HANDLES][192];
@@ -282,6 +290,33 @@ static void reg_seed_windows_version(void)
         reg_add_dword("hklm\\software\\microsoft\\directstorage\\overrides", "disablegpudecompression", 1);
 }
 
+/* HKLM\SOFTWARE\Microsoft\GamingServices as Gaming Services records itself: the OS version it runs on (packed
+ * major.minor.build.revision, the 19045.5371 Beer reports) and its package. FH6 (GDK) reads this key. */
+static void reg_seed_gaming_services(void)
+{
+    static char package[128];
+    const char *v = getenv("BEER_GAMING_SERVICES_VERSION");
+    snprintf(package, sizeof(package), "Microsoft.GamingServices_%s_x64__8wekyb3d8bbwe", v && *v ? v : "39.118.30001.0");
+    static const char gs[] = "hklm\\software\\microsoft\\gamingservices";
+    /* CurrentVersion / AvailableVersion are the version of the GDK runtime (xgameruntime.dll) Gaming Services
+     * installed, packed as a QWORD (real Windows: 10.0.26100.9656 next to that DLL). The game's statically linked
+     * GDK code compares them with the runtime it was built against and reports "older Gaming Services" when they
+     * are lower. Report the xgameruntime.dll that BEER_DLL_PATH really provides; without one, keep the old value.
+     * Only games run with the GDK options (manager: Xbox services) look the DLL up. */
+    const char *local = getenv("BEER_GDK_LOCAL_SERVICES"), *probe = getenv("BEER_GDK_SERVICE_PROBE");
+    const int gdk = (local && !strcmp(local, "1")) || (probe && !strcmp(probe, "1"));
+    u32 rt[4];
+    const u64 version = gdk && reg_shared_runtime_version("xgameruntime.dll", rt)
+        ? ((u64)rt[0] << 48) | ((u64)rt[1] << 32) | ((u64)rt[2] << 16) | rt[3]
+        : (10ull << 48) | (0ull << 32) | (19045ull << 16) | 5371ull;
+    reg_add_qword(gs, "currentversion", version);
+    reg_add_qword(gs, "availableversion", version);
+    reg_add_sz(gs, "lastpackagename", package);
+    /* BEER_GDK_LOCAL_SERVICES=1: ask the GDK runtime to run its services in-process (no Gaming Services
+     * service process exists under Beer). */
+    if (local && !strcmp(local, "1")) reg_add_dword(gs, "forceuselocalservices", 1);
+}
+
 /* HKLM\SOFTWARE\JavaSoft\Java Runtime Environment as a Windows JRE install records itself, so launchers that look
  * Java up in the registry (Launch4j wrappers) find one. BEER_WINDOWS_JAVA_HOME=<linux dir> picks the JRE; otherwise
  * the first jre*, then jdk*, under /mnt/<drive>/Program Files/Java is used. The path is given through drive Z:. */
@@ -348,6 +383,7 @@ static void reg_seed_locked(void)
     if (g_reg_value_count) return;
     reg_seed_hardware();
     reg_seed_windows_version();
+    reg_seed_gaming_services();
     reg_seed_windows_java();
     reg_seed_vc_runtime();
     reg_seed_nvidia_ngx();
@@ -406,8 +442,9 @@ static int reg_key_path(u64 key, char *out, size_t cap)
     if (low == 0x80000000u) { snprintf(out, cap, "hkcr"); return 1; }
     if (low == 0x80000001u) { snprintf(out, cap, "hkcu"); return 1; }
     if (low == 0x80000002u) { snprintf(out, cap, "hklm"); return 1; }
-    if (low >= 0x7100u && low < 0x7100u + BEER_REG_MAX_HANDLES && g_reg_open_paths[low - 0x7100u][0]) {
-        snprintf(out, cap, "%s", g_reg_open_paths[low - 0x7100u]);
+    const int slot = reg_handle_slot(low);
+    if (slot >= 0 && g_reg_open_paths[slot][0]) {
+        snprintf(out, cap, "%s", g_reg_open_paths[slot]);
         return 1;
     }
     return 0;
@@ -453,7 +490,7 @@ static u64 reg_open(u64 key, const char *subkey, u64 *result)
             for (int i = 0; i < BEER_REG_MAX_HANDLES; ++i)
                 if (!g_reg_open_paths[i][0]) {
                     snprintf(g_reg_open_paths[i], sizeof(g_reg_open_paths[i]), "%s", path);
-                    *result = 0x7100u + (u64)i;
+                    *result = BEER_REG_HANDLE_BASE + 4u * (u64)i;
                     status = 0;
                     break;
                 }
@@ -464,6 +501,20 @@ static u64 reg_open(u64 key, const char *subkey, u64 *result)
     }
     pthread_mutex_unlock(&g_reg_mutex);
     return status;
+}
+
+/* The guest module (lower-case name, "game" for the executable) containing `address`, or NULL. */
+static const char *beer_guest_module_of(u64 address, u64 *rva)
+{
+    for (int module = -1; module < g_guest_dll_count; ++module) {
+        u8 *image = module < 0 ? g_img : g_guest_dlls[module].image;
+        if (!image) continue;
+        const NtHdrs64 *nt = (const NtHdrs64 *)(image + ((const DosHdr *)image)->lfanew);
+        if (address < (u64)image || address >= (u64)image + nt->opt.sz_image) continue;
+        if (rva) *rva = address - (u64)image;
+        return module < 0 ? "game" : g_guest_dlls[module].name;
+    }
+    return NULL;
 }
 
 static u64 reg_query(u64 key, const char *name_ascii, u32 *type, void *data, u32 *size, int wide)
@@ -504,8 +555,9 @@ static u64 reg_close(u64 key)
     if (low >= 0x80000000u && low <= 0x80000005u) return 0;
     pthread_mutex_lock(&g_reg_mutex);
     u64 status = 6;
-    if (low >= 0x7100u && low < 0x7100u + BEER_REG_MAX_HANDLES && g_reg_open_paths[low - 0x7100u][0]) {
-        g_reg_open_paths[low - 0x7100u][0] = 0;
+    const int slot = reg_handle_slot(low);
+    if (slot >= 0 && g_reg_open_paths[slot][0]) {
+        g_reg_open_paths[slot][0] = 0;
         status = 0;
     }
     pthread_mutex_unlock(&g_reg_mutex);
@@ -762,7 +814,7 @@ static u64 reg_create(u64 key, const char *subkey, u64 *result, u32 *disposition
             for (int i = 0; i < BEER_REG_MAX_HANDLES; ++i)
                 if (!g_reg_open_paths[i][0]) {
                     snprintf(g_reg_open_paths[i], sizeof(g_reg_open_paths[i]), "%s", path);
-                    if (result) *result = 0x7100u + (u64)i;
+                    if (result) *result = BEER_REG_HANDLE_BASE + 4u * (u64)i;
                     status = 0;
                     break;
                 }

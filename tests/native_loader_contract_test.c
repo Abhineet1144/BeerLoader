@@ -1889,6 +1889,36 @@ static void winrt_apartment_contract_test(void)
     impl_RoUninitialize();
 }
 
+static void winrt_string_empty_contract_test(void)
+{
+    const u16 text[] = { 'x', 0 }, embedded_nul[] = { 0, 'x', 0 };
+    BeerHString header, *string = NULL;
+    assert(find_impl("WindowsIsStringEmpty") == (ImplFn)impl_WindowsIsStringEmpty);
+    assert(impl_WindowsIsStringEmpty(NULL) == 1);
+    assert(impl_WindowsCreateString(NULL, 0, &string) == 0 && !string);
+    assert(impl_WindowsIsStringEmpty(string) == 1);
+    assert(impl_WindowsCreateString(text, 1, &string) == 0 && string);
+    assert(impl_WindowsIsStringEmpty(string) == 0);
+    assert(impl_WindowsDeleteString(string) == 0);
+    assert(impl_WindowsCreateStringReference(embedded_nul, 2, &header, &string) == 0);
+    assert(string == &header && impl_WindowsIsStringEmpty(string) == 0);
+    assert(impl_WindowsDeleteString(string) == 0);
+}
+
+static void package_path_contract_test(void)
+{
+    u16 path[2] = { 0x1234, 0x5678 };
+    u32 capacity = 2;
+    assert(impl_GetCurrentPackagePath(&capacity, path) == APPMODEL_ERROR_NO_PACKAGE);
+    assert(capacity == 2 && path[0] == 0x1234 && path[1] == 0x5678);
+    assert(impl_GetCurrentPackagePath2(0, &capacity, path) == APPMODEL_ERROR_NO_PACKAGE);
+    assert(capacity == 2 && path[0] == 0x1234 && path[1] == 0x5678);
+    assert(impl_GetCurrentPackagePath(NULL, path) == 87);
+    assert(impl_GetCurrentPackagePath(&capacity, NULL) == 87 && capacity == 2);
+    capacity = 0;
+    assert(impl_GetCurrentPackagePath(&capacity, NULL) == APPMODEL_ERROR_NO_PACKAGE && !capacity);
+}
+
 static void trace_exception_caller_contract_test(void)
 {
     u8 thunk[THUNK_SZ];
@@ -2322,6 +2352,16 @@ static void native_startup_contract_tests(void)
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "--package-path-contracts")) {
+        package_path_contract_test();
+        puts("package path contracts: PASS");
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--winrt-string-contracts")) {
+        winrt_string_empty_contract_test();
+        puts("WinRT string contracts: PASS");
+        return 0;
+    }
     native_startup_contract_tests();
     if (argc == 2 && !strcmp(argv[1], "--startup-contracts")) {
         g_tramp = mmap(NULL, (size_t)MAX_STUBS * THUNK_SZ, PROT_READ | PROT_WRITE | PROT_EXEC,
@@ -2339,6 +2379,8 @@ int main(int argc, char **argv)
     etw_provider_contract_test();
     trace_exception_caller_contract_test();
     winrt_apartment_contract_test();
+    winrt_string_empty_contract_test();
+    package_path_contract_test();
     veh_guest_stack_contract_test();
     async_file_read_contract_test();
     steam_auth_callback_contract_test();

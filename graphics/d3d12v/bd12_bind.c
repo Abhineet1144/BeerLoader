@@ -202,8 +202,10 @@ static int scratch_alloc(BD12CmdAllocator *a, VkDeviceSize size,
         }
         VkDeviceSize chunk_size = size > BD12_SCRATCH_CHUNK ? size :
                                   BD12_SCRATCH_CHUNK;
+        t_bd12_mon_tag = BD12_MON_INTERNAL;   /* per-list constant/argument ring: Beer's, not the game's */
         BD12Buffer *chunk = bd12_buffer_create_committed(device, BD12_HEAP_UPLOAD,
                                                          chunk_size);
+        t_bd12_mon_tag = -1;
         if (!chunk) return 0;
         a->scratch[a->scratch_count++] = chunk;
     }
@@ -926,6 +928,19 @@ static void record_dispatch(BD12CmdList *list, uint32_t x, uint32_t y,
 
 /* Heap index of the first element of a bindless array: the root table whose
  * range holds register b->reg. */
+/* Diagnostic: the CPU bytes behind a CBV binding of the bound root signature (host-visible buffers only). */
+int bd12_debug_cbv_cpu(BD12CmdList *list, BD12BindState *state, const BD12ShaderBinding *b, const uint8_t **cpu,
+                       VkDeviceSize *size)
+{
+    Resolved r;
+    memset(&r, 0, sizeof(r));
+    if (!state->root_signature || !resolve_one(list, state, b, b->reg, &r, NULL, NULL)) return 0;
+    if (r.kind != BD12_DESC_CBV || !r.source_buffer || !r.source_buffer->cpu) return 0;
+    *cpu = (const uint8_t *)r.source_buffer->cpu + r.offset;
+    *size = r.range;
+    return 1;
+}
+
 int bd12_bindless_heap_index(BD12CmdList *list, BD12BindState *state,
                              const BD12ShaderBinding *b, uint32_t *index)
 {
@@ -1078,7 +1093,14 @@ VkDescriptorSet bd12_resolve_descriptor_set(
 static int bind_compute_db(BD12CmdList *list, BD12ComputePipeline *pso)
 {
     if (!bd12_db_prepare(list)) return 0;
-    list->device->vk.CmdBindPipeline(list->command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pso->pipeline);
+    /* Engines issue long runs of dispatches of one pipeline (PBZ: ~1,850 indirect dispatches per frame); rebinding
+     * the same pipeline before each one is redundant. Opt-in: BEER_BD12_SKIP_REBIND_CS=1 skips the repeat binds. */
+    static int rebind = -1;
+    if (rebind < 0) { const char *v = getenv("BEER_BD12_SKIP_REBIND_CS"); rebind = !(v && *v && strcmp(v, "0")); }
+    if (rebind || list->bound_compute != pso->pipeline) {
+        list->device->vk.CmdBindPipeline(list->command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pso->pipeline);
+        list->bound_compute = pso->pipeline;
+    }
     return bd12_cmd_push_root_arguments(list, &list->compute, VK_PIPELINE_BIND_POINT_COMPUTE, pso->layout,
                                         VK_SHADER_STAGE_COMPUTE_BIT, pso->root_push_bytes, pso->root_layout_hash,
                                         pso->db_layout);
@@ -1174,10 +1196,184 @@ static void cb_dump_dispatch(BD12CmdList *list, const BD12BindState *state, uint
     }
 }
 
+/* Diagnostic BEER_BD12_SNAP_TCBV=<hash>: before each dispatch of that compute shader, GPU copies of the first 256 bytes
+ * of every table CBV (descriptor-heap constant buffer) of its root signature go into a readback ring, followed by a
+ * GPU-written stamp. bd12_snap_tcbv_dump (hang dump) prints the newest entries the GPU reached, i.e. the constants the
+ * hung dispatch read. Written for the RE Engine SDF march hang (Pragmata b4f32c31600f32d8, RE9 406577c5b213a399),
+ * whose loop counts come from a table CBV. */
+#define TCBV_RING 16u
+#define TCBV_MAX 8u
+#define TCBV_BYTES 256u
+#define TCBV_ENTRY (16u + TCBV_MAX * TCBV_BYTES)
+static BD12Buffer *g_tcbv;
+static uint32_t g_tcbv_next;
+static struct { uint32_t n; uint32_t reg[TCBV_MAX], space[TCBV_MAX], slot[TCBV_MAX]; uint64_t va[TCBV_MAX], range[TCBV_MAX];
+                int host[TCBV_MAX]; uint32_t heap_count; } g_tcbv_meta[TCBV_RING];
+/* The SRV/UAV table slots of the same dispatch, recorded on the CPU: what each heap slot held (kind, image shape,
+ * whether its image still exists and is the one the descriptor was written for). */
+#define TSRV_MAX 32u
+static struct { uint32_t n; struct { uint32_t slot, reg, range_type, kind, flags, live, same, sparse, itype, w, h, d,
+                                     mips, fmt, vtype; uint64_t off, range, bsize; const void *buf; } s[TSRV_MAX]; } g_tsrv_meta[TCBV_RING];
+static void snap_tsrv(BD12CmdList *list, const BD12BindState *state, uint32_t ring)
+{
+    const BD12RootSignature *rs = state->root_signature;
+    const BD12DescriptorHeap *heap = list->heaps[0];
+    uint32_t n = 0;
+    for (uint32_t p = 0; p < rs->parameter_count && n < TSRV_MAX; ++p) {
+        const BD12RootParameter *rp = &rs->parameters[p];
+        const BD12RootArgument *arg = &state->arguments[p];
+        if (rp->type != BD12_ROOT_TABLE || arg->value < heap->gpu_base) continue;
+        const uint64_t first = (arg->value - heap->gpu_base) / BD12_DESCRIPTOR_INCREMENT;
+        uint32_t next = 0;
+        for (uint32_t r = 0; r < rp->range_count && n < TSRV_MAX; ++r) {
+            const BD12DescriptorRange *dr = &rp->ranges[r];
+            const uint32_t off = dr->offset == BD12_RANGE_APPEND ? next : dr->offset;
+            next = dr->count == UINT32_MAX ? off : off + dr->count;
+            if (dr->type == BD12_RANGE_CBV || dr->type == BD12_RANGE_SAMPLER) continue;
+            const uint32_t count = dr->count == UINT32_MAX || dr->count > 24 ? 24 : dr->count;
+            for (uint32_t i = 0; i < count && n < TSRV_MAX; ++i) {
+                const uint64_t k = first + off + i;
+                if (k >= heap->count) break;
+                const BD12Descriptor *d = &heap->descriptors[k];
+                typeof(g_tsrv_meta[0].s[0]) *e = &g_tsrv_meta[ring].s[n++];
+                memset(e, 0, sizeof(*e));
+                e->slot = (uint32_t)k; e->reg = dr->base_register + i; e->range_type = dr->type;
+                e->kind = d->kind; e->flags = d->flags; e->fmt = d->format;
+                if (d->image) {
+                    e->live = bd12_live_has(d->image);
+                    if (e->live) {
+                        const BD12Image *im = d->image;
+                        e->same = im->serial == d->image_serial;
+                        e->sparse = im->sparse; e->itype = im->desc.type; e->w = im->desc.width; e->h = im->desc.height;
+                        e->d = im->desc.depth_or_layers; e->mips = im->desc.mip_levels;
+                        for (uint32_t v = 0; v < im->view_count; ++v)
+                            if (im->views[v].view == d->image_view) { e->vtype = im->views[v].type + 1; break; }
+                    }
+                } else if (d->source_buffer) {
+                    e->live = bd12_live_has(d->source_buffer);
+                    if (e->live) { e->same = d->source_buffer->serial == d->buffer_serial; e->sparse = d->source_buffer->sparse; }
+                    e->buf = d->source_buffer; e->off = d->offset; e->range = d->range;
+                    if (e->live) e->bsize = d->source_buffer->size;
+                }
+            }
+        }
+    }
+    g_tsrv_meta[ring].n = n;
+}
+static void snap_tcbv(BD12CmdList *list, const BD12BindState *state, uint64_t hash)
+{
+    static uint64_t want = 1;
+    if (want == 1) { const char *v = getenv("BEER_BD12_SNAP_TCBV"); want = v ? strtoull(v, NULL, 16) : 0; }
+    if (!want || hash != want || !state || !state->root_signature || !list->heaps[0]) return;
+    BD12Device *device = list->device;
+    if (!g_tcbv) g_tcbv = bd12_buffer_create_committed(device, BD12_HEAP_READBACK, (VkDeviceSize)TCBV_RING * TCBV_ENTRY);
+    if (!g_tcbv || !g_tcbv->cpu) return;
+    const uint32_t seq = __atomic_add_fetch(&g_tcbv_next, 1, __ATOMIC_RELAXED), ring = seq % TCBV_RING;
+    memset(&g_tcbv_meta[ring], 0, sizeof(g_tcbv_meta[ring]));
+    const VkDeviceSize base = (VkDeviceSize)ring * TCBV_ENTRY;
+    bd12_cmd_end_rendering(list);
+    bd12_cmd_global_barrier(list);
+    const BD12RootSignature *rs = state->root_signature;
+    const BD12DescriptorHeap *heap = list->heaps[0];
+    uint32_t n = 0;
+    for (uint32_t p = 0; p < rs->parameter_count && n < TCBV_MAX; ++p) {
+        const BD12RootParameter *rp = &rs->parameters[p];
+        const BD12RootArgument *arg = &state->arguments[p];
+        if (rp->type != BD12_ROOT_TABLE || arg->value < heap->gpu_base) continue;
+        const uint64_t first = (arg->value - heap->gpu_base) / BD12_DESCRIPTOR_INCREMENT;
+        uint32_t next = 0;
+        for (uint32_t r = 0; r < rp->range_count && n < TCBV_MAX; ++r) {
+            const BD12DescriptorRange *dr = &rp->ranges[r];
+            const uint32_t off = dr->offset == BD12_RANGE_APPEND ? next : dr->offset;
+            next = dr->count == UINT32_MAX ? off : off + dr->count;
+            if (dr->type != BD12_RANGE_CBV) continue;
+            const uint32_t count = dr->count == UINT32_MAX || dr->count > TCBV_MAX ? TCBV_MAX : dr->count;
+            for (uint32_t i = 0; i < count && n < TCBV_MAX; ++i) {
+                const uint64_t k = first + off + i;
+                if (k >= heap->count) break;
+                const BD12Descriptor *d = &heap->descriptors[k];
+                g_tcbv_meta[ring].reg[n] = dr->base_register + i;
+                g_tcbv_meta[ring].space[n] = dr->space;
+                g_tcbv_meta[ring].slot[n] = (uint32_t)k;
+                if (d->kind == BD12_DESC_CBV && d->source_buffer && d->offset < d->source_buffer->size) {
+                    const BD12Buffer *sb = d->source_buffer;
+                    g_tcbv_meta[ring].va[n] = sb->va + d->offset;
+                    g_tcbv_meta[ring].range[n] = d->range;
+                    g_tcbv_meta[ring].host[n] = sb->cpu != NULL;
+                    const VkDeviceSize left = sb->size - d->offset;
+                    const VkBufferCopy c = { d->offset, base + 16 + (VkDeviceSize)n * TCBV_BYTES,
+                                             left < TCBV_BYTES ? left : TCBV_BYTES };
+                    device->vk.CmdCopyBuffer(list->command_buffer, sb->buffer, g_tcbv->buffer, 1, &c);
+                }
+                ++n;
+            }
+        }
+    }
+    g_tcbv_meta[ring].n = n;
+    g_tcbv_meta[ring].heap_count = heap->count;
+    snap_tsrv(list, state, ring);
+    bd12_cmd_global_barrier(list);
+    device->vk.CmdFillBuffer(list->command_buffer, g_tcbv->buffer, base, 4, seq);
+    /* BEER_BD12_TCBV_POKE=<reg>:<word>:<hex>[,...] (diagnostic, with BEER_BD12_SNAP_TCBV): overwrite word <word> of
+     * table CBV b<reg> on the GPU right before the dispatch, to switch off sections of the shader one at a time. */
+    static const char *poke = (const char *)1;
+    if (poke == (const char *)1) poke = getenv("BEER_BD12_TCBV_POKE");
+    for (const char *v = poke; v && *v;) {
+        char *end;
+        const uint32_t reg = (uint32_t)strtoul(v, &end, 10);
+        if (*end != ':') break;
+        const uint32_t word = (uint32_t)strtoul(end + 1, &end, 10);
+        if (*end != ':') break;
+        const uint32_t value = (uint32_t)strtoul(end + 1, &end, 16);
+        for (uint32_t i = 0; i < n; ++i) {
+            if (g_tcbv_meta[ring].reg[i] != reg || !g_tcbv_meta[ring].va[i]) continue;
+            const BD12Descriptor *d = &heap->descriptors[g_tcbv_meta[ring].slot[i]];
+            if (d->source_buffer && d->offset + word * 4u + 4u <= d->source_buffer->size)
+                device->vk.CmdUpdateBuffer(list->command_buffer, d->source_buffer->buffer, d->offset + word * 4u, 4,
+                                           &value);
+        }
+        v = *end == ',' ? end + 1 : NULL;
+    }
+    bd12_cmd_global_barrier(list);
+}
+void bd12_snap_tcbv_dump(void)
+{
+    if (!g_tcbv || !g_tcbv->cpu) return;
+    const uint32_t next = __atomic_load_n(&g_tcbv_next, __ATOMIC_RELAXED);
+    fprintf(stderr, "[TCBV] table-CBV snapshots (%u recorded), newest first:\n", next);
+    for (uint32_t s = next; s > 0 && s + TCBV_RING > next; --s) {
+        const uint32_t ring = s % TCBV_RING;
+        const uint8_t *e = (const uint8_t *)g_tcbv->cpu + (size_t)ring * TCBV_ENTRY;
+        const uint32_t stamp = *(const uint32_t *)e;
+        fprintf(stderr, "[TCBV] #%u %s, resource heap %u descriptors\n", s, stamp == s ? "(GPU reached)" : "(not reached)",
+                g_tcbv_meta[ring].heap_count);
+        if (stamp != s) continue;
+        for (uint32_t i = 0; i < g_tcbv_meta[ring].n; ++i) {
+            const uint32_t *w = (const uint32_t *)(e + 16 + (size_t)i * TCBV_BYTES);
+            fprintf(stderr, "[TCBV]   b%u space%u slot %u va=%llx range=%llu %s:", g_tcbv_meta[ring].reg[i],
+                    g_tcbv_meta[ring].space[i], g_tcbv_meta[ring].slot[i], (unsigned long long)g_tcbv_meta[ring].va[i],
+                    (unsigned long long)g_tcbv_meta[ring].range[i], g_tcbv_meta[ring].host[i] ? "host" : "gpu");
+            if (!g_tcbv_meta[ring].va[i]) { fprintf(stderr, " (no CBV)\n"); continue; }
+            for (uint32_t q = 0; q < 24; ++q) fprintf(stderr, " %08x", w[q]);
+            fputc('\n', stderr);
+        }
+        for (uint32_t i = 0; i < g_tsrv_meta[ring].n; ++i) {
+            const typeof(g_tsrv_meta[0].s[0]) *t = &g_tsrv_meta[ring].s[i];
+            fprintf(stderr, "[TCBV]   %s%u slot %u kind=%u flags=%u live=%u same=%u sparse=%u imgtype=%u %ux%ux%u mips=%u "
+                    "viewtype=%d fmt=%u\n", t->range_type == 1 ? "u" : "t", t->reg, t->slot, t->kind, t->flags, t->live,
+                    t->same, t->sparse, t->itype, t->w, t->h, t->d, t->mips, (int)t->vtype - 1, t->fmt);
+            if (t->buf)
+                fprintf(stderr, "[TCBV]      buffer %p size %llu view offset %llu range %llu\n", t->buf,
+                        (unsigned long long)t->bsize, (unsigned long long)t->off, (unsigned long long)t->range);
+        }
+    }
+}
+
 int bd12_cmd_dispatch_bound(BD12CmdList *list, uint32_t x, uint32_t y,
                             uint32_t z)
 {
     BD12ComputePipeline *pso = list->compute_pipeline;
+    list->mon_dispatches++;
     if (pso) bd12_cs_watch_count(pso->shader_hash);
     if (pso) cb_dump_dispatch(list, &list->compute, pso->shader_hash);
     if (pso && skip_compute(pso->shader_hash)) return 1;
@@ -1193,6 +1389,7 @@ int bd12_cmd_dispatch_bound(BD12CmdList *list, uint32_t x, uint32_t y,
                     (unsigned long long)pso->shader_hash, x, y, z, (void *)list);
         bd12_rp_trace_record(list, &list->compute, pso->shader_hash);
         bd12_rp_snap_dispatch(list, &list->compute, pso->shader_hash, x, y, z);
+        snap_tcbv(list, &list->compute, pso->shader_hash);
         bd12_rp_rec_dump(list, &list->compute, pso->shader_hash, x, y, z);
         record_dispatch(list, x, y, z, 0);
         list->device->vk.CmdDispatch(list->command_buffer, x, y, z);
@@ -1298,6 +1495,7 @@ int bd12_cmd_dispatch_indirect_bound(BD12CmdList *list, BD12Buffer *args,
                                      VkDeviceSize offset)
 {
     BD12ComputePipeline *pso = list->compute_pipeline;
+    list->mon_dispatches++;
     if (pso) bd12_cs_watch_count(pso->shader_hash);
     if (pso && skip_compute(pso->shader_hash)) return 1;   /* BEER_BD12_SKIP_CS covers indirect dispatches too */
     if (bd12_trace_active())
@@ -1310,6 +1508,7 @@ int bd12_cmd_dispatch_indirect_bound(BD12CmdList *list, BD12Buffer *args,
         ind_args_record(list, pso->shader_hash, args, offset);
         bd12_rp_rec_dump(list, &list->compute, pso->shader_hash, 0, 0, 0);
         record_dispatch(list, 0, 0, 0, 1);
+        bd12_cmd_indirect_sync(list);
         list->device->vk.CmdDispatchIndirect(list->command_buffer, args->buffer, offset);
         bd12_capture_dispatch_step(list, &list->compute, pso->shader_hash);
         return 1;
@@ -1338,6 +1537,7 @@ int bd12_cmd_dispatch_indirect_bound(BD12CmdList *list, BD12Buffer *args,
                                pso->layout, VK_SHADER_STAGE_COMPUTE_BIT,
                                pso->bindless, pso->bindless_count,
                                pso->bindless_words);
+    bd12_cmd_indirect_sync(list);
     device->vk.CmdDispatchIndirect(list->command_buffer, args->buffer, offset);
     bd12_capture_dispatch_step(list, &list->compute, pso->shader_hash);
     return 1;

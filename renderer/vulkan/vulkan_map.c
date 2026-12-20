@@ -26,6 +26,7 @@
 #define MS_ABI __attribute__((ms_abi))
 #define MAX_QUEUES 32
 #include "../../platform/xwayland_backend.h"
+void beer_vkbridge_report_error(const char *name, int result);
 
 #define RING 2
 
@@ -337,6 +338,15 @@ static VkResult MS_ABI map_CreateSwapchainKHR(VkDevice device, const VkSwapchain
         return VK_SUCCESS;
     }
     VkSwapchainCreateInfoKHR copy = *info;
+    {   /* BEER_VK_PRESENT_MODE=immediate|mailbox|fifo (measurement): replaces the present mode the game asked for, so
+         * its frame rate is not snapped to refresh/n by vsync. Logged either way. */
+        const char *pm = getenv("BEER_VK_PRESENT_MODE");
+        if (pm && !strcmp(pm, "immediate")) copy.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+        else if (pm && !strcmp(pm, "mailbox")) copy.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+        else if (pm && !strcmp(pm, "fifo")) copy.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+        fprintf(stderr, "[VKMAP] swapchain %ux%u, %u images, game present mode %d, used %d\n", info->imageExtent.width,
+                info->imageExtent.height, info->minImageCount, (int)info->presentMode, (int)copy.presentMode);
+    }
     SwapMode mode = getenv("BEER_NO_POST") ? MODE_OFF : mode_for_format(info->imageFormat);
     if (mode != MODE_OFF) {
         /* The passes read and write the image with transfer operations: only ask for what the surface offers. */
@@ -354,7 +364,9 @@ static VkResult MS_ABI map_CreateSwapchainKHR(VkDevice device, const VkSwapchain
     if (r != VK_SUCCESS && mode != MODE_OFF) {
         /* The driver refused the extra usage: give the guest exactly what it asked for, without effects. */
         mode = MODE_OFF;
-        r = d->CreateSwapchainKHR(device, info, NULL, out);
+        VkSwapchainCreateInfoKHR plain = *info;
+        plain.presentMode = copy.presentMode;
+        r = d->CreateSwapchainKHR(device, &plain, NULL, out);
     }
     if (r != VK_SUCCESS) {
         fprintf(stderr, "[VKMAP] vkCreateSwapchainKHR failed: %d (%ux%u format %d colorspace %d usage 0x%x images %u present mode %d "
@@ -414,6 +426,7 @@ static void MS_ABI map_DestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapc
 {
     trace("vkDestroySwapchainKHR");
     (void)allocator;
+    fprintf(stderr, "[VKMAP] vkDestroySwapchainKHR %p\n", (void *)(uintptr_t)swapchain);
     Dev *d = dev_find(device);
     pthread_mutex_lock(&g_lock);
     Swap **link = &g_swaps;
@@ -666,11 +679,108 @@ static VkSemaphore post_frame(Swap *s, VkQueue queue, uint32_t family, const VkP
     return s->done[index];
 }
 
+/* ---- vkDeviceWaitIdle vs. queue use ----
+ * vkDeviceWaitIdle needs every queue of the device to itself. RDR2 calls it from its render thread while another
+ * thread is still submitting (validation: "VkQueue is simultaneously used" between vkDeviceWaitIdle and
+ * vkQueueSubmit); the Windows driver copes, NVIDIA's Linux driver corrupted its command stream (Xid 31 MMU fault,
+ * or vkDeviceWaitIdle never returning) when RDR2 changed resolution or graphics settings. Queue operations share
+ * this lock; vkDeviceWaitIdle takes it alone. BEER_VK_SERIALIZE_IDLE=0 turns it off. */
+static pthread_rwlock_t g_idle_lock;
+static int idle_lock_enabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        pthread_rwlockattr_t attr;
+        pthread_rwlockattr_init(&attr);
+        pthread_rwlockattr_setkind_np(&attr, PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP);
+        pthread_rwlock_init(&g_idle_lock, &attr);
+        pthread_rwlockattr_destroy(&attr);
+        const char *v = getenv("BEER_VK_SERIALIZE_IDLE");
+        enabled = !(v && !strcmp(v, "0"));
+    }
+    return enabled;
+}
+#define QUEUE_SHARED_BEGIN() const int idle_locked_ = idle_lock_enabled(); if (idle_locked_) pthread_rwlock_rdlock(&g_idle_lock)
+#define QUEUE_SHARED_END() do { if (idle_locked_) pthread_rwlock_unlock(&g_idle_lock); } while (0)
+
+static void *queue_host(VkQueue queue, const char *name)
+{
+    Dev *d = dev_for_queue(queue, NULL);
+    void *fn = d ? (void *)beer_vkbridge_host_device_proc(d->device, name) : NULL;
+    return fn ? fn : (void *)beer_vkbridge_host_symbol(name);
+}
+
+static VkResult MS_ABI map_DeviceWaitIdle(VkDevice device)
+{
+    Dev *d = dev_find(device);
+    PFN_vkDeviceWaitIdle host = d ? d->DeviceWaitIdle : (PFN_vkDeviceWaitIdle)beer_vkbridge_host_device_proc(device, "vkDeviceWaitIdle");
+    const int locked = idle_lock_enabled();
+    if (locked) pthread_rwlock_wrlock(&g_idle_lock);
+    const VkResult r = host(device);
+    if (locked) pthread_rwlock_unlock(&g_idle_lock);
+    if (r != VK_SUCCESS) beer_vkbridge_report_error("vkDeviceWaitIdle (mapper)", r);
+    return r;
+}
+
+static VkResult MS_ABI map_QueueSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo *submits, VkFence fence)
+{
+    static PFN_vkQueueSubmit host;
+    if (!host) host = (PFN_vkQueueSubmit)queue_host(queue, "vkQueueSubmit");
+    QUEUE_SHARED_BEGIN();
+    const VkResult r = host(queue, count, submits, fence);
+    QUEUE_SHARED_END();
+    if (r != VK_SUCCESS) beer_vkbridge_report_error("vkQueueSubmit (mapper)", r);
+    return r;
+}
+
+static VkResult MS_ABI map_QueueSubmit2(VkQueue queue, uint32_t count, const void *submits, VkFence fence)
+{
+    static PFN_vkQueueSubmit2 host;
+    if (!host) host = (PFN_vkQueueSubmit2)queue_host(queue, "vkQueueSubmit2");
+    if (!host) host = (PFN_vkQueueSubmit2)queue_host(queue, "vkQueueSubmit2KHR");
+    if (!host) return VK_ERROR_FEATURE_NOT_PRESENT;
+    QUEUE_SHARED_BEGIN();
+    const VkResult r = host(queue, count, submits, fence);
+    QUEUE_SHARED_END();
+    if (r != VK_SUCCESS) beer_vkbridge_report_error("vkQueueSubmit2 (mapper)", r);
+    return r;
+}
+
+static VkResult MS_ABI map_QueueWaitIdle(VkQueue queue)
+{
+    static PFN_vkQueueWaitIdle host;
+    if (!host) host = (PFN_vkQueueWaitIdle)queue_host(queue, "vkQueueWaitIdle");
+    QUEUE_SHARED_BEGIN();
+    const VkResult r = host(queue);
+    QUEUE_SHARED_END();
+    return r;
+}
+
+static VkResult MS_ABI map_QueueBindSparse(VkQueue queue, uint32_t count, const VkBindSparseInfo *info, VkFence fence)
+{
+    static PFN_vkQueueBindSparse host;
+    if (!host) host = (PFN_vkQueueBindSparse)queue_host(queue, "vkQueueBindSparse");
+    QUEUE_SHARED_BEGIN();
+    const VkResult r = host(queue, count, info, fence);
+    QUEUE_SHARED_END();
+    if (r != VK_SUCCESS) beer_vkbridge_report_error("vkQueueBindSparse (mapper)", r);
+    return r;
+}
+
+static VkResult map_QueuePresentKHR_locked(VkQueue queue, const VkPresentInfoKHR *info);
 static VkResult MS_ABI map_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *info)
 {
-    trace("vkQueuePresentKHR");
     beer_control_note_frame();                       /* frame counter, overlay graph, manager fps */
-    beer_control_frame_limit_wait();                 /* live frame cap */
+    beer_control_frame_limit_wait();                 /* live frame cap (outside the lock: it sleeps) */
+    QUEUE_SHARED_BEGIN();
+    const VkResult r = map_QueuePresentKHR_locked(queue, info);
+    QUEUE_SHARED_END();
+    return r;
+}
+
+static VkResult map_QueuePresentKHR_locked(VkQueue queue, const VkPresentInfoKHR *info)
+{
+    trace("vkQueuePresentKHR");
     uint32_t family = 0;
     Dev *d = dev_for_queue(queue, &family);
     PFN_vkQueuePresentKHR host = d ? d->QueuePresentKHR : (PFN_vkQueuePresentKHR)beer_vkbridge_host_symbol("vkQueuePresentKHR");
@@ -696,7 +806,9 @@ static VkResult MS_ABI map_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR
     VkPresentInfoKHR patched = *info;
     patched.waitSemaphoreCount = 1;
     patched.pWaitSemaphores = &done;
-    return host(queue, &patched);
+    const VkResult r = host(queue, &patched);
+    if (r != VK_SUCCESS) beer_vkbridge_report_error("vkQueuePresentKHR (mapper)", r);
+    return r;
 }
 
 /* ---- headless swapchain: image enumeration and acquisition ---- */
@@ -737,7 +849,9 @@ static VkResult MS_ABI map_AcquireNextImageKHR(VkDevice device, VkSwapchainKHR s
     pthread_mutex_unlock(&g_lock);
     if (v && v->virt) return virtual_acquire(v, semaphore, fence, index);
     PFN_vkAcquireNextImageKHR host = (PFN_vkAcquireNextImageKHR)beer_vkbridge_host_device_proc(device, "vkAcquireNextImageKHR");
-    return host ? host(device, swapchain, timeout, semaphore, fence, index) : VK_ERROR_INITIALIZATION_FAILED;
+    const VkResult r = host ? host(device, swapchain, timeout, semaphore, fence, index) : VK_ERROR_INITIALIZATION_FAILED;
+    if (r != VK_SUCCESS) beer_vkbridge_report_error("vkAcquireNextImageKHR (mapper)", r);
+    return r;
 }
 
 static VkResult MS_ABI map_AcquireNextImage2KHR(VkDevice device, const VkAcquireNextImageInfoKHR *info, uint32_t *index)
@@ -747,7 +861,9 @@ static VkResult MS_ABI map_AcquireNextImage2KHR(VkDevice device, const VkAcquire
     pthread_mutex_unlock(&g_lock);
     if (v && v->virt) return virtual_acquire(v, info->semaphore, info->fence, index);
     PFN_vkAcquireNextImage2KHR host = (PFN_vkAcquireNextImage2KHR)beer_vkbridge_host_device_proc(device, "vkAcquireNextImage2KHR");
-    return host ? host(device, info, index) : VK_ERROR_INITIALIZATION_FAILED;
+    const VkResult r = host ? host(device, info, index) : VK_ERROR_INITIALIZATION_FAILED;
+    if (r != VK_SUCCESS) beer_vkbridge_report_error("vkAcquireNextImage2KHR (mapper)", r);
+    return r;
 }
 
 void *beer_vkmap_override(const char *name)
@@ -765,6 +881,12 @@ void *beer_vkmap_override(const char *name)
         { "vkDestroySwapchainKHR", map_DestroySwapchainKHR },
         { "vkDestroyDevice", map_DestroyDevice },
         { "vkQueuePresentKHR", map_QueuePresentKHR },
+        { "vkDeviceWaitIdle", map_DeviceWaitIdle },
+        { "vkQueueSubmit", map_QueueSubmit },
+        { "vkQueueSubmit2", map_QueueSubmit2 },
+        { "vkQueueSubmit2KHR", map_QueueSubmit2 },
+        { "vkQueueWaitIdle", map_QueueWaitIdle },
+        { "vkQueueBindSparse", map_QueueBindSparse },
         { "vkGetSwapchainImagesKHR", map_GetSwapchainImagesKHR },
         { "vkAcquireNextImageKHR", map_AcquireNextImageKHR },
         { "vkAcquireNextImage2KHR", map_AcquireNextImage2KHR },

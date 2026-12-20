@@ -796,6 +796,14 @@ int xwayland_window_set_fullscreen(int fullscreen)
          * moves focus, which makes the game flip again. A window that already covers the screen stays fullscreen,
          * and repeating the current state does nothing. */
         static int last_requested = -1;
+        static unsigned long last_window;
+        /* The state belongs to one window: a recreated window starts unrequested. RDR2 makes a new window on every
+         * display-mode change; the new window's request was skipped as a repeat, and Mutter placed it below the
+         * top bar. */
+        if (last_window != (unsigned long)g_x11.window) {
+            last_window = (unsigned long)g_x11.window;
+            last_requested = -1;
+        }
         int sw = 0, sh = 0;
         screen_size_locked(&sw, &sh);
         const int covers = sw > 0 && sh > 0 && g_x11.width >= sw && g_x11.height >= sh;
@@ -1994,6 +2002,7 @@ void xwayland_window_destroy(void)
         g_x11.window = 0;
         g_x11.visible = 0;
         g_x11.cursor_visible = 1;
+        g_x11.fullscreen_applied = 0;   /* belongs to the destroyed window; a new one starts windowed */
     }
     if (g_x11.present_image) {
         g_x11.DestroyImage(g_x11.present_image);

@@ -594,6 +594,87 @@ static void tlas_check(BD12Device *device, const RtInputs *in, uint64_t dest)
                 no_as, not_blas, not_built);
 }
 
+/* Acceleration-structure build batching. D3D12 builds one structure per call; recorded one by one, the driver
+ * serialises them, while vkd3d-proton batches consecutive builds into one vkCmdBuildAccelerationStructuresKHR so they run
+ * in parallel. Builds of a command list are queued until any other operation of that list (the application's barriers
+ * order dependent builds and arrive as separate calls) or until a build's scratch overlaps a queued one's.
+ * BEER_BD12_AS_BATCH=0 records each build at once. */
+typedef struct BD12AsBatch {
+    VkAccelerationStructureBuildGeometryInfoKHR *infos;
+    VkAccelerationStructureGeometryKHR **geoms;
+    VkAccelerationStructureBuildRangeInfoKHR **ranges;
+    uint64_t *scratch_lo, *scratch_hi;
+    uint32_t count, capacity;
+} BD12AsBatch;
+static int as_batch_enabled(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("BEER_BD12_AS_BATCH"); on = !(e && *e == '0'); }
+    return on;
+}
+void bd12_as_batch_flush(BD12CmdList *list)
+{
+    BD12AsBatch *b = list ? list->as_batch : NULL;
+    if (!b || !b->count) return;
+    BD12Device *device = list->device;
+    bd12_cmd_end_rendering(list);   /* also records barriers kept pending (BEER_BD12_BARRIER_DEFER) before the builds */
+    {   /* how large batches get (first reports, then every 5000 flushes) */
+        static uint64_t flushes, builds, largest;
+        const uint64_t f = __atomic_add_fetch(&flushes, 1, __ATOMIC_RELAXED);
+        const uint64_t n = __atomic_add_fetch(&builds, b->count, __ATOMIC_RELAXED);
+        if (b->count > largest) largest = b->count;
+        if (f == 200 || f % 5000 == 0)
+            fprintf(stderr, "[BD12 RT] AS build batches: %llu flushes, %llu builds (%.1f per batch, largest %llu)\n",
+                    (unsigned long long)f, (unsigned long long)n, (double)n / (double)f, (unsigned long long)largest);
+    }
+    const VkAccelerationStructureBuildRangeInfoKHR **ptrs = calloc(b->count, sizeof(*ptrs));
+    if (ptrs) {
+        for (uint32_t i = 0; i < b->count; ++i) ptrs[i] = b->ranges[i];
+        device->vk_rt.CmdBuildAccelerationStructuresKHR(list->command_buffer, b->count, b->infos, ptrs);
+        free(ptrs);
+    } else {
+        for (uint32_t i = 0; i < b->count; ++i) {
+            const VkAccelerationStructureBuildRangeInfoKHR *one = b->ranges[i];
+            device->vk_rt.CmdBuildAccelerationStructuresKHR(list->command_buffer, 1, &b->infos[i], &one);
+        }
+    }
+    for (uint32_t i = 0; i < b->count; ++i) { free(b->geoms[i]); free(b->ranges[i]); }
+    b->count = 0;
+}
+/* Queues one build; takes ownership of geoms and ranges. Returns 0 when it could not (the caller records it itself). */
+static int as_batch_add(BD12CmdList *list, const VkAccelerationStructureBuildGeometryInfoKHR *info,
+                        VkAccelerationStructureGeometryKHR *geoms, VkAccelerationStructureBuildRangeInfoKHR *ranges,
+                        uint64_t scratch_lo, uint64_t scratch_hi)
+{
+    if (!list->as_batch && !(list->as_batch = calloc(1, sizeof(*list->as_batch)))) return 0;
+    BD12AsBatch *b = list->as_batch;
+    for (uint32_t i = 0; i < b->count; ++i)
+        if (scratch_lo < b->scratch_hi[i] && b->scratch_lo[i] < scratch_hi) { bd12_as_batch_flush(list); break; }
+    if (b->count == b->capacity) {
+        const uint32_t capacity = b->capacity ? b->capacity * 2 : 64;
+        VkAccelerationStructureBuildGeometryInfoKHR *infos = realloc(b->infos, capacity * sizeof(*infos));
+        if (infos) b->infos = infos;
+        VkAccelerationStructureGeometryKHR **g = realloc(b->geoms, capacity * sizeof(*g));
+        if (g) b->geoms = g;
+        VkAccelerationStructureBuildRangeInfoKHR **r = realloc(b->ranges, capacity * sizeof(*r));
+        if (r) b->ranges = r;
+        uint64_t *lo = realloc(b->scratch_lo, capacity * sizeof(*lo));
+        if (lo) b->scratch_lo = lo;
+        uint64_t *hi = realloc(b->scratch_hi, capacity * sizeof(*hi));
+        if (hi) b->scratch_hi = hi;
+        if (!infos || !g || !r || !lo || !hi) return 0;
+        b->capacity = capacity;
+    }
+    b->infos[b->count] = *info;
+    b->infos[b->count].pGeometries = geoms;
+    b->geoms[b->count] = geoms;
+    b->ranges[b->count] = ranges;
+    b->scratch_lo[b->count] = scratch_lo;
+    b->scratch_hi[b->count] = scratch_hi;
+    ++b->count;
+    return 1;
+}
+
 void bd12_cmd_build_as(BD12CmdList *list, const void *desc)
 {
     BD12Device *device = list->device;
@@ -658,6 +739,20 @@ void bd12_cmd_build_as(BD12CmdList *list, const void *desc)
         info.srcAccelerationStructure = src->handle;
     }
     for (uint32_t i = 0; i < n; ++i) ranges[i].primitiveCount = counts[i];
+    if (in->type != RT_TLAS && getenv("BEER_DXR_PROBE")) {   /* what the bottom-level builds are: refits in place or not, triangles */
+        static uint64_t builds, updates, in_place, prims, bytes;
+        uint64_t p = 0;
+        for (uint32_t i = 0; i < n; ++i) p += counts[i];
+        __atomic_add_fetch(&prims, p, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&bytes, sizes[0], __ATOMIC_RELAXED);
+        if (src) __atomic_add_fetch(&updates, 1, __ATOMIC_RELAXED);
+        if (src && src == dst) __atomic_add_fetch(&in_place, 1, __ATOMIC_RELAXED);
+        const uint64_t b = __atomic_add_fetch(&builds, 1, __ATOMIC_RELAXED);
+        if (!(b % 20000))
+            fprintf(stderr, "[BD12 RT] BLAS builds: %llu, %llu updates (%llu in place), %.0f primitives and %.0f bytes per build\n",
+                    (unsigned long long)b, (unsigned long long)updates, (unsigned long long)in_place, (double)prims / (double)b,
+                    (double)bytes / (double)b);
+    }
     if (in->type != RT_TLAS) {
         if (src && src->max_vertex && src->geometry_count == n) {   /* an update repeats the source build's maxVertex */
             for (uint32_t i = 0; i < n; ++i)
@@ -693,6 +788,13 @@ void bd12_cmd_build_as(BD12CmdList *list, const void *desc)
      * tag 0x<1 TLAS / 2 BLAS><1 update><descs, 4 digits, capped>. */
     bd12_gpuprof_mark(list, 200u, (uint64_t)(in->type == RT_TLAS ? 1u : 2u) << 20 | (uint64_t)(src ? 1u : 0u) << 16 |
                                   (in->num_descs > 0xffffu ? 0xffffu : in->num_descs));
+    if (app_barriers && as_batch_enabled() && !(getenv("BEER_BD12_GPU_PROF") && strcmp(getenv("BEER_BD12_GPU_PROF"), "lists")) && !getenv("BEER_VK_CHECKPOINTS") &&
+        as_batch_add(list, &info, geoms, ranges, d->scratch, d->scratch + (src ? sizes[2] : sizes[1]))) {
+        geoms = NULL;                                      /* owned by the batch now */
+        ranges = NULL;
+        goto done;
+    }
+    bd12_as_batch_flush(list);
     device->vk_rt.CmdBuildAccelerationStructuresKHR(list->command_buffer, 1, &info,
                                                     &range_ptr);
     if (!app_barriers) bd12_cmd_global_barrier(list);

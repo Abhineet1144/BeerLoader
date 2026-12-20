@@ -32,6 +32,7 @@ typedef unsigned long VisualID;
 #include "../../platform/xwayland_backend.h"
 
 #include <dlfcn.h>
+#include <stdatomic.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -48,6 +49,11 @@ __asm__(
     ".globl beer_vk_bridge_f2\n"
     ".globl beer_vk_bridge_f3\n"
     ".globl beer_vk_bridge_g1\n"
+    ".globl beer_vk_bridge_a2\n"
+    ".globl beer_vk_bridge_a3\n"
+    ".globl beer_vk_bridge_a4\n"
+    ".globl beer_vk_bridge_a5\n"
+    ".globl beer_vk_bridge_a6\n"
     ".globl beer_vk_bridge\n"
     ".globl beer_vk_common\n"
     ".type beer_vk_bridge,@function\n"
@@ -67,6 +73,29 @@ __asm__(
     "beer_vk_bridge_g1:\n"
     "    movaps %xmm2, %xmm0\n"
     "    jmp beer_vk_bridge\n"
+    /* Commands with a VkAllocationCallbacks argument: the driver would call the guest's Microsoft-ABI callbacks with
+     * System V arguments, so the pointer is cleared (argument N: rdx, r8, r9, then the guest's stack slots; at these
+     * labels 0(%rsp) is a return address, as at any function entry, so argument 5 is at 0x28(%rsp)). */
+    "beer_vk_bridge_a2:\n"
+    "    testq %rdx, %rdx\n    jz 9f\n    lock incq beer_vk_allocators_cleared(%rip)\n9:\n"
+    "    xorl %edx, %edx\n"
+    "    jmp beer_vk_bridge\n"
+    "beer_vk_bridge_a3:\n"
+    "    testq %r8, %r8\n    jz 9f\n    lock incq beer_vk_allocators_cleared(%rip)\n9:\n"
+    "    xorl %r8d, %r8d\n"
+    "    jmp beer_vk_bridge\n"
+    "beer_vk_bridge_a4:\n"
+    "    testq %r9, %r9\n    jz 9f\n    lock incq beer_vk_allocators_cleared(%rip)\n9:\n"
+    "    xorl %r9d, %r9d\n"
+    "    jmp beer_vk_bridge\n"
+    "beer_vk_bridge_a5:\n"
+    "    cmpq $0, 0x28(%rsp)\n    je 9f\n    lock incq beer_vk_allocators_cleared(%rip)\n9:\n"
+    "    movq $0, 0x28(%rsp)\n"
+    "    jmp beer_vk_bridge\n"
+    "beer_vk_bridge_a6:\n"
+    "    cmpq $0, 0x30(%rsp)\n    je 9f\n    lock incq beer_vk_allocators_cleared(%rip)\n9:\n"
+    "    movq $0, 0x30(%rsp)\n"
+    "    jmp beer_vk_bridge\n"
     /* Common entry of every thunk.  r10 -> VkThunk { host, entry, name }.  Runs the call on the thread's host call stack
      * (the guest's own stack can be a few tens of KiB on worker threads, far too little for a Vulkan driver), copies
      * the stack arguments across and returns to the guest on its own stack.  Not switched when already on the host
@@ -81,6 +110,33 @@ __asm__(
     "    popq %rdi\n    popq %rsi\n    popq %r10\n    popq %r9\n    popq %r8\n    popq %rdx\n    popq %rcx\n"
     "1:\n"
     "    movq %r10, %fs:beer_vk_current@tpoff\n"
+    /* Guest code calls these thunks directly (not through an import trampoline), so it arrives with its system calls
+     * blocked (syscall user dispatch). The driver then ran blocked too: every one of its system calls went through
+     * the SIGSYS handler, and the ones that cannot run there (clone3 for driver threads, rt_sigreturn) were re-run
+     * natively with the selector left off, so the guest continued with its raw SYSCALLs running as Linux system
+     * calls (RDR2: random futex errors, stack smashing, a GPU MMU fault). The call now runs unblocked and the guest
+     * is blocked again on return; the guest return address is kept on a small per-thread stack (nesting through
+     * guest callbacks). BEER_VK_KEEP_SELECTOR=1 restores the old behaviour. */
+    "    cmpb $0, %fs:beer_win32_syscall_selector@tpoff\n"
+    "    je 6f\n"
+    "    cmpl $0, beer_vk_keep_selector(%rip)\n"
+    "    jne 6f\n"
+    "    movq %fs:beer_vk_ret_depth@tpoff, %rax\n"
+    "    cmpq $16, %rax\n"
+    "    jae 6f\n"
+    "    movq (%rsp), %r11\n"
+    "    movq %r11, %fs:beer_vk_ret_stack@tpoff(,%rax,8)\n"
+    "    incq %fs:beer_vk_ret_depth@tpoff\n"
+    "    addq $8, %rsp\n"
+    "    movb $0, %fs:beer_win32_syscall_selector@tpoff\n"
+    "    callq 6f\n"
+    "    decq %fs:beer_vk_ret_depth@tpoff\n"
+    "    movq %fs:beer_vk_ret_depth@tpoff, %r11\n"
+    "    movq %fs:beer_vk_ret_stack@tpoff(,%r11,8), %r11\n"
+    "    movb $1, %fs:beer_win32_syscall_selector@tpoff\n"
+    "    jmpq *%r11\n"
+    "6:\n"
+    "    movq %fs:beer_vk_current@tpoff, %r10\n"
     "    movq 0(%r10), %r11\n"
     "    movq 8(%r10), %r10\n"
     "    cmpq $0, %fs:g_host_call_stack_top@tpoff\n"
@@ -140,7 +196,7 @@ __asm__(
     "    callq *%r11\n"
     /* A failing VkResult command is reported (the guest often treats the failure as fatal without saying so). */
     "    testl %eax, %eax\n"
-    "    jns 4f\n"
+    "    je 4f\n"
     "    movq %fs:beer_vk_current@tpoff, %r11\n"
     "    cmpl $0, 24(%r11)\n"
     "    je 4f\n"
@@ -172,11 +228,17 @@ extern char beer_vk_common[];
 extern __thread uint64_t g_host_call_stack_top;
 __thread uint64_t beer_vk_saved_rsp;
 __thread void *beer_vk_current;   /* VkThunk of the command in flight on this thread */
+__thread uint64_t beer_vk_ret_depth, beer_vk_ret_stack[16];   /* guest return addresses of unblocked calls */
+int beer_vk_keep_selector;        /* BEER_VK_KEEP_SELECTOR=1: run the driver with guest system calls blocked (old) */
+extern __thread uint8_t beer_win32_syscall_selector;
 int beer_vk_trace_level;
 void beer_vkbridge_trace_call(const char *name, uintptr_t guest_return);
 static int trace_calls(void);
 #define OVERRIDE_TRACE(name) do { } while (0)   /* every call is logged by beer_vk_common */
 extern char beer_vk_bridge[], beer_vk_bridge_f1[], beer_vk_bridge_f2[], beer_vk_bridge_f3[], beer_vk_bridge_g1[];
+/* Diagnostics: how many guest VkAllocationCallbacks pointers the a2..a6 entries cleared. */
+unsigned long long beer_vk_allocators_cleared;
+extern char beer_vk_bridge_a2[], beer_vk_bridge_a3[], beer_vk_bridge_a4[], beer_vk_bridge_a5[], beer_vk_bridge_a6[];
 
 /* ---- Host library ---- */
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -188,6 +250,7 @@ static int trace_calls(void);
 static int host_init(void)
 {
     trace_calls();
+    beer_vk_keep_selector = getenv("BEER_VK_KEEP_SELECTOR") && strcmp(getenv("BEER_VK_KEEP_SELECTOR"), "0");
     pthread_mutex_lock(&g_lock);
     if (!g_init_tried) {
         g_init_tried = 1;
@@ -272,7 +335,27 @@ static void *bridge_entry_for(const char *name)
     if (!strcmp(name, "vkCmdSetDepthBounds")) return beer_vk_bridge_f2;
     if (!strcmp(name, "vkCmdSetLineWidth")) return beer_vk_bridge_f1;
     if (!strcmp(name, "vkSetDeviceMemoryPriorityEXT")) return beer_vk_bridge_g1;
-    return beer_vk_bridge;
+    /* Position of the VkAllocationCallbacks argument (cleared, see the a2..a6 labels). */
+    static const struct { const char *name; int arg; } odd[] = {
+        { "vkDestroyInstance", 2 }, { "vkDestroyDevice", 2 }, { "vkCreateDeferredOperationKHR", 2 },
+        { "vkCreateShadersEXT", 4 }, { "vkCreateDataGraphPipelinesARM", 6 },
+        { "vkCreateSharedSwapchainsKHR", 4 }, { "vkCreateDisplayModeKHR", 4 }, { "vkRegisterDisplayEventEXT", 4 },
+        { "vkCreateGraphicsPipelines", 5 }, { "vkCreateComputePipelines", 5 }, { "vkCreateRayTracingPipelinesNV", 5 },
+        { "vkCreateExecutionGraphPipelinesAMDX", 5 }, { "vkCreateRayTracingPipelinesKHR", 6 },
+    };
+    int arg = 0;
+    for (size_t i = 0; i < sizeof(odd) / sizeof(*odd); ++i) if (!strcmp(name, odd[i].name)) { arg = odd[i].arg; break; }
+    if (!arg && (!strncmp(name, "vkCreate", 8) || !strncmp(name, "vkDestroy", 9) || !strcmp(name, "vkAllocateMemory") ||
+                 !strcmp(name, "vkFreeMemory") || !strcmp(name, "vkRegisterDeviceEventEXT")))
+        arg = 3;
+    switch (arg) {
+    case 2: return beer_vk_bridge_a2;
+    case 3: return beer_vk_bridge_a3;
+    case 4: return beer_vk_bridge_a4;
+    case 5: return beer_vk_bridge_a5;
+    case 6: return beer_vk_bridge_a6;
+    default: return beer_vk_bridge;
+    }
 }
 
 /* Per-command record the thunk points r10 at: the host function (loaded into r11 for the ABI bridge), the entry to run
@@ -283,6 +366,7 @@ typedef struct { void *host; void *entry; const char *name; int reports_errors; 
  * legitimately return errors and are left out). */
 static int reports_errors(const char *name)
 {
+    if (getenv("BEER_VKERR_ALL")) return 1;   /* diagnostics: every command with a nonzero result */
     static const char *const prefixes[] = {
         "vkCreate", "vkAllocate", "vkBind", "vkMapMemory", "vkQueueSubmit", "vkQueuePresent", "vkAcquireNextImage",
         "vkBeginCommandBuffer", "vkEndCommandBuffer", "vkDeviceWaitIdle", "vkQueueWaitIdle", "vkWaitForFences",
@@ -295,6 +379,10 @@ static int reports_errors(const char *name)
 
 void beer_vkbridge_report_error(const char *name, int result)
 {
+    /* Positive results (VK_TIMEOUT, VK_NOT_READY, VK_SUBOPTIMAL_KHR, VK_INCOMPLETE) are not failures, but a guest
+     * that requires VK_SUCCESS treats them as fatal: the first ones are reported too. */
+    static _Atomic int positive;
+    if (result > 0 && atomic_fetch_add(&positive, 1) >= 64) return;
     fprintf(stderr, "[VKERR] %s -> %d\n", name, result);
 }
 
@@ -469,6 +557,48 @@ static VkResult MS_ABI bridge_EnumerateInstanceLayerProperties(uint32_t *count, 
     return VK_SUCCESS;
 }
 
+/* BEER_VULKAN_GPU (manager: Loader settings > Vulkan GPU): a guest that talks to Vulkan itself (Godot, Unity, ...) is shown
+ * only the chosen GPU, so whichever device it picks is that one. Same forms as vulkan_context.c: "vvvv:dddd" hex PCI IDs,
+ * a device index, or part of the device name. No match leaves the list unchanged. */
+static VkResult MS_ABI bridge_EnumeratePhysicalDevices(VkInstance instance, uint32_t *count, VkPhysicalDevice *devices)
+{
+    OVERRIDE_TRACE("vkEnumeratePhysicalDevices");
+    PFN_vkEnumeratePhysicalDevices host = (PFN_vkEnumeratePhysicalDevices)g_gipa(instance, "vkEnumeratePhysicalDevices");
+    if (!host || !count) return VK_ERROR_INITIALIZATION_FAILED;
+    const char *pick = getenv("BEER_VULKAN_GPU");
+    PFN_vkGetPhysicalDeviceProperties props_fn = pick && *pick ?
+        (PFN_vkGetPhysicalDeviceProperties)g_gipa(instance, "vkGetPhysicalDeviceProperties") : NULL;
+    if (!props_fn) return host(instance, count, devices);
+    uint32_t total = 0;
+    VkResult r = host(instance, &total, NULL);
+    if (r != VK_SUCCESS || !total) return host(instance, count, devices);
+    VkPhysicalDevice *all = calloc(total, sizeof(*all));
+    if (!all) return host(instance, count, devices);
+    r = host(instance, &total, all);
+    VkPhysicalDevice chosen = NULL;
+    for (uint32_t i = 0; r >= 0 && i < total && !chosen; ++i) {
+        VkPhysicalDeviceProperties props;
+        props_fn(all[i], &props);
+        unsigned vendor = 0, device = 0;
+        char *end = NULL;
+        int match;
+        if (sscanf(pick, "%x:%x", &vendor, &device) == 2)
+            match = props.vendorID == vendor && props.deviceID == device;
+        else if (strtoul(pick, &end, 10) < 1000 && end && !*end)
+            match = i == (uint32_t)strtoul(pick, NULL, 10);
+        else
+            match = strcasestr(props.deviceName, pick) != NULL;
+        if (match) chosen = all[i];
+    }
+    free(all);
+    if (!chosen) return host(instance, count, devices);
+    if (!devices) { *count = 1; return VK_SUCCESS; }
+    if (*count) devices[0] = chosen;
+    r = *count >= 1 ? VK_SUCCESS : VK_INCOMPLETE;
+    *count = *count >= 1 ? 1 : 0;
+    return r;
+}
+
 static VkResult MS_ABI bridge_CreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo *info,
                                            const void *allocator, VkDevice *device)
 {
@@ -510,6 +640,21 @@ static VkResult MS_ABI bridge_CreateWin32SurfaceKHR(VkInstance instance, const v
         return VK_ERROR_INITIALIZATION_FAILED;
     PFN_vkCreateXlibSurfaceKHR create = (PFN_vkCreateXlibSurfaceKHR)g_gipa(instance, "vkCreateXlibSurfaceKHR");
     if (!create) return VK_ERROR_EXTENSION_NOT_PRESENT;
+    /* BEER_VK_OWN_DISPLAY=1: give the driver its own X connection (window ids are server-wide) instead of the one
+     * Beer's event thread reads, in case the driver's present-completion waits depend on that connection. */
+    static void *own_display;
+    static int own_checked;
+    if (!own_checked) {
+        own_checked = 1;
+        const char *v = getenv("BEER_VK_OWN_DISPLAY");
+        if (v && strcmp(v, "0")) {
+            void *x11 = dlopen("libX11.so.6", RTLD_NOW | RTLD_GLOBAL);
+            void *(*open_display)(const char *) = x11 ? (void *(*)(const char *))dlsym(x11, "XOpenDisplay") : NULL;
+            own_display = open_display ? open_display(NULL) : NULL;
+            fprintf(stderr, "[VKBRIDGE] own X connection for Vulkan surfaces: %p\n", own_display);
+        }
+    }
+    if (own_display) display = own_display;
     VkXlibSurfaceCreateInfoKHR xlib = {
         .sType = VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR,
         .dpy = (Display *)display,
@@ -620,6 +765,7 @@ static void *override_for(const char *name)
         { "vkCreateInstance", bridge_CreateInstance },
         { "vkEnumerateInstanceExtensionProperties", bridge_EnumerateInstanceExtensionProperties },
         { "vkEnumerateInstanceLayerProperties", bridge_EnumerateInstanceLayerProperties },
+        { "vkEnumeratePhysicalDevices", bridge_EnumeratePhysicalDevices },
         { "vkCreateDevice", bridge_CreateDevice },
         { "vkCreateWin32SurfaceKHR", bridge_CreateWin32SurfaceKHR },
         { "vkGetPhysicalDeviceSurfaceSupportKHR", bridge_GetPhysicalDeviceSurfaceSupportKHR },

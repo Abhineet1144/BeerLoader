@@ -101,6 +101,141 @@ static int use_pipeline_cache_blob(void)
     }
 }
 
+/* BEER_BD12_BARRIER_TEST: how much GPU time barriers cost. 1: every pure memory and buffer barrier is dropped (the
+ * UAV/buffer ordering between dispatches); image barriers (layout transitions) stay as they are. 2: as 1, and image
+ * barriers no longer wait for earlier work (srcStage NONE). Measurement only: data races and wrong pictures expected. */
+static int g_barrier_test_mode;
+static PFN_vkCmdPipelineBarrier2 g_barrier_test_real;
+static void VKAPI_CALL barrier_test_cmd(VkCommandBuffer cb, const VkDependencyInfo *dep)
+{
+    if (g_barrier_test_mode == 4) {   /* 4: everything kept, but image transitions do not wait for earlier work */
+        VkImageMemoryBarrier2 im[64];
+        const uint32_t ni = dep->imageMemoryBarrierCount < 64 ? dep->imageMemoryBarrierCount : 64;
+        memcpy(im, dep->pImageMemoryBarriers, ni * sizeof(*im));
+        for (uint32_t i = 0; i < ni; ++i) { im[i].srcStageMask = VK_PIPELINE_STAGE_2_NONE; im[i].srcAccessMask = 0; }
+        VkDependencyInfo d = *dep;
+        d.imageMemoryBarrierCount = ni;
+        d.pImageMemoryBarriers = im;
+        g_barrier_test_real(cb, &d);
+        return;
+    }
+    if (!dep->imageMemoryBarrierCount) return;
+    VkImageMemoryBarrier2 images[64];
+    uint32_t n = dep->imageMemoryBarrierCount < 64 ? dep->imageMemoryBarrierCount : 64;
+    memcpy(images, dep->pImageMemoryBarriers, n * sizeof(*images));
+    if (g_barrier_test_mode == 2)
+        for (uint32_t i = 0; i < n; ++i) { images[i].srcStageMask = VK_PIPELINE_STAGE_2_NONE; images[i].srcAccessMask = 0; }
+    const VkDependencyInfo d = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .dependencyFlags = dep->dependencyFlags,
+                                 .imageMemoryBarrierCount = n, .pImageMemoryBarriers = images };
+    g_barrier_test_real(cb, &d);
+}
+
+/* Deferred draw-indirect synchronisation (opt-in BEER_BD12_LAZY_INDIRECT=1). On NVIDIA a barrier whose destination
+ * stages include DRAW_INDIRECT (alone, or through ALL_COMMANDS / ALL_GRAPHICS) costs ~4.5 us of GPU time, any other
+ * ~1.2 us (barrierbench, 2026-12-13): the driver drains for the indirect-argument read. PBZ makes ~1,180 barrier
+ * calls per frame, 188 of them the ALL_COMMANDS barrier a command list starts with. So every barrier goes out
+ * without DRAW_INDIRECT in its destination (ALL_COMMANDS becomes the explicit list of the other stages; image
+ * barriers never needed it), and a buffer or global barrier that asked for it marks its command buffer: the one
+ * barrier ALL_COMMANDS -> DRAW_INDIRECT is then recorded where indirect arguments can next be read, before the
+ * next render pass or indirect dispatch (bd12_cmd_indirect_sync). Same ordering, at most one drain per stretch. */
+static PFN_vkCmdPipelineBarrier2 g_lazy_real;
+static VkPipelineStageFlags2 g_lazy_all;   /* ALL_COMMANDS without DRAW_INDIRECT, as explicit stages */
+enum { LAZY_SLOTS = 16384 };
+static struct { VkCommandBuffer cb; uint8_t owed; } g_lazy[LAZY_SLOTS];
+static uint8_t g_lazy_overflow;            /* table full: always owed */
+static uint64_t g_lazy_stats[3];           /* barrier calls changed, of those marking the list, syncs recorded */
+static uint8_t *lazy_slot(VkCommandBuffer cb)
+{
+    size_t i = (size_t)(((uintptr_t)cb * 0x9E3779B97F4A7C15ull) >> 50) & (LAZY_SLOTS - 1);
+    for (size_t n = 0; n < LAZY_SLOTS; ++n, i = (i + 1) & (LAZY_SLOTS - 1)) {
+        VkCommandBuffer cur = __atomic_load_n(&g_lazy[i].cb, __ATOMIC_ACQUIRE);
+        if (cur == cb) return &g_lazy[i].owed;
+        if (!cur) {
+            if (__atomic_compare_exchange_n(&g_lazy[i].cb, &cur, cb, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) || cur == cb)
+                return &g_lazy[i].owed;
+        }
+    }
+    g_lazy_overflow = 1;
+    return &g_lazy_overflow;
+}
+/* Destination stages/access without the indirect read; *indirect is set when it was asked for. 0 stages: nothing left. */
+static VkPipelineStageFlags2 lazy_dst(VkPipelineStageFlags2 stages, VkAccessFlags2 *access, int *indirect)
+{
+    const VkPipelineStageFlags2 any = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
+                                      VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+    if (!(stages & any)) return stages;
+    *indirect = 1;
+    if (stages & (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT)) stages |= g_lazy_all;
+    stages &= ~any;
+    *access &= ~VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
+    return stages;
+}
+static void VKAPI_CALL lazy_indirect_barrier(VkCommandBuffer cb, const VkDependencyInfo *dep)
+{
+    enum { MAX = 96 };
+    VkMemoryBarrier2 mem[MAX];
+    VkBufferMemoryBarrier2 buf[MAX];
+    VkImageMemoryBarrier2 img[MAX];
+    if (dep->memoryBarrierCount > MAX || dep->bufferMemoryBarrierCount > MAX || dep->imageMemoryBarrierCount > MAX) {
+        g_lazy_real(cb, dep);
+        return;
+    }
+    int owed = 0, changed = 0;
+    uint32_t nm = 0, nb = 0;
+    for (uint32_t i = 0; i < dep->memoryBarrierCount; ++i) {
+        VkMemoryBarrier2 b = dep->pMemoryBarriers[i];
+        int ind = 0;
+        b.dstStageMask = lazy_dst(b.dstStageMask, &b.dstAccessMask, &ind);
+        owed |= ind; changed |= ind;
+        if (b.dstStageMask) mem[nm++] = b;   /* only the indirect read: the sync barrier is this barrier */
+    }
+    for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; ++i) {
+        VkBufferMemoryBarrier2 b = dep->pBufferMemoryBarriers[i];
+        int ind = 0;
+        b.dstStageMask = lazy_dst(b.dstStageMask, &b.dstAccessMask, &ind);
+        owed |= ind; changed |= ind;
+        if (b.dstStageMask || b.srcQueueFamilyIndex != b.dstQueueFamilyIndex) buf[nb++] = b;
+    }
+    for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; ++i) {
+        img[i] = dep->pImageMemoryBarriers[i];
+        int ind = 0;
+        const VkPipelineStageFlags2 s = lazy_dst(img[i].dstStageMask, &img[i].dstAccessMask, &ind);
+        if (s) { img[i].dstStageMask = s; changed |= ind; }             /* an image is never an indirect argument */
+        else img[i] = dep->pImageMemoryBarriers[i];
+    }
+    if (!changed) { g_lazy_real(cb, dep); return; }
+    __atomic_add_fetch(&g_lazy_stats[0], 1, __ATOMIC_RELAXED);
+    if (owed) { *lazy_slot(cb) = 1; __atomic_add_fetch(&g_lazy_stats[1], 1, __ATOMIC_RELAXED); }
+    if (!nm && !nb && !dep->imageMemoryBarrierCount) return;
+    VkDependencyInfo d = *dep;
+    d.memoryBarrierCount = nm; d.pMemoryBarriers = mem;
+    d.bufferMemoryBarrierCount = nb; d.pBufferMemoryBarriers = buf;
+    d.pImageMemoryBarriers = img;
+    g_lazy_real(cb, &d);
+}
+/* Before a render pass or an indirect dispatch (outside rendering): the draw-indirect synchronisation owed to this
+ * command buffer by the barriers recorded since the last one. */
+void bd12_cmd_indirect_sync(BD12CmdList *list)
+{
+    if (!g_lazy_real) return;
+    uint8_t *owed = lazy_slot(list->command_buffer);
+    if (!*owed) return;
+    if (owed != &g_lazy_overflow) *owed = 0;
+    const VkMemoryBarrier2 barrier = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, .dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT
+    };
+    const VkDependencyInfo dependency = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1,
+                                          .pMemoryBarriers = &barrier };
+    g_lazy_real(list->command_buffer, &dependency);
+    const uint64_t n = __atomic_add_fetch(&g_lazy_stats[2], 1, __ATOMIC_RELAXED);
+    if (!(n & 0xffff))
+        fprintf(stderr, "[BD12] lazy indirect sync: %llu barrier calls rewritten, %llu of them owed a draw-indirect "
+                "sync, %llu syncs recorded\n", (unsigned long long)g_lazy_stats[0], (unsigned long long)g_lazy_stats[1],
+                (unsigned long long)n);
+}
+
 BD12Device *bd12_device_create(void)
 {
     if (!beer_vulkan_context_initialize()) return NULL;
@@ -122,7 +257,8 @@ BD12Device *bd12_device_create(void)
         /* BEER_DXIL_SCALAR_LAYOUT=0: dxil-spirv without scalar block layout / SSBO vectorization (diagnostic). */
         const char *scalar_env = getenv("BEER_DXIL_SCALAR_LAYOUT");
         const int scalar = modern->scalar_block_layout && !(scalar_env && !strcmp(scalar_env, "0"));
-        const BeerD3D12DxilCaps caps = { scalar, modern->raw_access_chains, modern->vendor_id, modern->barycentrics };
+        const BeerD3D12DxilCaps caps = { scalar, modern->raw_access_chains, modern->vendor_id, modern->barycentrics,
+                                          modern->native_16bit };
         beer_d3d12_dxil_set_caps(&caps);
     }
     pthread_rwlock_init(&device->va_lock, NULL);
@@ -144,6 +280,27 @@ BD12Device *bd12_device_create(void)
     }
 #include "bd12_vk_functions.h"
 #undef BD12_VK_FN
+    {   /* Opt-in BEER_BD12_LAZY_INDIRECT=1: see lazy_indirect_barrier. */
+        const char *v = getenv("BEER_BD12_LAZY_INDIRECT");
+        if (v && *v && strcmp(v, "0")) {
+            g_lazy_all = bd12_all_stages_no_indirect();
+            g_lazy_real = device->vk.CmdPipelineBarrier2;
+            device->vk.CmdPipelineBarrier2 = lazy_indirect_barrier;
+            fprintf(stderr, "[BD12] draw-indirect synchronisation deferred to render passes and indirect dispatches\n");
+        }
+    }
+    {   /* Diagnostic BEER_BD12_BARRIER_TEST=1|2 (measurement only, rendering may break): see barrier_test_cmd. */
+        const char *v = getenv("BEER_BD12_BARRIER_TEST");
+        if (v && (*v == '1' || *v == '2' || *v == '4')) {
+            g_barrier_test_mode = *v - '0';
+            g_barrier_test_real = device->vk.CmdPipelineBarrier2;
+            device->vk.CmdPipelineBarrier2 = barrier_test_cmd;
+            fprintf(stderr, "[BD12] BEER_BD12_BARRIER_TEST=%d: %s (diagnostic, rendering may be wrong)\n", g_barrier_test_mode,
+                    g_barrier_test_mode == 1 ? "memory and buffer barriers dropped, image transitions kept" :
+                    g_barrier_test_mode == 2 ? "memory and buffer barriers dropped, image transitions do not wait"
+                                             : "all barriers kept, image transitions do not wait");
+        }
+    }
     if (modern->mesh_shader_tier) {
         device->CmdDrawMeshTasksEXT = (PFN_vkCmdDrawMeshTasksEXT)get_device(device->device, "vkCmdDrawMeshTasksEXT");
         device->CmdDrawMeshTasksIndirectEXT = (PFN_vkCmdDrawMeshTasksIndirectEXT)
@@ -545,6 +702,11 @@ static pthread_rwlock_t g_pc_rotate_lock = PTHREAD_RWLOCK_INITIALIZER;
 VkPipelineCache bd12_pipeline_cache_acquire(BD12Device *device)
 {
     pthread_rwlock_rdlock(&g_pc_rotate_lock);
+    /* BEER_BD12_PIPELINE_CACHE_NULL=1 (test): no VkPipelineCache object, so creations cannot serialise on its
+     * internal lock; NVIDIA's own shader disk cache still applies. */
+    static int null_cache = -1;
+    if (null_cache < 0) null_cache = getenv("BEER_BD12_PIPELINE_CACHE_NULL") && *getenv("BEER_BD12_PIPELINE_CACHE_NULL") == '1';
+    if (null_cache) return VK_NULL_HANDLE;
     return device ? device->pipeline_cache : VK_NULL_HANDLE;
 }
 void bd12_pipeline_cache_release(void)
@@ -1764,6 +1926,37 @@ BD12Buffer *bd12_va_resolve(BD12Device *device, uint64_t va,
 
 /* Buffers ----------------------------------------------------------------- */
 
+/* Resource monitor counters (bd12.h). */
+uint64_t g_bd12_mon_bytes[BD12_MON_COUNT], g_bd12_mon_count[BD12_MON_COUNT];
+uint64_t g_bd12_mon_owned_bytes, g_bd12_mon_placed_bytes, g_bd12_mon_draws, g_bd12_mon_dispatches;
+__thread int t_bd12_mon_tag = -1;
+
+static void mon_add_buffer(BD12Buffer *buffer, int category)
+{
+    buffer->mon_cat = (uint8_t)category;
+    __atomic_add_fetch(&g_bd12_mon_bytes[category], buffer->size, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_bd12_mon_count[category], 1, __ATOMIC_RELAXED);
+    if (!buffer->sparse) __atomic_add_fetch(&g_bd12_mon_placed_bytes, buffer->size, __ATOMIC_RELAXED);
+}
+
+static void mon_remove_buffer(BD12Buffer *buffer)
+{
+    __atomic_sub_fetch(&g_bd12_mon_bytes[buffer->mon_cat], buffer->size, __ATOMIC_RELAXED);
+    __atomic_sub_fetch(&g_bd12_mon_count[buffer->mon_cat], 1, __ATOMIC_RELAXED);
+    if (buffer->mon_owned) __atomic_sub_fetch(&g_bd12_mon_owned_bytes, buffer->heap->size, __ATOMIC_RELAXED);
+    else if (!buffer->sparse) __atomic_sub_fetch(&g_bd12_mon_placed_bytes, buffer->size, __ATOMIC_RELAXED);
+}
+
+void bd12_mon_retag_buffer(BD12Buffer *buffer, int category)
+{
+    if (!buffer || category < 0 || category >= BD12_MON_COUNT || buffer->mon_cat == category) return;
+    __atomic_sub_fetch(&g_bd12_mon_bytes[buffer->mon_cat], buffer->size, __ATOMIC_RELAXED);
+    __atomic_sub_fetch(&g_bd12_mon_count[buffer->mon_cat], 1, __ATOMIC_RELAXED);
+    buffer->mon_cat = (uint8_t)category;
+    __atomic_add_fetch(&g_bd12_mon_bytes[category], buffer->size, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_bd12_mon_count[category], 1, __ATOMIC_RELAXED);
+}
+
 BD12Buffer *bd12_buffer_create_placed(BD12Heap *heap, VkDeviceSize offset,
                                       VkDeviceSize size)
 {
@@ -1814,6 +2007,9 @@ BD12Buffer *bd12_buffer_create_placed(BD12Heap *heap, VkDeviceSize offset,
     buffer->serial = bd12_live_serial();
     bd12_live_add(buffer);
     heap_absorb_zombies(heap, buffer);
+    mon_add_buffer(buffer, t_bd12_mon_tag >= 0 ? t_bd12_mon_tag :
+                   heap->type == BD12_HEAP_UPLOAD ? BD12_MON_UPLOAD :
+                   heap->type == BD12_HEAP_READBACK ? BD12_MON_READBACK : BD12_MON_BUFFER);
     return buffer;
 
 fail_buffer:
@@ -1861,6 +2057,7 @@ BD12Buffer *bd12_buffer_create_sparse(BD12Device *device, VkDeviceSize size)
     if (!buffer->va || !va_insert(device, buffer)) goto fail_buffer;
     buffer->serial = bd12_live_serial();
     bd12_live_add(buffer);
+    mon_add_buffer(buffer, BD12_MON_STREAMED_BUFFER);
     return buffer;
 fail_buffer:
     device->vk.DestroyBuffer(device->device, buffer->buffer, NULL);
@@ -1882,6 +2079,9 @@ BD12Buffer *bd12_buffer_create_committed(BD12Device *device, BD12HeapType type,
         return NULL;
     }
     buffer->owns_heap = 1;
+    buffer->mon_owned = 1;
+    __atomic_add_fetch(&g_bd12_mon_owned_bytes, heap->size, __ATOMIC_RELAXED);
+    __atomic_sub_fetch(&g_bd12_mon_placed_bytes, buffer->size, __ATOMIC_RELAXED);   /* counted as placed above */
     return buffer;
 }
 
@@ -1966,6 +2166,7 @@ void bd12_buffer_destroy(BD12Buffer *buffer)
 static void buffer_destroy_now(BD12Buffer *buffer)
 {
     BD12Device *device = buffer->device;
+    mon_remove_buffer(buffer);
     bd12_live_remove(buffer);
     const uint64_t ct0 = bd12_prof_now();
     va_remove(device, buffer);
@@ -2688,6 +2889,22 @@ void bd12_prof_report(void)
             (unsigned long long)g_bd12_cmd_counts[BD12_COUNT_BARRIER], (unsigned long long)g_bd12_cmd_counts[3],
             (unsigned long long)g_bd12_cmd_counts[BD12_COUNT_RENDER_PASS]);
     g_bd12_cmd_counts[BD12_COUNT_BARRIER] = g_bd12_cmd_counts[3] = g_bd12_cmd_counts[BD12_COUNT_RENDER_PASS] = 0;
+    {
+        extern uint64_t g_bd12_mirror_prof[3];
+        const uint64_t ns = __atomic_exchange_n(&g_bd12_mirror_prof[0], 0, __ATOMIC_RELAXED);
+        const uint64_t calls = __atomic_exchange_n(&g_bd12_mirror_prof[1], 0, __ATOMIC_RELAXED);
+        const uint64_t slots = __atomic_exchange_n(&g_bd12_mirror_prof[2], 0, __ATOMIC_RELAXED);
+        if (calls) fprintf(stderr, " mirror-write=%llums/%llu (%llu slots)", (unsigned long long)(ns / 1000000),
+                           (unsigned long long)calls, (unsigned long long)slots);
+    }
+    {
+        extern uint64_t g_bd12_qop_counts[5];
+        uint64_t c[5];
+        for (int i = 0; i < 5; ++i) c[i] = __atomic_exchange_n(&g_bd12_qop_counts[i], 0, __ATOMIC_RELAXED);
+        fprintf(stderr, " queue-ops(exec=%llu signal=%llu signal-after-exec=%llu wait=%llu present=%llu)",
+                (unsigned long long)c[0], (unsigned long long)c[1], (unsigned long long)c[2], (unsigned long long)c[3],
+                (unsigned long long)c[4]);
+    }
     { extern void bd12_full_sites_report(void); bd12_full_sites_report(); }
     bd12_cprof_print(1);
     fprintf(stderr, " heaps(default/upload/readback)=%llu/%llu/%llu live, %llu/%llu/%llu MiB",
@@ -2776,4 +2993,85 @@ void bd12_mem_pool_report(char *out, size_t size)
              "%u ranges), untouched tails %llu MiB, empty blocks %llu MiB, LOST (in no free list) %llu MiB", blocks, (unsigned long long)(total >> 20),
              (unsigned long long)(used >> 20), (unsigned long long)(gaps >> 20), (unsigned long long)(small_gaps >> 20),
              ranges, (unsigned long long)(tail >> 20), (unsigned long long)(empty >> 20), (unsigned long long)(lost >> 20));
+}
+
+
+/* The manager's resource monitor ({"cmd":"monitor"}, platform/beer_control.c): a JSON object of everything BD12
+ * accounts for. Only reads counters; the DEFAULT-pool walk uses trylock so a game thread allocating is never kept
+ * waiting (the previous numbers are reported instead). */
+/* Weak: the standalone BD12 tests link the core without the COM layer and the ray tracing pipelines. */
+extern uint64_t g_bd12_reserved_stats[4] __attribute__((weak)), g_bd12_qop_counts[5] __attribute__((weak));
+extern uint64_t g_bd12_rt_totals[2] __attribute__((weak));
+extern uint64_t g_bd12_dheap_stats[4];
+static const uint64_t mon_zero[5];
+extern uint64_t g_beer_vm_live_bytes __attribute__((weak));
+size_t bd12_monitor_json(char *out, size_t size)
+{
+    static const char *const names[BD12_MON_COUNT] = { "textures", "render_targets", "depth", "storage_images",
+                                                      "streamed_textures", "buffers", "upload", "readback",
+                                                      "streamed_buffers", "raytracing", "internal" };
+#define LD(x) ((unsigned long long)__atomic_load_n(&(x), __ATOMIC_RELAXED))
+    size_t n = (size_t)snprintf(out, size, "{\"api\":\"bd12\",\"categories\":{");
+    for (int i = 0; i < BD12_MON_COUNT && n < size; ++i)
+        n += (size_t)snprintf(out + n, size - n, "%s\"%s\":[%llu,%llu]", i ? "," : "", names[i],
+                              LD(g_bd12_mon_bytes[i]), LD(g_bd12_mon_count[i]));
+    static uint64_t pool[5];   /* blocks, total, used, free inside used blocks, empty blocks */
+    BD12Device *device = g_stats_device;
+    if (device && device->mem_pools) {
+        BD12MemPool *p = device->mem_pools + BD12_HEAP_DEFAULT;
+        if (pthread_mutex_trylock(&p->lock) == 0) {
+            uint64_t blocks = 0, total = 0, used = 0, gaps = 0, empty = 0;
+            for (size_t i = 0; i < p->count; ++i) {
+                const BD12MemBlock *b = p->blocks[i];
+                ++blocks;
+                total += b->size;
+                used += b->used;
+                if (!b->used) { empty += b->size; continue; }
+                gaps += b->size - b->used;
+            }
+            pthread_mutex_unlock(&p->lock);
+            pool[0] = blocks; pool[1] = total; pool[2] = used; pool[3] = gaps; pool[4] = empty;
+        }
+    }
+    uint64_t views = 0, pinned = 0;
+    bd12_view_stats(&views, &pinned);
+    const uint64_t *reserved = g_bd12_reserved_stats ? g_bd12_reserved_stats : mon_zero;
+    const uint64_t *qop = g_bd12_qop_counts ? g_bd12_qop_counts : mon_zero;
+    const uint64_t *rt = g_bd12_rt_totals ? g_bd12_rt_totals : mon_zero;
+    uint64_t budget = 0, usage = 0, shared_budget = 0, shared_usage = 0;
+    beer_vulkan_memory_budget_shared(&budget, &usage, &shared_budget, &shared_usage);
+    if (n < size)
+        n += (size_t)snprintf(out + n, size - n,
+            "},\"heaps\":{\"bytes\":[%llu,%llu,%llu],\"live\":[%llu,%llu,%llu]},"
+            "\"driver\":{\"blocks\":[%llu,%llu],\"dedicated\":[%llu,%llu,%llu],\"rebar\":%llu},"
+            "\"owned\":%llu,\"placed\":%llu,"
+            "\"pool\":{\"blocks\":%llu,\"total\":%llu,\"used\":%llu,\"free\":%llu,\"empty\":%llu},"
+            "\"reserved\":{\"resources\":%llu,\"bytes\":%llu,\"tile_heaps\":%llu,\"tile_bytes\":%llu},"
+            "\"budget\":{\"local\":%llu,\"local_used\":%llu,\"shared\":%llu,\"shared_used\":%llu},"
+            "\"pipelines\":%llu,\"fences\":%llu,\"views\":%llu,\"pinned_views\":%llu,"
+            "\"descriptor_heaps\":[%llu,%llu,%llu],"
+            "\"totals\":{\"draws\":%llu,\"dispatches\":%llu,\"barriers\":%llu,\"render_passes\":%llu,"
+            "\"executes\":%llu,\"signals\":%llu,\"waits\":%llu,\"presents\":%llu,\"rays\":%llu,\"ray_dispatches\":%llu},"
+            "\"as_quarantine\":[%llu,%llu],\"as_zombies\":%llu,\"guest_vm\":%llu}",
+            LD(g_bd12_heap_bytes[BD12_HEAP_DEFAULT]), LD(g_bd12_heap_bytes[BD12_HEAP_UPLOAD]),
+            LD(g_bd12_heap_bytes[BD12_HEAP_READBACK]), LD(g_bd12_heap_live[BD12_HEAP_DEFAULT]),
+            LD(g_bd12_heap_live[BD12_HEAP_UPLOAD]), LD(g_bd12_heap_live[BD12_HEAP_READBACK]),
+            LD(g_bd12_block_bytes[1]), LD(g_bd12_block_bytes[2]),
+            LD(g_bd12_dedicated_bytes[BD12_HEAP_DEFAULT]), LD(g_bd12_dedicated_bytes[BD12_HEAP_UPLOAD]),
+            LD(g_bd12_dedicated_bytes[BD12_HEAP_READBACK]), LD(g_bd12_rebar_bytes),
+            LD(g_bd12_mon_owned_bytes), LD(g_bd12_mon_placed_bytes),
+            (unsigned long long)pool[0], (unsigned long long)pool[1], (unsigned long long)pool[2],
+            (unsigned long long)pool[3], (unsigned long long)pool[4],
+            LD(reserved[0]), LD(reserved[1]), LD(reserved[2]), LD(reserved[3]),
+            (unsigned long long)budget, (unsigned long long)usage, (unsigned long long)shared_budget,
+            (unsigned long long)shared_usage,
+            LD(g_bd12_live_pipelines), LD(g_bd12_fences_live), (unsigned long long)views, (unsigned long long)pinned,
+            LD(g_bd12_dheap_stats[0]), LD(g_bd12_dheap_stats[1]), LD(g_bd12_dheap_stats[2]),
+            LD(g_bd12_mon_draws), LD(g_bd12_mon_dispatches), LD(g_bd12_cmd_counts[BD12_COUNT_BARRIER]),
+            LD(g_bd12_cmd_counts[BD12_COUNT_RENDER_PASS]), LD(qop[0]), LD(qop[1]),
+            LD(qop[3]), LD(qop[4]), LD(rt[1]), LD(rt[0]),
+            LD(g_asq_bytes), LD(g_asq_count), LD(g_zombie_live),
+            &g_beer_vm_live_bytes ? LD(g_beer_vm_live_bytes) : 0ull);
+#undef LD
+    return n < size ? n : size - 1;
 }

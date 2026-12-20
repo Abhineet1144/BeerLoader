@@ -7,8 +7,11 @@
 /* Live control channel for the manager app: a per-process unix socket at
  * $XDG_RUNTIME_DIR/beer/<pid>.sock (mode 0600) speaking one JSON object per line.
  *
- * Requests:  {"cmd":"hello"} {"cmd":"status"} {"cmd":"settings"}
+ * Requests:  {"cmd":"hello"} {"cmd":"status"} {"cmd":"settings"} {"cmd":"monitor"} (frame times + GPU memory)
  *            {"cmd":"set","name":"time_scale","value":0.5}
+ *            {"cmd":"pad",...} {"cmd":"pad_button",...} {"cmd":"pad_release"} {"cmd":"pad_info"}: a remote controller (see the
+ *            remote controller section of beer_control.c). BEER_PAD_PORT=<port> [BEER_PAD_TOKEN=<secret>] also serves
+ *            these over TCP for phones; rumble comes back as {"event":"rumble","left":n,"right":n}.
  * Replies:   {"ok":true,...} or {"ok":false,"error":"..."}
  *
  * Floating point values travel as decimals but are stored as fixed point (milli units), because the

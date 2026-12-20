@@ -3,10 +3,10 @@
 #include <stdint.h>
 
 /* WinHTTP sessions, connections and requests. Handles, options, status callbacks and the documented
- * call sequence follow Windows. Beer has no HTTP transport yet, so sending a request fails the way it
- * does on a Windows computer without a network connection (ERROR_WINHTTP_NAME_NOT_RESOLVED): synchronously
- * from WinHttpSendRequest, or for asynchronous sessions through WINHTTP_CALLBACK_STATUS_REQUEST_ERROR on a
- * worker thread. */
+ * call sequence follow Windows. Without BEER_WINHTTP_NETWORK=1 there is no transport: sending a request fails the
+ * way it does on a Windows computer without a network connection (ERROR_WINHTTP_NAME_NOT_RESOLVED), synchronously
+ * from WinHttpSendRequest or, for asynchronous sessions, through WINHTTP_CALLBACK_STATUS_REQUEST_ERROR on a worker
+ * thread. With it, requests go out through libcurl (loaded on first use). */
 
 #define BEER_MSABI __attribute__((ms_abi))
 
@@ -45,6 +45,14 @@ int BEER_MSABI beer_WinHttpQueryHeaders(void *request, uint32_t info_level, cons
 int BEER_MSABI beer_WinHttpQueryDataAvailable(void *request, uint32_t *available);
 int BEER_MSABI beer_WinHttpReadData(void *request, void *buffer, uint32_t length, uint32_t *read);
 int BEER_MSABI beer_WinHttpCloseHandle(void *handle);
+/* WebSocket: WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET (114) on a GET request, then these. They return Win32 errors. */
+void *BEER_MSABI beer_WinHttpWebSocketCompleteUpgrade(void *request, uint64_t context);
+uint32_t BEER_MSABI beer_WinHttpWebSocketSend(void *socket, uint32_t type, void *buffer, uint32_t length);
+uint32_t BEER_MSABI beer_WinHttpWebSocketReceive(void *socket, void *buffer, uint32_t length, uint32_t *read, uint32_t *type);
+uint32_t BEER_MSABI beer_WinHttpWebSocketClose(void *socket, uint16_t status, void *reason, uint32_t length);
+uint32_t BEER_MSABI beer_WinHttpWebSocketShutdown(void *socket, uint16_t status, void *reason, uint32_t length);
+uint32_t BEER_MSABI beer_WinHttpWebSocketQueryCloseStatus(void *socket, uint16_t *status, void *reason, uint32_t length,
+                                                          uint32_t *consumed);
 int BEER_MSABI beer_WinHttpGetIEProxyConfigForCurrentUser(void *config);
 int BEER_MSABI beer_WinHttpGetDefaultProxyConfiguration(void *info);
 int BEER_MSABI beer_WinHttpGetProxyForUrl(void *session, const uint16_t *url, void *options, void *info);

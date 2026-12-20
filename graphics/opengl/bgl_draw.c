@@ -948,6 +948,7 @@ static int draw_prepare(BglContext *ctx, GLenum mode, int indexed)
     if (ctx->rendering && ctx->hazard) bgl_end_rendering(ctx);
     if (!bgl_begin_rendering(ctx)) SKIP("render pass (framebuffer)");
     descriptors_wrote(ctx, &desc);
+    bgl_stats_pass_draw(ctx, p->name, 1);
     const BglTarget *target = &ctx->target;
     if (ctx->draw_fbo && bgl_trace_texture(ctx->draw_fbo->color[0].texture)) {
         static int traced;
@@ -1251,6 +1252,7 @@ static int dispatch_prepare(BglContext *ctx)
     bgl_end_rendering(ctx);
     BglDescriptors desc;
     if (!descriptors_resolve(ctx, p, &desc)) return 0;
+    { extern int g_bgl_barrier_why; g_bgl_barrier_why = 4; }
     bgl_sync(ctx);                                /* barrier only when the dispatch touches fresh writes */
     descriptors_wrote(ctx, &desc);
     g_bgl.device->vk.CmdBindPipeline(ctx->cmd->command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, p->compute_pipeline);

@@ -196,6 +196,21 @@ render passes. Measured at one spot (render distance 12, RTX 4070 Ti SUPER):
   - The ring of 4 command lists (one GPU wait per frame).
   - Fence submissions (2 per frame).
 
+### 2026-12-07 follow-up
+
+- **Precise barriers verified** with control-socket screenshots (no artifacts). In a heavy scene barriers still cost
+  about a quarter of the frame (`nobarrier` took it from 135 to 184 fps). The stats split the sources per frame:
+  render passes ~23, mip levels 20, transfers 2.
+- **Xid 79 incident.** The first run of a per-level image barrier (blit to blit) in `glGenerateMipmap` ended in
+  "GPU fell off the bus" and a PC hang. That barrier is reverted; BGL uses only full barriers.
+- **Batching mip generation** across textures gained nothing (BSL mipmaps its two buffers after different passes),
+  so it was removed.
+- **Compute mip generation** (`bgl_mipgen.c`, default on, `BEER_GL_MIPGEN_COMPUTE=0` for blits): one dispatch writes
+  six levels through shared memory (2x2 box, clamped at the edges); dispatches are separated by full barriers. BSL:
+  mip barriers 20 -> 3 per frame, ~290 -> ~300 fps at the same spot (native ~320), visuals checked by the user.
+- **Stats:** `[GLPASS]` lines list the most expensive render passes (target, first program, draws); the barrier
+  sources are counted in `[GLSTATS]`.
+
 ## Debugging aids (all off unless the variable is set)
 
 - `BEER_GL_DUMP_DIR=<dir>`: flag files in `<dir>` act on the next SwapBuffers.

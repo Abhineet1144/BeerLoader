@@ -90,8 +90,12 @@ static inline int beer_window_request_is_fullscreen(uint32_t style,
                                                     int screen_width,
                                                     int screen_height)
 {
-    if (screen_width <= 0 || screen_height <= 0 ||
-        x < -1 || y < -1 || x > 1 || y > 1)
+    if (screen_width <= 0 || screen_height <= 0 || x > 1 || y > 1)
+        return 0;
+    /* A decorated window may sit up to its frame off the top-left corner, so its client area starts at the
+     * monitor's origin: RDR2 creates its full-resolution window at (-8,-19) with a 2576x1478 outer size. */
+    const int decorated = beer_window_style_is_decorated(style);
+    if (x < (decorated ? -BEER_WINDOW_FRAME_LEFT : -1) || y < (decorated ? -BEER_WINDOW_FRAME_TOP : -1))
         return 0;
 
     /* Borderless games commonly request the monitor dimensions directly. */
@@ -105,7 +109,7 @@ static inline int beer_window_request_is_fullscreen(uint32_t style,
      * 16x38 pixels, so the resulting request is slightly larger than the
      * monitor. Recognize only fixed, decorated windows near the monitor size;
      * ordinary resizable desktop windows must remain windowed. */
-    return beer_window_style_is_decorated(style) &&
+    return decorated &&
            !beer_window_style_is_resizable(style) &&
            width >= screen_width && width <= screen_width + 64 &&
            height >= screen_height && height <= screen_height + 64;

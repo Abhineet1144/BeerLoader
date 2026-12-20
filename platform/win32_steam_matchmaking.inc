@@ -440,9 +440,10 @@ static void steam_mms_facade_pump(void)
         pthread_mutex_unlock(&g_steam_mms_result_lock);
         u64 *object = (u64 *)(uintptr_t)callback;
         u64 *vtable = object ? (u64 *)(uintptr_t)object[0] : NULL;
-        if (!vtable || !vtable[1]) continue;
+        const int slot = steam_callresult_slot();   /* Run(param, bIOFailure, call): MSVC slot 0 (loader.c) */
+        if (!vtable || !vtable[slot]) continue;
         typedef void __attribute__((ms_abi)) (*RunCallResult)(u64, void *, u32, u64);
-        ((RunCallResult)(uintptr_t)vtable[1])(callback, result, (u32)failed, call);   /* Run(param, bIOFailure, call) */
+        ((RunCallResult)(uintptr_t)vtable[slot])(callback, result, (u32)failed, call);
     }
 }
 

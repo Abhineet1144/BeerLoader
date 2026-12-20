@@ -177,6 +177,11 @@ int main(void)
     assert(getpid() > 0);
     assert(sigprocmask(SIG_SETMASK, &previous, NULL) == 0);
     assert(beer_win32_syscall_selector == 1);
+    /* A guest resumption armed by a signal handler survives the host calls the handler makes before its
+     * sigreturn (they used to overwrite the resume slot: the guest then resumed at a host address). */
+    beer_win32_syscall_resume_rip = 0x1234567;
+    assert(getpid() > 0 && sigprocmask(SIG_SETMASK, NULL, &now) == 0);
+    assert(beer_win32_syscall_resume_rip == 0x1234567);
     beer_win32_syscall_selector = 0;
     puts("win32 syscall tests passed");
     return 0;

@@ -65,6 +65,40 @@ static void test_case_insensitive_lookup_and_set_delete(void)
     assert(!beer_win32_environment_set("bad=name", "bad"));
 }
 
+static void check_prepared(char *const environment[], const char *name,
+                           const char *value, const char *const expected[])
+{
+    uint16_t *block = beer_win32_environment_block_after_set_w(environment, name, value);
+    assert(block);
+    const uint16_t *p = block;
+    for (size_t i = 0; expected[i]; ++i) {
+        for (size_t j = 0; j <= strlen(expected[i]); ++j)
+            assert(p[j] == (unsigned char)expected[i][j]);
+        p += strlen(expected[i]) + 1;
+    }
+    assert(!*p);
+    beer_win32_environment_block_free(block);
+}
+
+static void test_prepared_exact_host_mutation(void)
+{
+    char first[] = "Name=first", second[] = "Name=duplicate";
+    char different[] = "NAME=other", prefix[] = "NameSuffix=prefix";
+    char *environment[] = {first, second, different, prefix, NULL};
+    const char *const replaced[] = {"Name=new", "Name=duplicate", "NAME=other", "NameSuffix=prefix", NULL};
+    const char *const removed[] = {"NAME=other", "NameSuffix=prefix", NULL};
+    const char *const absent[] = {"Name=first", "Name=duplicate", "NAME=other", "NameSuffix=prefix", NULL};
+    const char *const appended[] = {"Name=first", "Name=duplicate", "NAME=other", "NameSuffix=prefix", "New=", NULL};
+    const char *const empty[] = {NULL};
+    check_prepared(environment, "Name", "new", replaced);
+    check_prepared(environment, "Name", NULL, removed);
+    check_prepared(environment, "Missing", NULL, absent);
+    check_prepared(environment, "New", "", appended);
+    check_prepared(NULL, "Missing", NULL, empty);
+    assert(!strcmp(first, "Name=first") && !strcmp(second, "Name=duplicate"));
+    assert(!beer_win32_environment_block_after_set_w(environment, "bad=name", "bad"));
+}
+
 static void test_expand_environment_strings(void)
 {
     char value[] = "Beer_Path=expanded";
@@ -91,6 +125,7 @@ int main(void)
     test_wide_block_and_non_ascii_fallback();
     test_empty_block_has_two_terminators();
     test_case_insensitive_lookup_and_set_delete();
+    test_prepared_exact_host_mutation();
     test_expand_environment_strings();
     puts("Win32 environment block tests passed");
     return 0;

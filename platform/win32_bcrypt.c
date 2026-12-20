@@ -2,6 +2,12 @@
 
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
+#include <openssl/ec.h>
+#include <openssl/ecdsa.h>
+#include <openssl/bn.h>
+#include <openssl/obj_mac.h>
+#include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/random.h>
@@ -24,7 +30,16 @@ typedef struct {
     const EVP_MD *md;
     int hmac;
     int rng;
+    int ecdsa_bits;     /* ECDSA_P256/P384: curve size; 0 for hash/RNG providers */
 } Algorithm;
+
+#define KEY_MAGIC 0x424B4559u   /* "BKEY" */
+typedef struct {
+    uint32_t magic;
+    int bits;
+    int finalized;
+    EC_KEY *ec;
+} Key;
 
 typedef struct {
     uint32_t magic;
@@ -76,6 +91,8 @@ BEER_BCRYPT_API uint64_t beer_BCryptOpenAlgorithmProvider(uint64_t *handle, cons
     a->magic = ALG_MAGIC;
     a->hmac = (flags & BCRYPT_ALG_HANDLE_HMAC_FLAG) != 0;
     if (wide_equals(algorithm, "RNG")) a->rng = 1;
+    else if (wide_equals(algorithm, "ECDSA_P256")) a->ecdsa_bits = 256;
+    else if (wide_equals(algorithm, "ECDSA_P384")) a->ecdsa_bits = 384;
     else {
         a->md = md_from_name(algorithm);
         if (!a->md) { free(a); return STATUS_NOT_SUPPORTED; }
@@ -109,6 +126,17 @@ BEER_BCRYPT_API uint64_t beer_BCryptGetProperty(uint64_t object, const uint16_t 
     const EVP_MD *md = NULL;
     Algorithm *a = algorithm_of(object);
     Hash *h = (Hash *)(uintptr_t)object;
+    Key *k = (Key *)(uintptr_t)object;
+    if (object && !pseudo_handle(object) && k->magic == KEY_MAGIC) {
+        if (wide_equals(property, "KeyLength") || wide_equals(property, "KeyStrength")) return put_u32((uint32_t)k->bits, output, size, result);
+        if (wide_equals(property, "SignatureLength")) return put_u32((uint32_t)(k->bits + 7) / 8 * 2, output, size, result);
+        return STATUS_NOT_FOUND;
+    }
+    if (a && a->ecdsa_bits) {
+        if (wide_equals(property, "KeyLength")) return put_u32((uint32_t)a->ecdsa_bits, output, size, result);
+        if (wide_equals(property, "ObjectLength")) return put_u32(0, output, size, result);
+        return STATUS_NOT_FOUND;
+    }
     if (a) md = a->md;
     else if (object && !pseudo_handle(object) && h->magic == HASH_MAGIC) md = h->md;
     else return STATUS_INVALID_HANDLE;
@@ -268,4 +296,185 @@ BEER_BCRYPT_API uint64_t beer_BCryptGenRandom(uint64_t algorithm, uint8_t *buffe
         done += (uint32_t)got;
     }
     return STATUS_SUCCESS;
+}
+
+/* ECDSA (ECDSA_P256 / ECDSA_P384) key pairs. Blobs are BCRYPT_ECCKEY_BLOB { ULONG magic; ULONG cbKey; } followed by
+ * X, Y (public) and d (private), each cbKey bytes big-endian. Signatures are r || s, each cbKey bytes (not DER). */
+#define BCRYPT_ECDSA_PUBLIC_P256_MAGIC 0x31534345u
+#define BCRYPT_ECDSA_PRIVATE_P256_MAGIC 0x32534345u
+#define BCRYPT_ECDSA_PUBLIC_P384_MAGIC 0x33534345u
+#define BCRYPT_ECDSA_PRIVATE_P384_MAGIC 0x34534345u
+#define STATUS_INVALID_SIGNATURE 0xC000A000u
+
+static Key *key_of(uint64_t h)
+{
+    Key *k = (Key *)(uintptr_t)h;
+    return h && !pseudo_handle(h) && k->magic == KEY_MAGIC ? k : NULL;
+}
+
+static int curve_nid(int bits) { return bits == 384 ? NID_secp384r1 : NID_X9_62_prime256v1; }
+
+static Key *key_new(int bits)
+{
+    Key *k = calloc(1, sizeof(*k));
+    if (!k) return NULL;
+    k->magic = KEY_MAGIC;
+    k->bits = bits;
+    k->ec = EC_KEY_new_by_curve_name(curve_nid(bits));
+    if (!k->ec) { free(k); return NULL; }
+    return k;
+}
+
+static void key_free(Key *k)
+{
+    k->magic = 0;
+    EC_KEY_free(k->ec);
+    free(k);
+}
+
+BEER_BCRYPT_API uint64_t beer_BCryptGenerateKeyPair(uint64_t algorithm, uint64_t *key, uint32_t length, uint32_t flags)
+{
+    (void)flags;
+    Algorithm *a = algorithm_of(algorithm);
+    if (!a || !a->ecdsa_bits) return STATUS_INVALID_HANDLE;
+    if (!key || (length && (int)length != a->ecdsa_bits)) return STATUS_INVALID_PARAMETER;
+    *key = 0;
+    Key *k = key_new(a->ecdsa_bits);
+    if (!k) return STATUS_NO_MEMORY;
+    *key = (uint64_t)(uintptr_t)k;
+    return STATUS_SUCCESS;
+}
+
+BEER_BCRYPT_API uint64_t beer_BCryptFinalizeKeyPair(uint64_t key, uint32_t flags)
+{
+    (void)flags;
+    Key *k = key_of(key);
+    if (!k) return STATUS_INVALID_HANDLE;
+    if (k->finalized) return STATUS_INVALID_HANDLE;
+    if (!EC_KEY_generate_key(k->ec)) return 0xC0000001u;
+    k->finalized = 1;
+    return STATUS_SUCCESS;
+}
+
+BEER_BCRYPT_API uint64_t beer_BCryptDestroyKey(uint64_t key)
+{
+    Key *k = key_of(key);
+    if (!k) return STATUS_INVALID_HANDLE;
+    key_free(k);
+    return STATUS_SUCCESS;
+}
+
+BEER_BCRYPT_API uint64_t beer_BCryptExportKey(uint64_t key, uint64_t export_key, const uint16_t *type, uint8_t *output, uint32_t size, uint32_t *result, uint32_t flags)
+{
+    (void)flags;
+    Key *k = key_of(key);
+    if (!k || !k->finalized) return STATUS_INVALID_HANDLE;
+    if (export_key || !type || !result) return STATUS_INVALID_PARAMETER;
+    const int priv = wide_equals(type, "ECCPRIVATEBLOB");
+    if (!priv && !wide_equals(type, "ECCPUBLICBLOB")) return STATUS_NOT_SUPPORTED;
+    const uint32_t n = (uint32_t)(k->bits + 7) / 8;
+    const uint32_t need = 8 + n * (priv ? 3 : 2);
+    *result = need;
+    if (!output) return STATUS_SUCCESS;
+    if (size < need) return STATUS_BUFFER_TOO_SMALL;
+    const uint32_t magic = k->bits == 384 ? (priv ? BCRYPT_ECDSA_PRIVATE_P384_MAGIC : BCRYPT_ECDSA_PUBLIC_P384_MAGIC)
+                                          : (priv ? BCRYPT_ECDSA_PRIVATE_P256_MAGIC : BCRYPT_ECDSA_PUBLIC_P256_MAGIC);
+    memcpy(output, &magic, 4);
+    memcpy(output + 4, &n, 4);
+    BIGNUM *x = BN_new(), *y = BN_new();
+    int ok = x && y && EC_POINT_get_affine_coordinates(EC_KEY_get0_group(k->ec), EC_KEY_get0_public_key(k->ec), x, y, NULL)
+             && BN_bn2binpad(x, output + 8, (int)n) == (int)n && BN_bn2binpad(y, output + 8 + n, (int)n) == (int)n;
+    if (ok && priv) {
+        const BIGNUM *d = EC_KEY_get0_private_key(k->ec);
+        ok = d && BN_bn2binpad(d, output + 8 + 2 * n, (int)n) == (int)n;
+    }
+    BN_free(x);
+    BN_free(y);
+    return ok ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
+
+BEER_BCRYPT_API uint64_t beer_BCryptImportKeyPair(uint64_t algorithm, uint64_t import_key, const uint16_t *type, uint64_t *key, const uint8_t *input, uint32_t size, uint32_t flags)
+{
+    (void)flags;
+    Algorithm *a = algorithm_of(algorithm);
+    if (!a || !a->ecdsa_bits) return STATUS_INVALID_HANDLE;
+    if (import_key || !type || !key || !input || size < 8) return STATUS_INVALID_PARAMETER;
+    *key = 0;
+    const int priv = wide_equals(type, "ECCPRIVATEBLOB");
+    if (!priv && !wide_equals(type, "ECCPUBLICBLOB")) return STATUS_NOT_SUPPORTED;
+    uint32_t magic, n;
+    memcpy(&magic, input, 4);
+    memcpy(&n, input + 4, 4);
+    const uint32_t want_n = (uint32_t)(a->ecdsa_bits + 7) / 8;
+    const uint32_t want_magic = a->ecdsa_bits == 384 ? (priv ? BCRYPT_ECDSA_PRIVATE_P384_MAGIC : BCRYPT_ECDSA_PUBLIC_P384_MAGIC)
+                                                     : (priv ? BCRYPT_ECDSA_PRIVATE_P256_MAGIC : BCRYPT_ECDSA_PUBLIC_P256_MAGIC);
+    if (magic != want_magic || n != want_n || size < 8 + n * (priv ? 3 : 2)) return STATUS_INVALID_PARAMETER;
+    Key *k = key_new(a->ecdsa_bits);
+    if (!k) return STATUS_NO_MEMORY;
+    BIGNUM *x = BN_bin2bn(input + 8, (int)n, NULL), *y = BN_bin2bn(input + 8 + n, (int)n, NULL);
+    BIGNUM *d = priv ? BN_bin2bn(input + 8 + 2 * n, (int)n, NULL) : NULL;
+    int ok = x && y && (!priv || d) && EC_KEY_set_public_key_affine_coordinates(k->ec, x, y) && (!priv || EC_KEY_set_private_key(k->ec, d));
+    BN_free(x);
+    BN_free(y);
+    BN_clear_free(d);
+    if (!ok) { key_free(k); return STATUS_INVALID_PARAMETER; }
+    k->finalized = 1;
+    *key = (uint64_t)(uintptr_t)k;
+    return STATUS_SUCCESS;
+}
+
+static uint64_t bcrypt_sign_hash(uint64_t key, const void *padding, const uint8_t *hash, uint32_t hash_size, uint8_t *output, uint32_t size, uint32_t *result, uint32_t flags, int *result_written)
+{
+    (void)padding; (void)flags;
+    Key *k = key_of(key);
+    if (!k || !k->finalized) return STATUS_INVALID_HANDLE;
+    if (!result || !hash || !hash_size) return STATUS_INVALID_PARAMETER;
+    const uint32_t n = (uint32_t)(k->bits + 7) / 8;
+    *result = 2 * n;
+    *result_written = 1;
+    if (!output) return STATUS_SUCCESS;
+    if (size < 2 * n) return STATUS_BUFFER_TOO_SMALL;
+    if (!EC_KEY_get0_private_key(k->ec)) return STATUS_INVALID_PARAMETER;
+    ECDSA_SIG *sig = ECDSA_do_sign(hash, (int)hash_size, k->ec);
+    if (!sig) return 0xC0000001u;
+    const BIGNUM *r, *s;
+    ECDSA_SIG_get0(sig, &r, &s);
+    const int ok = BN_bn2binpad(r, output, (int)n) == (int)n && BN_bn2binpad(s, output + n, (int)n) == (int)n;
+    ECDSA_SIG_free(sig);
+    return ok ? STATUS_SUCCESS : 0xC0000001u;
+}
+
+BEER_BCRYPT_API uint64_t beer_BCryptSignHash(uint64_t key, const void *padding, const uint8_t *hash, uint32_t hash_size, uint8_t *output, uint32_t size, uint32_t *result, uint32_t flags)
+{
+    int result_written = 0;
+    const uint64_t status = bcrypt_sign_hash(key, padding, hash, hash_size, output, size, result, flags, &result_written);
+    const int saved_errno = errno;
+    const char *trace = getenv("BEER_BCRYPT_SIGN_TRACE");
+    if (trace && !strcmp(trace, "1")) {
+        /* Early errors leave result untouched (it may not even be readable).
+         * Log metadata only, never handles, addresses or cryptographic data. */
+        if (result_written)
+            fprintf(stderr, "[BCRYPT] BCryptSignHash hash_size=%u output_size=%u flags=0x%08x padding_present=%d output_requested=%d status=0x%08x produced_length=%u\n",
+                    hash_size, size, flags, padding != NULL, output != NULL, (uint32_t)status, *result);
+        else
+            fprintf(stderr, "[BCRYPT] BCryptSignHash hash_size=%u output_size=%u flags=0x%08x padding_present=%d output_requested=%d status=0x%08x\n",
+                    hash_size, size, flags, padding != NULL, output != NULL, (uint32_t)status);
+    }
+    errno = saved_errno;
+    return status;
+}
+
+BEER_BCRYPT_API uint64_t beer_BCryptVerifySignature(uint64_t key, const void *padding, const uint8_t *hash, uint32_t hash_size, const uint8_t *signature, uint32_t signature_size, uint32_t flags)
+{
+    (void)padding; (void)flags;
+    Key *k = key_of(key);
+    if (!k || !k->finalized) return STATUS_INVALID_HANDLE;
+    const uint32_t n = (uint32_t)(k->bits + 7) / 8;
+    if (!hash || !signature || signature_size != 2 * n) return STATUS_INVALID_PARAMETER;
+    ECDSA_SIG *sig = ECDSA_SIG_new();
+    BIGNUM *r = BN_bin2bn(signature, (int)n, NULL), *s = BN_bin2bn(signature + n, (int)n, NULL);
+    if (!sig || !r || !s || !ECDSA_SIG_set0(sig, r, s)) { BN_free(r); BN_free(s); ECDSA_SIG_free(sig); return STATUS_NO_MEMORY; }
+    const int ok = ECDSA_do_verify(hash, (int)hash_size, sig, k->ec) == 1;
+    ECDSA_SIG_free(sig);
+    return ok ? STATUS_SUCCESS : STATUS_INVALID_SIGNATURE;
 }

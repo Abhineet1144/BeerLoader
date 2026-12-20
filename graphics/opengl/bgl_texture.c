@@ -682,6 +682,7 @@ void BGL_MS bgl_glGenerateMipmap(GLenum target)
             return;
         }
     }
+    if (!depth && bgl_mipgen_compute(ctx, texture, base, top)) return;   /* one barrier per six levels (bgl_mipgen.c) */
     const VkImageAspectFlags aspect = depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
     bgl_image_init(ctx, texture->image);
     bgl_transfer(ctx, texture->image, texture->image, 0, 0);   /* reads what may have just been rendered */

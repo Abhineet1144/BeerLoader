@@ -888,7 +888,8 @@ static u64 w32_GetProcAddress(const u32 *args)
     }
     if (args[1] >= 0x10000) { const u32 data = w32_data_import(name); if (data) return data; }   /* exported variables */
     if (args[1] < 0x10000 || !w32_find_api(name)) {
-        if (getenv("BEER_W32_TRACE")) {
+        static int unavailable_logged;   /* always shown (first 64): a missing API often fails a DLL's attach */
+        if (getenv("BEER_W32_TRACE") || unavailable_logged++ < 64) {
             if (args[1] < 0x10000)
                 fprintf(stderr, "[WOW32] GetProcAddress(0x%x, #%u): unavailable\n", args[0], args[1]);
             else
@@ -1749,6 +1750,9 @@ static const W32Api g_w32_apis[] = {
     {"InitializeCriticalSection", w32_InitializeCriticalSection, 4},
     {"InitializeCriticalSectionAndSpinCount", w32_InitializeCriticalSectionAndSpinCount, 8},
     {"InitializeCriticalSectionEx", w32_InitializeCriticalSectionEx, 12}, {"InitializeSListHead", w32_InitializeSListHead, 4},
+    {"InterlockedPushEntrySList", w32_InterlockedPushEntrySList, 8}, {"InterlockedPopEntrySList", w32_InterlockedPopEntrySList, 4},
+    {"InterlockedFlushSList", w32_InterlockedFlushSList, 4}, {"QueryDepthSList", w32_QueryDepthSList, 4},
+    {"InterlockedPushListSListEx", w32_InterlockedPushListSListEx, 16},
     {"DeleteCriticalSection", w32_DeleteCriticalSection, 4},
     {"EnterCriticalSection", w32_EnterCriticalSection, 4},
     {"TryEnterCriticalSection", w32_TryEnterCriticalSection, 4},
@@ -1968,7 +1972,7 @@ static const W32Api g_w32_apis[] = {
     {"GetQueuedCompletionStatus", w32_unsupported, 20},
     {"PostQueuedCompletionStatus", w32_unsupported, 16},
     {"EnumResourceNamesA", w32_unsupported, 16},
-    {"FindFirstFileExW", w32_unsupported, 24},
+    {"FindFirstFileExW", w32_FindFirstFileExW, 24}, {"FindFirstFileExA", w32_FindFirstFileExA, 24},
     {"ReadFileEx", w32_unsupported, 20},
     {"WriteFileEx", w32_unsupported, 20},
     {"CreateDirectoryExW", w32_unsupported, 12},
@@ -2115,7 +2119,7 @@ static const W32Api g_w32_apis[] = {
     W32_FWD("GetParent", 4), W32_FWD("GetDesktopWindow", 0), W32_FWD("MapWindowPoints", 16), W32_FWD("MessageBeep", 4),
     W32_FWD("MoveWindow", 24), W32_FWD("RedrawWindow", 16), W32_FWD("GetTextExtentPoint32W", 16),
     W32_FWD("CoUninitialize", 0), W32_FWD("GlobalDeleteAtom", 4),
-    {"LocalFileTimeToFileTime", w32_LocalFileTimeToFileTime, 8}, {"SetFileTime", w32_SetFileTime, 16},
+    {"LocalFileTimeToFileTime", w32_LocalFileTimeToFileTime, 8},
     {"EnumCalendarInfoW", w32_EnumCalendarInfoW, 16}, {"SignalObjectAndWait", w32_SignalObjectAndWait, 16},
     {"ExitWindowsEx", w32_ExitWindowsEx, 8},
     {"SafeArrayCreate", w32_SafeArrayCreate, 12}, {"SafeArrayGetUBound", w32_SafeArrayHresult, 12},
@@ -2163,7 +2167,7 @@ W32_FWD("ReleaseMutex", 4),
     {"RegOpenKeyExW", w32_RegOpenKeyExW, 20}, {"RegCreateKeyExW", w32_RegCreateKeyExW, 36},
     {"OpenProcessToken", w32_OpenProcessToken, 12},
     W32_FWD("RegQueryValueExW", 24), W32_FWD("RegSetValueExW", 24),
-    W32_FWD("LookupPrivilegeValueW", 12), W32_FWD("AdjustTokenPrivileges", 24),
+    W32_FWD("LookupPrivilegeValueW", 12), W32_FWD("LookupPrivilegeValueA", 12), W32_FWD("AdjustTokenPrivileges", 24),
     /* oleaut32 */
     {"SysAllocString", w32_SysAllocString, 4}, {"SysAllocStringLen", w32_SysAllocStringLen, 8},
     {"SysFreeString", w32_SysFreeString, 4}, {"SysStringLen", w32_SysStringLen, 4},
@@ -2436,6 +2440,31 @@ static void w32_fault(int sig, siginfo_t *info, void *uctx)
         fprintf(stderr, "[WOW32] 32-bit stack:");
         for (int i = 0; i < 12; ++i) fprintf(stderr, " %08x", stack[i]);
         fprintf(stderr, "\n");
+        /* Which module the fault and the stack's return-address-shaped values fall in, and the code at the fault
+         * (a module loaded by the title itself, e.g. from memory, is not in the list: then only the bytes help). */
+        const u32 eip = (u32)uc->uc_mcontext.gregs[REG_RIP];
+        for (int i = 0; i < W32_DLL_MAX; ++i) {
+            const W32Dll *d = &g_w32_dlls[i];
+            if (d->image) {
+                const u32 base = (u32)(uintptr_t)d->image;
+                fprintf(stderr, "[WOW32]   module 0x%08x-0x%08x %s%s\n", base, base + d->size, d->path,
+                        eip >= base && eip < base + d->size ? "  <== fault" : "");
+            }
+        }
+        unsigned char code[48];
+        struct iovec local = { code, sizeof(code) }, remote = { (void *)(uintptr_t)(eip - 16), sizeof(code) };
+        if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == (ssize_t)sizeof(code)) {
+            fprintf(stderr, "[WOW32] code at eip-16:");
+            for (size_t i = 0; i < sizeof(code); ++i) fprintf(stderr, i == 16 ? " [%02x]" : " %02x", code[i]);
+            fprintf(stderr, "\n");
+        }
+        FILE *maps = fopen("/proc/self/maps", "r");
+        char line[256];
+        while (maps && fgets(line, sizeof(line), maps)) {
+            unsigned long lo = 0, hi = 0;
+            if (sscanf(line, "%lx-%lx", &lo, &hi) == 2 && eip >= lo && eip < hi) fprintf(stderr, "[WOW32] eip mapping: %s", line);
+        }
+        if (maps) fclose(maps);
     }
     _exit(128 + sig);
 }

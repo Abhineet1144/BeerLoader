@@ -37,11 +37,13 @@ typedef struct {
     int maintenance1;
     int robustness2;
     int pipeline_robustness;
+    int pipeline_exec_stats;
     int sampler_filter_minmax;
     int ray_tracing;
     int timeline_semaphore;
     int texel_buffer_alignment;
     int descriptor_buffer_ext, mutable_descriptor_ext;
+    int push_descriptor_ext;      /* VK_KHR_push_descriptor (root CBVs as uniform buffers next to descriptor buffers) */
     int fragment_shading_rate_ext; /* VK_KHR_fragment_shading_rate requested (BEER_BD12_VRS=1) */
     int mesh_shader_ext;          /* VK_EXT_mesh_shader requested (BEER_BD12_MESH=1) */
     int raw_access_chains_ext;    /* VK_NV_raw_access_chains requested (opt-in: BEER_VK_RAW_ACCESS_CHAINS=1) */
@@ -392,7 +394,28 @@ int beer_vulkan_context_initialize(void)
     if (!physical_devices) goto fail;
     g_context.EnumeratePhysicalDevices(g_context.instance, &physical_count,
                                         physical_devices);
+    /* BEER_VULKAN_GPU (set by the manager's Loader settings) picks the GPU: "vvvv:dddd" (hex PCI vendor:device),
+     * a device index, or part of the device name. Pass 0 honours it; if nothing matches, pass 1 takes the first
+     * usable GPU as before. */
+    const char *gpu_pick = getenv("BEER_VULKAN_GPU");
+    if (gpu_pick && !*gpu_pick) gpu_pick = NULL;
+    for (int pass = gpu_pick ? 0 : 1; pass < 2 && !g_context.physical_device; ++pass)
     for (uint32_t p = 0; p < physical_count && !g_context.physical_device; ++p) {
+        if (pass == 0) {
+            VkPhysicalDeviceProperties props;
+            g_context.GetPhysicalDeviceProperties(physical_devices[p], &props);
+            unsigned want_vendor = 0, want_device = 0;
+            char *end = NULL;
+            int match;
+            if (sscanf(gpu_pick, "%x:%x", &want_vendor, &want_device) == 2)
+                match = props.vendorID == want_vendor && props.deviceID == want_device;
+            else if (strtoul(gpu_pick, &end, 10) < 1000 && end && !*end)
+                match = p == (uint32_t)strtoul(gpu_pick, NULL, 10);
+            else
+                match = strcasestr(props.deviceName, gpu_pick) != NULL;
+            if (!match) continue;
+            fprintf(stderr, "[VULKAN] BEER_VULKAN_GPU=%s selects %s\n", gpu_pick, props.deviceName);
+        }
         uint32_t queue_count = 0;
         g_context.GetPhysicalDeviceQueueFamilyProperties(physical_devices[p],
                                                          &queue_count, NULL);
@@ -437,13 +460,15 @@ int beer_vulkan_context_initialize(void)
     };
     /* VK_KHR_maintenance1 permits negative viewport heights, which graphics
      * execution uses to preserve D3D's upward-Y clip space. */
-    const char *device_extensions[32] = { "VK_KHR_swapchain" };
+    const char *device_extensions[48] = { "VK_KHR_swapchain" };
     int rt_ext_as = 0, rt_ext_rtp = 0, rt_ext_rq = 0, rt_ext_dho = 0, nvx_binary = 0, nvx_view = 0;
     uint32_t device_extension_count = 1;
     /* D3D12 descriptor heaps as Vulkan descriptor buffers (graphics/d3d12v/bd12_heapdb.c), the base of root-signature
      * translation (root push), which is the default where the device has them. BEER_BD12_ROOT_PUSH=0 or
      * BEER_NO_DESCRIPTOR_BUFFER=1 keeps them off. */
     const char *root_push_env = getenv("BEER_BD12_ROOT_PUSH");
+    const char *cbv_push_env = getenv("BEER_BD12_CBV_PUSH");   /* opt-in: root CBVs as pushed uniform buffers */
+    const int want_cbv_push = cbv_push_env && *cbv_push_env && strcmp(cbv_push_env, "0") != 0;
     const int want_descriptor_buffer = !(root_push_env && (!*root_push_env || strcmp(root_push_env, "0") == 0)) &&
                                        !getenv("BEER_NO_DESCRIPTOR_BUFFER");
     /* D3D12 variable-rate shading (BD12 OPTIONS6) on VK_KHR_fragment_shading_rate, where the device has it.
@@ -516,6 +541,10 @@ int beer_vulkan_context_initialize(void)
                        strcmp(available[i].extensionName, "VK_EXT_descriptor_buffer") == 0) {
                 device_extensions[device_extension_count++] = "VK_EXT_descriptor_buffer";
                 g_context.descriptor_buffer_ext = 1;
+            } else if (!g_context.push_descriptor_ext && want_descriptor_buffer && want_cbv_push &&
+                       strcmp(available[i].extensionName, "VK_KHR_push_descriptor") == 0) {
+                device_extensions[device_extension_count++] = "VK_KHR_push_descriptor";
+                g_context.push_descriptor_ext = 1;
             } else if (!g_context.low_latency_ext &&
                        strcmp(available[i].extensionName, VK_NV_LOW_LATENCY_2_EXTENSION_NAME) == 0) {
                 device_extensions[device_extension_count++] = VK_NV_LOW_LATENCY_2_EXTENSION_NAME;
@@ -552,6 +581,11 @@ int beer_vulkan_context_initialize(void)
                        strcmp(available[i].extensionName, "VK_EXT_mutable_descriptor_type") == 0) {
                 device_extensions[device_extension_count++] = "VK_EXT_mutable_descriptor_type";
                 g_context.mutable_descriptor_ext = 1;
+            } else if (!g_context.pipeline_exec_stats && getenv("BEER_BD12_PIPE_STATS") &&
+                       strcmp(available[i].extensionName, "VK_KHR_pipeline_executable_properties") == 0) {
+                /* Diagnostic: per-pipeline register/instruction statistics (bd12_cmd.c bd12_pipe_stats_*). */
+                device_extensions[device_extension_count++] = "VK_KHR_pipeline_executable_properties";
+                g_context.pipeline_exec_stats = 1;
             } else if (getenv("BEER_VK_CHECKPOINTS") &&
                        strcmp(available[i].extensionName,
                               "VK_NV_device_diagnostic_checkpoints") == 0) {
@@ -609,6 +643,9 @@ int beer_vulkan_context_initialize(void)
     VkPhysicalDeviceFeatures supported;
     memset(&supported, 0, sizeof(supported));
     g_context.GetPhysicalDeviceFeatures(g_context.physical_device, &supported);
+    VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR exec_stats = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR
+    };
     VkPhysicalDeviceRobustness2FeaturesEXT robustness2 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT
     };
@@ -770,6 +807,10 @@ int beer_vulkan_context_initialize(void)
         present_id.pNext = feature_chain;
         feature_chain = &present_id;
     }
+    if (g_context.pipeline_exec_stats) {
+        exec_stats.pNext = feature_chain;
+        feature_chain = &exec_stats;
+    }
     if (g_context.timeline_semaphore && !core13) {
         timeline_features.pNext = feature_chain;
         feature_chain = &timeline_features;
@@ -784,10 +825,14 @@ int beer_vulkan_context_initialize(void)
     }
     g_context.pipeline_robustness = g_context.pipeline_robustness &&
         pipeline_robustness.pipelineRobustness;
-    /* Only the base features: capture/replay and push descriptors cost driver work and are not used. */
+    g_context.pipeline_exec_stats = g_context.pipeline_exec_stats && exec_stats.pipelineExecutableInfo;
+    g_context.modern.pipeline_exec_stats = g_context.pipeline_exec_stats;
+    /* Only the base features, plus push descriptors: root CBVs are pushed as uniform buffers (bd12_heapdb.c; NVIDIA
+     * reads those far faster than a raw address). Capture/replay costs driver work and is not used. */
     descriptor_buffer.descriptorBufferCaptureReplay = VK_FALSE;
     descriptor_buffer.descriptorBufferImageLayoutIgnored = VK_FALSE;
-    descriptor_buffer.descriptorBufferPushDescriptors = VK_FALSE;
+    if (!g_context.push_descriptor_ext) descriptor_buffer.descriptorBufferPushDescriptors = VK_FALSE;
+    g_context.modern.db_push_descriptors = descriptor_buffer.descriptorBufferPushDescriptors ? 1 : 0;
     g_context.modern.descriptor_buffer = g_context.descriptor_buffer_ext && g_context.mutable_descriptor_ext &&
                                          descriptor_buffer.descriptorBuffer &&
                                          mutable_descriptor.mutableDescriptorType;
@@ -1117,6 +1162,7 @@ VkPhysicalDevice beer_vulkan_physical_device(void) { return g_context.physical_d
 /* Device-local memory as the driver accounts it (VK_EXT_memory_budget): the budget it gives this process and what
  * the process uses, all allocations included (heaps, swapchain, acceleration structures, descriptor buffers, driver
  * internals). 0 when the extension is missing. Rate-limited to one driver query per 100 ms. */
+static uint64_t g_shared_budget, g_shared_usage;   /* the same for host-visible system memory heaps */
 int beer_vulkan_memory_budget(uint64_t *budget, uint64_t *usage)
 {
     static int supported = -1;
@@ -1151,19 +1197,31 @@ int beer_vulkan_memory_budget(uint64_t *budget, uint64_t *usage)
             VkPhysicalDeviceMemoryBudgetPropertiesEXT mb = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT };
             VkPhysicalDeviceMemoryProperties2 props = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, .pNext = &mb };
             get_props(g_context.physical_device, &props);
-            uint64_t b = 0, u = 0;
+            uint64_t b = 0, u = 0, sb = 0, su = 0;
             for (uint32_t h = 0; h < props.memoryProperties.memoryHeapCount; ++h)
                 if (props.memoryProperties.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
                     b += mb.heapBudget[h];
                     u += mb.heapUsage[h];
+                } else {
+                    sb += mb.heapBudget[h];
+                    su += mb.heapUsage[h];
                 }
             cached_at = now; cached_budget = b; cached_usage = u;
+            g_shared_budget = sb; g_shared_usage = su;
         }
         *budget = cached_budget;
         *usage = cached_usage;
         ok = cached_budget != 0;
     }
     pthread_mutex_unlock(&lock);
+    return ok;
+}
+/* Device-local and system-memory (shared) budget and usage; 0 when unavailable. Same driver query and cache. */
+int beer_vulkan_memory_budget_shared(uint64_t *budget, uint64_t *usage, uint64_t *shared_budget, uint64_t *shared_usage)
+{
+    const int ok = beer_vulkan_memory_budget(budget, usage);
+    *shared_budget = ok ? g_shared_budget : 0;
+    *shared_usage = ok ? g_shared_usage : 0;
     return ok;
 }
 VkDevice beer_vulkan_device(void) { return g_context.device; }
@@ -1207,13 +1265,16 @@ int beer_vulkan_device_lost(void)
 {
     return __atomic_load_n(&g_context.device_lost, __ATOMIC_ACQUIRE);
 }
+void bd12_ckpt_dump(void);
 void beer_vulkan_record_result(VkResult result, const char *operation)
 {
     if (result != VK_ERROR_DEVICE_LOST) return;
-    if (!__atomic_exchange_n(&g_context.device_lost, 1, __ATOMIC_ACQ_REL))
+    if (!__atomic_exchange_n(&g_context.device_lost, 1, __ATOMIC_ACQ_REL)) {
         fprintf(stderr,
                 "[VULKAN] device lost during %s; suppressing further GPU work\n",
                 operation ? operation : "unknown operation");
+        bd12_ckpt_dump();   /* BEER_VK_CHECKPOINTS: the loss can surface anywhere (e.g. a heap zero fill), not only at submit */
+    }
 }
 PFN_vkGetInstanceProcAddr beer_vulkan_get_instance_proc_addr(void)
 {

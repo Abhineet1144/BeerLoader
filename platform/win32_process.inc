@@ -331,7 +331,7 @@ static int beer_inherit_prepare(BeerInherit *inherit)
             posix_spawn_file_actions_adddup2(&inherit->actions, shared, next_fd);
             snprintf(entry, sizeof(entry), "E:%llx:%d:%d", (unsigned long long)h, next_fd++, g_events[eid].manual_reset);
         } else if (fd >= 0) {
-            const u32 id = (u32)(h - 0x70000000ULL);
+            const u32 id = fh_index(h);
             const BeerPipeInfo *pipe = &g_pipe_info[id];
             const char *path = "";
             if (pipe->is_pipe && pipe->server) {
@@ -406,8 +406,8 @@ static void beer_inherit_install(void)
         if (item[0] == 'E' && sscanf(item, "E:%llx:%d:%d", &h, &fd, &a) == 3) {
             installed += event_install_shared(h, fd, a);
         } else if (item[0] == 'F' && sscanf(item, "F:%llx:%d:%d:%d:%d:%d:%n", &h, &fd, &a, &b, &c, &d, &consumed) == 6) {
-            const u32 id = (u32)(h - 0x70000000ULL);
-            if (h < 0x70000001ULL || id >= MAX_FHANDLES) continue;
+            const u32 id = fh_index(h);
+            if (!fh_handle_in_range(h)) continue;
             fcntl(fd, F_SETFD, FD_CLOEXEC);
             const char *guest_hex = item + consumed, *colon = strchr(guest_hex, ':');
             const size_t hex_len = colon ? (size_t)(colon - guest_hex) : strlen(guest_hex);
@@ -809,6 +809,8 @@ static void beer_snapshot_add(BeerSnapshot *s, pid_t pid)
     fclose(f);
 }
 
+static pid_t beer_steam_client_process_pid(void);
+
 static void beer_snapshot_collect_processes(BeerSnapshot *snapshot)
 {
     DIR *dir = opendir(beer_runtime_dir());
@@ -820,6 +822,21 @@ static void beer_snapshot_collect_processes(BeerSnapshot *snapshot)
             beer_snapshot_add(snapshot, (pid_t)pid);
     }
     if (dir) closedir(dir);
+    /* The existing optional provider view must be identical for Toolhelp and
+     * native SystemProcessInformation; use its actual socket peer PID only. */
+    const pid_t steam = beer_steam_client_process_pid();
+    if (steam && snapshot->count < BEER_SNAP_MAX_ENTRIES) {
+        int present = 0;
+        for (int i = 0; i < snapshot->count; ++i)
+            if (snapshot->entries[i].pid == (u32)steam) present = 1;
+        if (!present) {
+            BeerProcEntry *entry = &snapshot->entries[snapshot->count++];
+            memset(entry, 0, sizeof(*entry));
+            entry->pid = (u32)steam;
+            entry->ppid = 1; /* preserve the existing provider-view parent policy */
+            snprintf(entry->name, sizeof(entry->name), "steam.exe");
+        }
+    }
 }
 
 /* The Windows image name a loader process runs: its --cmdline's program (32-bit programs register no .proc file),
@@ -1052,22 +1069,16 @@ static u64 __attribute__((ms_abi)) beer_CreateToolhelp32Snapshot(u32 flags, u32 
         s->used = 1;
         if (flags & 0x2u) {                      /* TH32CS_SNAPPROCESS */
             beer_snapshot_collect_processes(s);
-            const pid_t steam = beer_steam_client_process_pid();
-            if (steam && s->count < BEER_SNAP_MAX_ENTRIES) {
-                BeerProcEntry *e = &s->entries[s->count++];
-                memset(e, 0, sizeof(*e));
-                e->pid = (u32)steam;
-                e->ppid = 1;
-                snprintf(e->name, sizeof(e->name), "steam.exe");
-            }
         }
         if (flags & 0x4u)                        /* TH32CS_SNAPTHREAD: this process's guest threads */
             s->tcount = (int)beer_guest_thread_ids(s->tids, BEER_SNAP_MAX_THREADS);
         g_last_error = 0;
-        return (u64)(BEER_SNAP_HANDLE_BASE + id);
+        return beer_process_query_trace(&g_last_error, BEER_PROCESS_QUERY_SNAPSHOT,
+                                        0, pid, 0, (u64)(BEER_SNAP_HANDLE_BASE + id));
     }
     g_last_error = 4;
-    return INVALID_HANDLE_VALUE64;
+    return beer_process_query_trace(&g_last_error, BEER_PROCESS_QUERY_SNAPSHOT,
+                                    0, pid, 0, INVALID_HANDLE_VALUE64);
 }
 
 static u64 beer_process32_fill(u64 snapshot, u8 *out, int wide, int first)
@@ -1203,17 +1214,17 @@ static void beer_pipe_released(u32 id)
 
 static int beer_pipe_is_pipe(u64 h)
 {
-    if (h < 0x70000001ULL || h >= 0x70000000ULL + MAX_FHANDLES) return 0;
-    return g_pipe_info[(u32)(h - 0x70000000ULL)].is_pipe;
+    if (!fh_handle_in_range(h)) return 0;
+    return g_pipe_info[fh_index(h)].is_pipe;
 }
 
 static u64 beer_create_named_pipe(const char *name, u32 open_mode, u32 pipe_mode)
 {
     (void)open_mode;
     char key[128];
-    if (!beer_pipe_name(name, key, sizeof(key))) { g_last_error = 123; return INVALID_HANDLE_VALUE64; }   /* ERROR_INVALID_NAME */
+    if (!beer_pipe_name(name, key, sizeof(key))) { g_last_error = 123; return beer_pipe_query_trace(&g_last_error, BEER_PIPE_CREATE, 0, 0, 0, INVALID_HANDLE_VALUE64); }   /* ERROR_INVALID_NAME */
     int listener = beer_pipe_listener_acquire(key);
-    if (listener < 0) return INVALID_HANDLE_VALUE64;
+    if (listener < 0) return beer_pipe_query_trace(&g_last_error, BEER_PIPE_CREATE, 0, 0, 0, INVALID_HANDLE_VALUE64);
     int fd = fcntl(g_pipe_listeners[listener].fd, F_DUPFD_CLOEXEC, 3);
     u64 handle = fd >= 0 ? fh_alloc(fd, name, g_pipe_listeners[listener].path) : INVALID_HANDLE_VALUE64;
     if (handle == INVALID_HANDLE_VALUE64) {
@@ -1221,15 +1232,15 @@ static u64 beer_create_named_pipe(const char *name, u32 open_mode, u32 pipe_mode
         pthread_mutex_lock(&g_pipe_mtx);
         g_pipe_listeners[listener].refs--;
         pthread_mutex_unlock(&g_pipe_mtx);
-        return handle;
+        return beer_pipe_query_trace(&g_last_error, BEER_PIPE_CREATE, 0, 0, 0, handle);
     }
-    BeerPipeInfo *info = &g_pipe_info[(u32)(handle - 0x70000000ULL)];
+    BeerPipeInfo *info = &g_pipe_info[fh_index(handle)];
     info->is_pipe = 1; info->server = 1; info->connected = 0;
     info->nowait = (pipe_mode & 1u) ? 1 : 0;      /* PIPE_NOWAIT */
     info->listener = listener;
     signal(SIGPIPE, SIG_IGN);
     g_last_error = 0;
-    return handle;
+    return beer_pipe_query_trace(&g_last_error, BEER_PIPE_CREATE, 0, 0, 0, handle);
 }
 
 static u64 __attribute__((ms_abi))
@@ -1253,7 +1264,7 @@ typedef struct { u64 handle; WIN_OVERLAPPED *overlapped; } BeerPipeAccept;
 
 static int beer_pipe_attach_connection(u64 handle, int connection)
 {
-    u32 id = (u32)(handle - 0x70000000ULL);
+    u32 id = fh_index(handle);
     pthread_mutex_lock(&g_fh_mtx);
     int old = g_fh_used[id] ? g_fh_fd[id] : -1;
     if (old >= 0) g_fh_fd[id] = connection;
@@ -1269,7 +1280,7 @@ static int beer_pipe_attach_connection(u64 handle, int connection)
  * ERROR_PIPE_LISTENING while nobody has connected yet. */
 static int beer_pipe_ensure_connected(u64 handle)
 {
-    BeerPipeInfo *info = &g_pipe_info[(u32)(handle - 0x70000000ULL)];
+    BeerPipeInfo *info = &g_pipe_info[fh_index(handle)];
     if (!info->server || info->connected) return 1;
     int lfd = g_pipe_listeners[info->listener].fd;
     struct pollfd p = { .fd = lfd, .events = POLLIN };
@@ -1284,7 +1295,7 @@ static void *beer_pipe_accept_thread(void *arg)
 {
     BeerPipeAccept job = *(BeerPipeAccept *)arg;
     free(arg);
-    BeerPipeInfo *info = &g_pipe_info[(u32)(job.handle - 0x70000000ULL)];
+    BeerPipeInfo *info = &g_pipe_info[fh_index(job.handle)];
     int lfd = g_pipe_listeners[info->listener].fd, c;
     do { c = accept4(lfd, NULL, NULL, SOCK_CLOEXEC); } while (c < 0 && errno == EINTR);
     if (c >= 0 && !beer_pipe_attach_connection(job.handle, c)) { close(c); c = -1; }
@@ -1298,77 +1309,77 @@ static void *beer_pipe_accept_thread(void *arg)
 
 static u64 __attribute__((ms_abi)) beer_ConnectNamedPipe(u64 handle, WIN_OVERLAPPED *overlapped)
 {
-    if (!beer_pipe_is_pipe(handle) || !g_pipe_info[(u32)(handle - 0x70000000ULL)].server) { g_last_error = 6; return 0; }
-    BeerPipeInfo *info = &g_pipe_info[(u32)(handle - 0x70000000ULL)];
-    if (info->connected) { g_last_error = 535; return 0; }            /* ERROR_PIPE_CONNECTED */
+    if (!beer_pipe_is_pipe(handle) || !g_pipe_info[fh_index(handle)].server) { g_last_error = 6; return beer_pipe_query_trace(&g_last_error, BEER_PIPE_CONNECT, handle, 0, 0, 0); }
+    BeerPipeInfo *info = &g_pipe_info[fh_index(handle)];
+    if (info->connected) { g_last_error = 535; return beer_pipe_query_trace(&g_last_error, BEER_PIPE_CONNECT, handle, 0, 0, 0); }            /* ERROR_PIPE_CONNECTED */
     int lfd = g_pipe_listeners[info->listener].fd;
     if (info->nowait) {
         struct pollfd p = { .fd = lfd, .events = POLLIN };
-        if (poll(&p, 1, 0) <= 0) { g_last_error = 536; return 0; }    /* ERROR_PIPE_LISTENING */
+        if (poll(&p, 1, 0) <= 0) { g_last_error = 536; return beer_pipe_query_trace(&g_last_error, BEER_PIPE_CONNECT, handle, 0, 0, 0); }    /* ERROR_PIPE_LISTENING */
     } else if (overlapped) {
         BeerPipeAccept *job = malloc(sizeof(*job));
         pthread_t thread;
-        if (!job) { g_last_error = 8; return 0; }
+        if (!job) { g_last_error = 8; return beer_pipe_query_trace(&g_last_error, BEER_PIPE_CONNECT, handle, 0, 0, 0); }
         job->handle = handle; job->overlapped = overlapped;
         overlapped->Internal = 0x103;                                  /* STATUS_PENDING */
-        if (pthread_create(&thread, NULL, beer_pipe_accept_thread, job) != 0) { free(job); g_last_error = 8; return 0; }
+        if (pthread_create(&thread, NULL, beer_pipe_accept_thread, job) != 0) { free(job); g_last_error = 8; return beer_pipe_query_trace(&g_last_error, BEER_PIPE_CONNECT, handle, 0, 0, 0); }
         pthread_detach(thread);
         g_last_error = 997;                                            /* ERROR_IO_PENDING */
-        return 0;
+        return beer_pipe_query_trace(&g_last_error, BEER_PIPE_CONNECT, handle, 0, 0, 0);
     }
     int c;
     do { c = accept4(lfd, NULL, NULL, SOCK_CLOEXEC); } while (c < 0 && errno == EINTR);
-    if (c < 0 || !beer_pipe_attach_connection(handle, c)) { if (c >= 0) close(c); g_last_error = 109; return 0; }
+    if (c < 0 || !beer_pipe_attach_connection(handle, c)) { if (c >= 0) close(c); g_last_error = 109; return beer_pipe_query_trace(&g_last_error, BEER_PIPE_CONNECT, handle, 0, 0, 0); }
     g_last_error = 0;
-    return 1;
+    return beer_pipe_query_trace(&g_last_error, BEER_PIPE_CONNECT, handle, 0, 0, 1);
 }
 
 static u64 __attribute__((ms_abi)) beer_DisconnectNamedPipe(u64 handle)
 {
-    if (!beer_pipe_is_pipe(handle) || !g_pipe_info[(u32)(handle - 0x70000000ULL)].server) { g_last_error = 6; return 0; }
-    u32 id = (u32)(handle - 0x70000000ULL);
+    if (!beer_pipe_is_pipe(handle) || !g_pipe_info[fh_index(handle)].server) { g_last_error = 6; return beer_pipe_query_trace(&g_last_error, BEER_PIPE_DISCONNECT, handle, 0, 0, 0); }
+    u32 id = fh_index(handle);
     int fresh = fcntl(g_pipe_listeners[g_pipe_info[id].listener].fd, F_DUPFD_CLOEXEC, 3);
-    if (fresh < 0) { g_last_error = 8; return 0; }
+    if (fresh < 0) { g_last_error = 8; return beer_pipe_query_trace(&g_last_error, BEER_PIPE_DISCONNECT, handle, 0, 0, 0); }
     pthread_mutex_lock(&g_fh_mtx);
     int old = g_fh_used[id] ? g_fh_fd[id] : -1;
     if (old >= 0) g_fh_fd[id] = fresh;
     pthread_mutex_unlock(&g_fh_mtx);
-    if (old < 0) { close(fresh); g_last_error = 6; return 0; }
+    if (old < 0) { close(fresh); g_last_error = 6; return beer_pipe_query_trace(&g_last_error, BEER_PIPE_DISCONNECT, handle, 0, 0, 0); }
     close(old);
     g_pipe_info[id].connected = 0;
-    return 1;
+    return beer_pipe_query_trace(&g_last_error, BEER_PIPE_DISCONNECT, handle, 0, 0, 1);
 }
 
 /* CreateFile("\\.\pipe\name"): connects a client; INVALID_HANDLE_VALUE64 with the Win32 error otherwise. */
 static u64 beer_pipe_open_client(const char *name)
 {
     char key[128], path[320];
-    if (!beer_pipe_name(name, key, sizeof(key))) { g_last_error = 123; return INVALID_HANDLE_VALUE64; }
+    if (!beer_pipe_name(name, key, sizeof(key))) { g_last_error = 123; return beer_pipe_query_trace(&g_last_error, BEER_PIPE_OPEN, 0, 0, 0, INVALID_HANDLE_VALUE64); }
     snprintf(path, sizeof(path), "%s/pipe-%s.sock", beer_runtime_dir(), key);
     int fd = beer_pipe_connect_path(path);
     if (fd < 0) {
         g_last_error = (errno == ENOENT || errno == ECONNREFUSED) ? 2 : 231;   /* FILE_NOT_FOUND / PIPE_BUSY */
-        return INVALID_HANDLE_VALUE64;
+        return beer_pipe_query_trace(&g_last_error, BEER_PIPE_OPEN, 0, 0, 0, INVALID_HANDLE_VALUE64);
     }
     u64 handle = fh_alloc(fd, name, path);
-    if (handle == INVALID_HANDLE_VALUE64) { close(fd); return handle; }
-    BeerPipeInfo *info = &g_pipe_info[(u32)(handle - 0x70000000ULL)];
+    if (handle == INVALID_HANDLE_VALUE64) { close(fd); return beer_pipe_query_trace(&g_last_error, BEER_PIPE_OPEN, 0, 0, 0, handle); }
+    BeerPipeInfo *info = &g_pipe_info[fh_index(handle)];
     memset(info, 0, sizeof(*info));
     info->is_pipe = 1; info->connected = 1;
     signal(SIGPIPE, SIG_IGN);
     g_last_error = 0;
-    return handle;
+    return beer_pipe_query_trace(&g_last_error, BEER_PIPE_OPEN, 0, 0, 0, handle);
 }
 
 static u64 __attribute__((ms_abi)) beer_WaitNamedPipeA(const char *name, u32 timeout)
 {
     char key[128], path[320];
-    if (!beer_pipe_name(name, key, sizeof(key))) { g_last_error = 123; return 0; }
+    if (!beer_pipe_name(name, key, sizeof(key))) { g_last_error = 123; return beer_pipe_query_trace(&g_last_error, BEER_PIPE_WAIT, 0, timeout, 0, 0); }
     snprintf(path, sizeof(path), "%s/pipe-%s.sock", beer_runtime_dir(), key);
     u32 waited = 0;
     for (;;) {
-        if (access(path, F_OK) == 0) return 1;
-        if (timeout == 0 || (timeout != 0xFFFFFFFFu && waited >= timeout)) { g_last_error = 121; return 0; }  /* ERROR_SEM_TIMEOUT */
+        if (access(path, F_OK) == 0) return beer_pipe_query_trace(&g_last_error, BEER_PIPE_WAIT, 0, timeout, 0, 1);
+        if (timeout == 0 || (timeout != 0xFFFFFFFFu && waited >= timeout)) { g_last_error = 121; return beer_pipe_query_trace(&g_last_error, BEER_PIPE_WAIT, 0, timeout, 0, 0); }  /* ERROR_SEM_TIMEOUT */
         struct timespec delay = {0, 10000000L};
         nanosleep(&delay, NULL);
         waited += 10;
@@ -1384,10 +1395,10 @@ static u64 __attribute__((ms_abi)) beer_WaitNamedPipeW(const u16 *name, u32 time
 static u64 __attribute__((ms_abi))
 beer_PeekNamedPipe(u64 handle, void *buffer, u32 size, u32 *read, u32 *available, u32 *left)
 {
-    if (!beer_pipe_is_pipe(handle)) { g_last_error = 6; return 0; }
-    if (!beer_pipe_ensure_connected(handle)) return 0;
+    if (!beer_pipe_is_pipe(handle)) { g_last_error = 6; return beer_pipe_query_trace(&g_last_error, BEER_PIPE_PEEK, handle, 0, size, 0); }
+    if (!beer_pipe_ensure_connected(handle)) return beer_pipe_query_trace(&g_last_error, BEER_PIPE_PEEK, handle, 0, size, 0);
     int fd = fh_get(handle);
-    if (fd < 0) { g_last_error = 6; return 0; }
+    if (fd < 0) { g_last_error = 6; return beer_pipe_query_trace(&g_last_error, BEER_PIPE_PEEK, handle, 0, size, 0); }
     int pending = 0;
     ioctl(fd, FIONREAD, &pending);
     if (buffer && size) {
@@ -1398,7 +1409,7 @@ beer_PeekNamedPipe(u64 handle, void *buffer, u32 size, u32 *read, u32 *available
     }
     if (available) *available = pending > 0 ? (u32)pending : 0;
     if (left) *left = 0;
-    return 1;
+    return beer_pipe_query_trace(&g_last_error, BEER_PIPE_PEEK, handle, 0, size, 1);
 }
 
 static u64 __attribute__((ms_abi))
@@ -1419,7 +1430,7 @@ beer_SetNamedPipeHandleState(u64 handle, u32 *mode, u32 *max_collection, u32 *ti
         }
         return 1;
     }
-    if (mode) g_pipe_info[(u32)(handle - 0x70000000ULL)].nowait = (*mode & 1u) ? 1 : 0;
+    if (mode) g_pipe_info[fh_index(handle)].nowait = (*mode & 1u) ? 1 : 0;
     return 1;
 }
 
@@ -1590,9 +1601,14 @@ static u32 beer_copy_text_out(const char *text, void *out, u32 size, int wide)
 static u64 beer_module_file_name_ex(u64 process, u64 module, void *out, u32 size, int wide, int base_name)
 {
     BeerProcInfo info;
-    if (!beer_handle_info(process, &info)) return 0;
+    u64 result = 0;
+    if (beer_handle_info(process, &info))
+        result = beer_copy_text_out(base_name ? info.name : info.path, out, size, wide);
     (void)module;                                   /* only the main module of a guest process is known */
-    return beer_copy_text_out(base_name ? info.name : info.path, out, size, wide);
+    const enum BeerProcessQueryTraceEvent event = base_name
+        ? (wide ? BEER_PROCESS_QUERY_BASE_W : BEER_PROCESS_QUERY_BASE_A)
+        : (wide ? BEER_PROCESS_QUERY_MODULE_W : BEER_PROCESS_QUERY_MODULE_A);
+    return beer_process_query_trace(&g_last_error, event, 0, 0, size, result);
 }
 static u64 __attribute__((ms_abi)) beer_K32GetModuleFileNameExA(u64 p, u64 m, char *b, u32 n) { return beer_module_file_name_ex(p, m, b, n, 0, 0); }
 static u64 __attribute__((ms_abi)) beer_K32GetModuleFileNameExW(u64 p, u64 m, u16 *b, u32 n)  { return beer_module_file_name_ex(p, m, b, n, 1, 0); }
@@ -1602,11 +1618,19 @@ static u64 __attribute__((ms_abi)) beer_K32GetModuleBaseNameW(u64 p, u64 m, u16 
 static u64 beer_query_full_process_image_name(u64 process, void *out, u32 *size, int wide)
 {
     BeerProcInfo info;
-    if (!size || !beer_handle_info(process, &info)) return 0;
+    u64 result = 0;
+    u32 capacity = 0;
+    if (!size || !beer_handle_info(process, &info)) goto trace_return;
     u32 need = (u32)strlen(info.path);
-    if (!out || *size <= need) { *size = need + 1; g_last_error = 122; return 0; }   /* ERROR_INSUFFICIENT_BUFFER */
+    /* Do not read size on paths where the original API would not read it
+     * (including !out). Zero means capacity was not available on that path. */
+    if (!out || (capacity = *size) <= need) { *size = need + 1; g_last_error = 122; goto trace_return; }   /* ERROR_INSUFFICIENT_BUFFER */
     *size = beer_copy_text_out(info.path, out, *size, wide);
-    return 1;
+    result = 1;
+trace_return:
+    return beer_process_query_trace(&g_last_error,
+                                    wide ? BEER_PROCESS_QUERY_IMAGE_W : BEER_PROCESS_QUERY_IMAGE_A,
+                                    0, 0, capacity, result);
 }
 static u64 __attribute__((ms_abi)) beer_QueryFullProcessImageNameA(u64 p, u32 flags, char *b, u32 *n)
 { (void)flags; return beer_query_full_process_image_name(p, b, n, 0); }

@@ -27,6 +27,7 @@
 
 __thread uint8_t beer_win32_syscall_selector;
 __thread uint64_t beer_win32_syscall_resume_rip;
+__thread uint64_t beer_win32_syscall_guest_rsp;   /* RSP of the guest call being served (diagnostics) */
 
 /* Re-enter guest code after a serviced call: block guest system calls again
  * and continue at the saved address. No register or flag is changed. */
@@ -37,6 +38,19 @@ __asm__(
     "beer_win32_syscall_resume:\n"
     "    movb $1, %fs:beer_win32_syscall_selector@tpoff\n"
     "    jmp *%fs:beer_win32_syscall_resume_rip@tpoff\n"
+);
+
+/* Return from a host system call served inside the SIGSYS handler: block guest calls again and continue at RCX.
+ * A Linux SYSCALL leaves the return address in RCX (and RFLAGS in R11), so the caller expects both clobbered and no
+ * shared slot is needed. Using beer_win32_syscall_resume_rip here overwrote a guest resumption that a signal handler
+ * had armed before making further calls on its way out (PBZ/FH6: "bad frame in rt_sigreturn", ip 0). */
+extern void beer_win32_syscall_resume_rcx(void);
+__asm__(
+    ".text\n"
+    ".global beer_win32_syscall_resume_rcx\n"
+    "beer_win32_syscall_resume_rcx:\n"
+    "    movb $1, %fs:beer_win32_syscall_selector@tpoff\n"
+    "    jmp *%rcx\n"
 );
 
 static BeerWin32ContinueFn g_continue;
@@ -577,7 +591,9 @@ static void beer_win32_syscall_signal(int sig, siginfo_t *info, void *context)
             }
         }
         if (host_syscall_in_handler(number, uc)) {
-            arm_guest_resume(regs, rip);          /* the resume stub blocks guest calls again after sigreturn */
+            regs[REG_RCX] = (greg_t)rip;          /* what SYSCALL itself leaves there */
+            regs[REG_R11] = regs[REG_EFL];
+            regs[REG_RIP] = (greg_t)(uintptr_t)beer_win32_syscall_resume_rcx;   /* blocks guest calls again */
             return;
         }
         if (number == SYS_rt_sigreturn) {
@@ -594,6 +610,15 @@ static void beer_win32_syscall_signal(int sig, siginfo_t *info, void *context)
                     arm_guest_resume(outer_regs, outer_rip);
             }
         }
+        {   /* BEER_SYSCALL_HOST_STATS: host calls re-run natively leave guest calls allowed until the next trampoline */
+            static _Atomic int rerun_logged;
+            if (stats && atomic_fetch_add(&rerun_logged, 1) < 32) {
+                char line[160];
+                int n = snprintf(line, sizeof(line), "[SYSCALL] host call %ld re-run natively at rip 0x%llx tid %ld\n",
+                                 number, (unsigned long long)rip, (long)syscall(SYS_gettid));
+                if (n > 0) (void)!write(2, line, (size_t)n);
+            }
+        }
         regs[REG_RAX] = (greg_t)(unsigned)info->si_syscall;
         regs[REG_RIP] = (greg_t)(rip - 2);
         return;
@@ -603,6 +628,27 @@ static void beer_win32_syscall_signal(int sig, siginfo_t *info, void *context)
     unsigned number = (unsigned)info->si_syscall;
     BeerWin32Service *service =
         number < BEER_WIN32_SYSCALL_CAPACITY && g_services[number].name[0] ? &g_services[number] : NULL;
+
+    /* Trapped by the seccomp backstop, not by dispatch: guest code ran with the selector off (a guest function called
+     * by Beer without blocking its calls). Without the filter this call would have run as Linux system call
+     * `number`. The first ones are reported with their caller. */
+    if (info->si_code != SYS_USER_DISPATCH) {
+        static _Atomic int reported;
+        if (atomic_fetch_add(&reported, 1) < 64) {
+            uint64_t ret = 0;
+            const uint64_t sp = (uint64_t)regs[REG_RSP];
+            if (sp >= 0x10000 && !(sp & 7)) {
+                struct iovec local = { &ret, sizeof(ret) }, remote = { (void *)(uintptr_t)sp, sizeof(ret) };
+                if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) != (ssize_t)sizeof(ret)) ret = 0;
+            }
+            char line[256];
+            int n = snprintf(line, sizeof(line), "[SYSCALL] seccomp backstop: guest service 0x%x %s at rip 0x%llx "
+                             "(return 0x%llx, si_code %d) ran with guest calls allowed\n", number,
+                             service ? service->name : "?", (unsigned long long)rip, (unsigned long long)ret,
+                             info->si_code);
+            if (n > 0) (void)!write(2, line, (size_t)n);
+        }
+    }
 
     /* Stack arguments five onwards follow the return address and the 32-byte
      * home area. Read them without trusting the guest RSP. */
@@ -628,7 +674,7 @@ static void beer_win32_syscall_signal(int sig, siginfo_t *info, void *context)
     if (service && g_continue && !strcmp(service->name, "NtContinue")) {
         const uint64_t context = (uint64_t)regs[REG_R10];
         status = g_continue(uc, context, (uint64_t)regs[REG_RDX]);
-        if (g_trace < 0) g_trace = getenv("BEER_API_TRACE") != NULL || getenv("BEER_SYSCALL_DIAGNOSTICS") != NULL;
+        if (g_trace < 0) g_trace = (getenv("BEER_API_TRACE") != NULL && !getenv("BEER_API_TRACE_THREAD") && !getenv("BEER_API_TRACE_MODULE")) || getenv("BEER_SYSCALL_DIAGNOSTICS") != NULL;
         if (g_trace) {
             char line[160];
             int length = snprintf(line, sizeof(line), "[SYSCALL] 0x%x NtContinue(%llx) rip=%llx -> 0x%x, resume rip=%llx rsp=%llx\n",
@@ -641,6 +687,7 @@ static void beer_win32_syscall_signal(int sig, siginfo_t *info, void *context)
             return;
         }
     } else if (service && service->fn) {
+        beer_win32_syscall_guest_rsp = (uint64_t)regs[REG_RSP];   /* diagnostics: the caller's stack */
         status = (uint32_t)service->fn((uint64_t)regs[REG_R10], (uint64_t)regs[REG_RDX],
                                        (uint64_t)regs[REG_R8], (uint64_t)regs[REG_R9],
                                        stack[0], stack[1], stack[2], stack[3],
@@ -649,12 +696,16 @@ static void beer_win32_syscall_signal(int sig, siginfo_t *info, void *context)
         status = BEER_STATUS_NOT_IMPLEMENTED;
     }
 
-    if (g_trace < 0) g_trace = getenv("BEER_API_TRACE") != NULL || getenv("BEER_SYSCALL_DIAGNOSTICS") != NULL;
-    if (g_trace || !service || !service->fn) {
+    if (g_trace < 0) g_trace = (getenv("BEER_API_TRACE") != NULL && !getenv("BEER_API_TRACE_THREAD") && !getenv("BEER_API_TRACE_MODULE")) || getenv("BEER_SYSCALL_DIAGNOSTICS") != NULL;
+    /* BEER_SYSCALL_TRACE_THREAD=<windows thread id>: every service call of that thread (TEB ClientId.UniqueThread). */
+    static long trace_thread = -2;
+    if (trace_thread == -2) { const char *v = getenv("BEER_SYSCALL_TRACE_THREAD"); trace_thread = v ? atol(v) : -1; }
+    const int thread_traced = trace_thread >= 0 && teb && ((const volatile uint64_t *)(uintptr_t)teb)[9] == (uint64_t)trace_thread;
+    if (g_trace || thread_traced || !service || !service->fn) {
         static _Atomic uint8_t invalid_reported[BEER_WIN32_SYSCALL_CAPACITY];
         int first = service ? !service->reported
                             : number >= BEER_WIN32_SYSCALL_CAPACITY || !atomic_exchange(&invalid_reported[number], 1);
-        if (g_trace || first) {
+        if (g_trace || thread_traced || first) {
             char line[256];
             int length = snprintf(line, sizeof(line),
                                   "[SYSCALL] 0x%x %s(%llx, %llx, %llx, %llx, [%llx]) rip=%llx -> 0x%llx%s\n",

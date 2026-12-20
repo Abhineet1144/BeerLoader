@@ -55,6 +55,25 @@ struct BD12DescriptorBuffers {
     PFN_vkCmdBindDescriptorBuffersEXT CmdBindBuffers;
     PFN_vkCmdSetDescriptorBufferOffsetsEXT CmdSetOffsets;
     PFN_vkCmdBindDescriptorBufferEmbeddedSamplersEXT CmdBindEmbedded;
+    PFN_vkCmdPushDescriptorSetKHR CmdPushDescriptorSet;
+    /* Root CBVs as uniform buffers: a push-descriptor set after the other sets (index cbv_set), one uniform buffer per
+     * root descriptor slot. vkd3d-proton does the same on NVIDIA, whose constant-buffer path is much faster than
+     * reading through a raw address (it measured ~15%). 0 = off (root CBVs are addresses in the push block). */
+    VkDescriptorSetLayout cbv_layout;
+    uint32_t cbv_set;
+    /* Sampler tables as their own sets (BEER_BD12_SAMPLER_SETS=1, see BeerD3D12RootLayout.sampler_table_set):
+     * BEER_SAMPLER_TABLE_SETS copies of table_layout after the other sets, each bound into the sampler heap's
+     * buffer at its table's first descriptor. table_bias: where the heap's descriptor 0 lies relative to the
+     * layout's binding 0. */
+    VkDescriptorSetLayout table_layout;
+    uint32_t table_set;
+    VkDeviceSize table_bias;
+    /* Nonzero: the driver's set-offset alignment is coarser than a sampler descriptor (NVIDIA: 64 against 4 bytes),
+     * so a set cannot start at any descriptor. Each sampler heap buffer then carries, after its descriptors, one
+     * aligned copy ("window") of BEER_SAMPLER_TABLE_SLOTS descriptors per possible table start, kept current by the
+     * descriptor writes (sampler_windows_update); a table's set is bound at its start's window. This is the bytes
+     * per window. */
+    uint32_t table_window;
     uint32_t type_size[T_COUNT];
     uint32_t mutable_count;       /* entries of k_mutable_types in the heap's mutable list (T_ACCEL or T_SSBO + 1) */
     uint32_t sampler_size;
@@ -167,6 +186,11 @@ static int heap_buffer_create(BD12Device *device, BD12DescriptorHeap *heap, VkDe
         heap->raw_set_offset = (bytes + a - 1) / a * a;
         bytes = heap->raw_set_offset + db->resource_offset + (VkDeviceSize)heap->count * db->resource_stride;
     }
+    if (samplers && db->table_window) {   /* the table windows (struct BD12DescriptorBuffers.table_window) */
+        const VkDeviceSize a = db->offset_alignment ? db->offset_alignment : 64;
+        heap->table_windows = (bytes + a - 1) / a * a;
+        bytes = heap->table_windows + (VkDeviceSize)heap->count * db->table_window;
+    }
     if (meta) {
         const VkDeviceSize a = db->offset_alignment ? db->offset_alignment : 64;
         heap->meta_desc_offset = (bytes + a - 1) / a * a;
@@ -257,7 +281,8 @@ static void heap_attach_payload(BD12DescriptorHeap *heap)
             return;
         }
         const VkDeviceSize offset = samplers ? db->sampler_offset : db->resource_offset;
-        if (!heap_buffer_create(device, heap, offset + (VkDeviceSize)heap->count * stride, samplers)) {
+        /* sampler heaps: room for a sampler-table set placed at the last descriptor */
+        if (!heap_buffer_create(device, heap, offset + (VkDeviceSize)(heap->count + (samplers ? BEER_SAMPLER_TABLE_SLOTS : 0u)) * stride, samplers)) {
             fprintf(stderr, "[BD12] descriptor buffer for a %u-descriptor heap failed\n", heap->count);
             heap->payload_stride = 0;
         }
@@ -540,6 +565,22 @@ int bd12_heap_encode_probe(BD12DescriptorHeap *heap, uint32_t index, uint8_t *ou
     return 1;
 }
 
+/* Copies descriptors [index, index + count) of a sampler heap into every table window that shows them. */
+static void sampler_windows_update(BD12DescriptorHeap *heap, uint32_t index, uint32_t count)
+{
+    const struct BD12DescriptorBuffers *db = heap->device->db;
+    const uint32_t stride = heap->payload_stride, end = index + count;
+    uint8_t *windows = heap->payload - db->sampler_offset + heap->table_windows + db->table_bias;
+    for (uint32_t s = index >= BEER_SAMPLER_TABLE_SLOTS ? index - BEER_SAMPLER_TABLE_SLOTS + 1 : 0; s < end; ++s) {
+        const uint32_t from = s > index ? s : index;
+        const uint32_t to = s + BEER_SAMPLER_TABLE_SLOTS < end ? s + BEER_SAMPLER_TABLE_SLOTS : end;
+        memcpy(windows + (size_t)s * db->table_window + (size_t)(from - s) * stride,
+               heap->payload + (size_t)from * stride, (size_t)(to - from) * stride);
+    }
+}
+#define SAMPLER_WINDOWS(heap, index, count) \
+    do { if ((heap)->table_windows && (heap)->payload_stride && (count)) sampler_windows_update(heap, index, count); } while (0)
+
 void bd12_heap_written(const void *first, uint32_t count, VkDescriptorType null_type)
 {
     BD12DescriptorHeap *heap = bd12_heap_from_cpu(first);
@@ -553,6 +594,7 @@ void bd12_heap_written(const void *first, uint32_t count, VkDescriptorType null_
                    heap->payload + (size_t)(index + i) * heap->payload_stride, heap->payload_stride,
                    heap->meta ? heap->meta + (size_t)(index + i) * META_BYTES : NULL,
                    heap->raw ? heap->raw + (size_t)(index + i) * heap->payload_stride : NULL);
+        SAMPLER_WINDOWS(heap, index, count);
     }
     if (heap->mirror) bd12_mirror_write(heap, index, count);
 }
@@ -585,6 +627,7 @@ void bd12_heap_copied(const void *dst, const void *src, uint32_t count)
                        to->meta ? to->meta + (size_t)(index + i) * META_BYTES : NULL,
                        to->raw ? to->raw + (size_t)(index + i) * to->payload_stride : NULL);
         }
+        SAMPLER_WINDOWS(to, index, count);
     }
     if (to->mirror) bd12_mirror_write(to, index, count);
 }
@@ -673,13 +716,16 @@ static BD12DbLayout *layout_create(BD12Device *device, const VkSampler *samplers
         free(entry);
         return NULL;
     }
-    const VkDescriptorSetLayout sets[5] = { db->resource_layout, db->sampler_layout, entry->statics, db->meta_layout,
-                                            db->resource_layout };
+    VkDescriptorSetLayout sets[6 + BEER_SAMPLER_TABLE_SETS] = { db->resource_layout, db->sampler_layout, entry->statics,
+                                                                db->meta_layout, db->resource_layout };
+    if (db->cbv_set) sets[db->cbv_set] = db->cbv_layout;
+    for (uint32_t i = 0; db->table_set && i < BEER_SAMPLER_TABLE_SETS; ++i) sets[db->table_set + i] = db->table_layout;
     const VkPushConstantRange range = { db->push_stages, 0, db->push_size };
     const VkPipelineLayoutCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
         /* set 3: the heap's storage-buffer metadata; set 4: its storage-buffer array (split mode) */
-        .setLayoutCount = db->ssbo ? (db->split ? 5u : 4u) : 3u,
+        .setLayoutCount = (db->ssbo ? (db->split ? 5u : 4u) : 3u) + (db->cbv_set ? 1u : 0u) +
+                          (db->table_set ? BEER_SAMPLER_TABLE_SETS : 0u),
         .pSetLayouts = sets,
         .pushConstantRangeCount = 1,
         .pPushConstantRanges = &range
@@ -762,10 +808,23 @@ int bd12_db_accel_in_heap(const BD12Device *device)
     return device && device->db && device->db->mutable_count == T_COUNT;
 }
 
+uint32_t bd12_db_cbv_push_set(const BD12Device *device)
+{
+    return device && device->db ? device->db->cbv_set : 0;
+}
+
+uint32_t bd12_db_sampler_table_set(const BD12Device *device)
+{
+    return device && device->db ? device->db->table_set : 0;
+}
+
 /* Recording ------------------------------------------------------------------------------------------------------- */
 
 void bd12_cmd_invalidate_point(BD12CmdList *list, int which)
 {
+    list->cbv_pushed_valid[which] = 0;
+    list->sampler_sets_valid[which] = 0;
+    if (which) list->bound_compute = VK_NULL_HANDLE;
     list->root_push_key[which] = 0;
     list->db_offsets_valid[which] = 0;
     list->db_static[which] = NULL;
@@ -823,6 +882,8 @@ void bd12_db_bind(BD12CmdList *list, VkPipelineBindPoint point, const BD12DbLayo
         list->db_heaps[0] = heaps[0];
         list->db_heaps[1] = heaps[1];
         list->db_offsets_valid[0] = list->db_offsets_valid[1] = 0;
+        list->cbv_pushed_valid[0] = list->cbv_pushed_valid[1] = 0;
+        list->sampler_sets_valid[0] = list->sampler_sets_valid[1] = 0;
     }
     if (!list->db_offsets_valid[which]) {
         static const uint32_t indices[2] = { 0, 1 };
@@ -844,7 +905,80 @@ void bd12_db_bind(BD12CmdList *list, VkPipelineBindPoint point, const BD12DbLayo
     if (list->db_static[which] != layout) {
         if (layout->static_count) db->CmdBindEmbedded(list->command_buffer, point, layout->layout, 2);
         list->db_static[which] = layout;
+        list->cbv_pushed_valid[which] = 0;   /* another pipeline layout: the sets after the static samplers are disturbed */
+        list->sampler_sets_valid[which] = 0;
     }
+}
+
+/* Points each sampler-table set at its table's first descriptor in the bound sampler heap (the sets whose table
+ * moved since the list last set them for this bind point). */
+void bd12_db_bind_sampler_tables(BD12CmdList *list, VkPipelineBindPoint point, const BD12DbLayout *layout,
+                                 const BD12BindState *state)
+{
+    struct BD12DescriptorBuffers *db = list->device->db;
+    const BeerD3D12RootLayout *rl = state->root_signature->root_layout;
+    const BD12DescriptorHeap *heap = list->heaps[1];   /* NULL: the dummy heap is bound (bd12_db_bind) */
+    const BD12DescriptorHeap *bound = heap ? heap : db->dummy[1];
+    if (!db->table_set || !rl->sampler_table_set) return;
+    const int which = point == VK_PIPELINE_BIND_POINT_COMPUTE;
+    uint32_t valid = list->sampler_sets_valid[which];
+    int ordinal = -1;
+    for (uint32_t i = 0; i < rl->param_count && ordinal + 1 < (int)BEER_SAMPLER_TABLE_SETS; ++i) {
+        const BeerD3D12RootParam *p = &rl->params[i];
+        if (p->type != BEER_ROOT_TABLE || !p->range_count || p->ranges[0].type != BEER_D3D12_SHADER_DESCRIPTOR_SAMPLER)
+            continue;
+        if (beer_root_sampler_table_ordinal(rl, i) < 0) continue;
+        ++ordinal;
+        const uint64_t va = state->arguments[i].value;
+        /* a table that is not set (or not in the bound heap) reads from descriptor 0, like the heap array did */
+        const int inside = heap && va >= heap->gpu_base &&
+                           va < heap->gpu_base + (uint64_t)heap->count * BD12_DESCRIPTOR_INCREMENT;
+        const VkDeviceSize start = inside ? (va - heap->gpu_base) / BD12_DESCRIPTOR_INCREMENT : 0;
+        const VkDeviceSize offset = db->table_window ? bound->table_windows + start * db->table_window :
+                                    start * db->sampler_stride + db->table_bias;
+        const uint32_t bit = 1u << ordinal;
+        if ((valid & bit) && list->sampler_set_offset[which][ordinal] == offset) continue;
+        static const uint32_t sampler_buffer = 1;
+        db->CmdSetOffsets(list->command_buffer, point, layout->layout, db->table_set + (uint32_t)ordinal, 1,
+                          &sampler_buffer, &offset);
+        list->sampler_set_offset[which][ordinal] = offset;
+        valid |= bit;
+    }
+    list->sampler_sets_valid[which] = valid;
+}
+
+void bd12_db_push_cbvs(BD12CmdList *list, VkPipelineBindPoint point, const BD12DbLayout *layout,
+                       const BD12BindState *state)
+{
+    struct BD12DescriptorBuffers *db = list->device->db;
+    const BeerD3D12RootLayout *rl = state->root_signature->root_layout;
+    const int which = point == VK_PIPELINE_BIND_POINT_COMPUTE;
+    VkDescriptorBufferInfo infos[32];
+    VkWriteDescriptorSet writes[32];
+    uint32_t count = 0;
+    uint32_t valid = list->cbv_pushed_valid[which];
+    for (uint32_t i = 0; i < rl->param_count; ++i) {
+        const BeerD3D12RootParam *p = &rl->params[i];
+        if (p->type != BEER_ROOT_CBV || p->push_index >= 32) continue;
+        const uint64_t va = state->arguments[i].value;
+        const uint32_t bit = 1u << p->push_index;
+        if ((valid & bit) && list->cbv_pushed[which][p->push_index] == va) continue;
+        VkDeviceSize offset = 0;
+        BD12Buffer *buffer = va ? bd12_va_resolve(list->device, va, &offset) : NULL;
+        if (!buffer && !db->null_descriptor) continue;   /* nothing valid to bind: the shader must not read it */
+        infos[count] = buffer ? (VkDescriptorBufferInfo){ buffer->buffer, offset,
+                                    buffer->size - offset < 65536 ? buffer->size - offset : 65536 }
+                              : (VkDescriptorBufferInfo){ VK_NULL_HANDLE, 0, VK_WHOLE_SIZE };
+        writes[count] = (VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = p->push_index, .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &infos[count]
+        };
+        ++count;
+        list->cbv_pushed[which][p->push_index] = va;
+        valid |= bit;
+    }
+    if (count) db->CmdPushDescriptorSet(list->command_buffer, point, layout->layout, db->cbv_set, count, writes);
+    list->cbv_pushed_valid[which] = valid;
 }
 
 /* Device ---------------------------------------------------------------------------------------------------------- */
@@ -936,12 +1070,82 @@ void bd12_db_init(BD12Device *device)
             if (device->vk.CreateDescriptorSetLayout(device->device, &meta_info, NULL, &db->meta_layout) == VK_SUCCESS) {
                 db->GetLayoutSize(device->device, db->meta_layout, &db->meta_desc_size);
                 db->ssbo_alignment = device->min_storage_buffer_alignment ? device->min_storage_buffer_alignment : 16;
+                /* With VK_NV_raw_access_chains (opt-in BEER_VK_RAW_ACCESS_CHAINS=1) dxil-spirv's raw chains do not add
+                 * the offset-buffer remainder, so every SSBO descriptor must start exactly at its view: D3D12 views
+                 * start on 4 bytes, and NVIDIA takes 4-byte aligned storage-buffer descriptors in practice (vkd3d-proton
+                 * relies on it too), so the remainder is always 0. */
+                if (device->modern && device->modern->raw_access_chains && device->modern->vendor_id == 0x10de) {
+                    db->ssbo_alignment = 4;
+                    fprintf(stderr, "[BD12] raw access chains: SSBO descriptors 4-byte aligned (exact view starts)\n");
+                }
                 db->ssbo = 1;
                 /* Split raw/typed (default; BEER_BD12_SPLIT_RAW=0 = one mutable descriptor per slot, typed buffer
                  * views then have no SSBO and shaders reading them raw get garbage: GoT's cloth solver hung). */
                 const char *split = getenv("BEER_BD12_SPLIT_RAW");
                 db->split = !(split && (!*split || !strcmp(split, "0")));
             }
+        }
+    }
+    {   /* Root CBVs as pushed uniform buffers: opt-in with BEER_BD12_CBV_PUSH=1 while it is being measured (it
+         * changes every root-signature shader, so the driver recompiles them all once). */
+        const char *v = getenv("BEER_BD12_CBV_PUSH");
+        db->CmdPushDescriptorSet = (PFN_vkCmdPushDescriptorSetKHR)get(device->device, "vkCmdPushDescriptorSetKHR");
+        if (v && *v && strcmp(v, "0") && device->modern->db_push_descriptors && db->CmdPushDescriptorSet) {
+            VkDescriptorSetLayoutBinding bindings[32];
+            for (uint32_t i = 0; i < 32; ++i)
+                bindings[i] = (VkDescriptorSetLayoutBinding){ .binding = i,
+                    .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1,
+                    .stageFlags = VK_SHADER_STAGE_ALL };
+            const VkDescriptorSetLayoutCreateInfo cbv_info = {
+                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT |
+                         VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
+                .bindingCount = 32, .pBindings = bindings
+            };
+            if (device->vk.CreateDescriptorSetLayout(device->device, &cbv_info, NULL, &db->cbv_layout) == VK_SUCCESS)
+                db->cbv_set = db->ssbo ? (db->split ? 5u : 4u) : 3u;
+        }
+        fprintf(stderr, "[BD12] root constant buffers: %s\n", db->cbv_set ? "pushed uniform buffers" :
+                "GPU addresses in the push block");
+    }
+    {   /* Sampler tables as their own sets: opt-in with BEER_BD12_SAMPLER_SETS=1 (it changes every root-signature
+         * shader that reads a sampler table, so those are translated and compiled again once). */
+        const char *v = getenv("BEER_BD12_SAMPLER_SETS");
+        if (v && *v && strcmp(v, "0")) {
+            VkDescriptorSetLayoutBinding bindings[BEER_SAMPLER_TABLE_SLOTS];
+            for (uint32_t i = 0; i < BEER_SAMPLER_TABLE_SLOTS; ++i)
+                bindings[i] = (VkDescriptorSetLayoutBinding){ .binding = i, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
+                    .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_ALL };
+            const VkDescriptorSetLayoutCreateInfo table_info = {
+                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT,
+                .bindingCount = BEER_SAMPLER_TABLE_SLOTS, .pBindings = bindings
+            };
+            const uint32_t first = (db->ssbo ? (db->split ? 5u : 4u) : 3u) + (db->cbv_set ? 1u : 0u);
+            int usable = device->vk.CreateDescriptorSetLayout(device->device, &table_info, NULL, &db->table_layout) ==
+                         VK_SUCCESS;
+            VkDeviceSize first_offset = 0;
+            /* The bindings must lie exactly like consecutive descriptors of the sampler heap. */
+            for (uint32_t i = 0; usable && i < BEER_SAMPLER_TABLE_SLOTS; ++i) {
+                VkDeviceSize offset = 0;
+                db->GetBindingOffset(device->device, db->table_layout, i, &offset);
+                if (!i) first_offset = offset;
+                usable = offset == first_offset + (VkDeviceSize)i * db->sampler_stride;
+            }
+            const VkDeviceSize align = db->offset_alignment ? db->offset_alignment : 1;
+            if (usable && db->sampler_offset >= first_offset && !(db->sampler_stride % align) &&
+                !((db->sampler_offset - first_offset) % align)) {
+                db->table_set = first;                       /* a set can start at any descriptor of the heap */
+                db->table_bias = db->sampler_offset - first_offset;
+            } else if (usable) {                             /* aligned windows after the heap's descriptors */
+                db->table_set = first;
+                db->table_bias = first_offset;               /* binding 0 inside a window */
+                db->table_window = (uint32_t)((first_offset + (VkDeviceSize)BEER_SAMPLER_TABLE_SLOTS * db->sampler_stride +
+                                               align - 1) / align * align);
+            }
+            fprintf(stderr, "[BD12] sampler tables: %s\n", !usable ? "heap array (the driver's set layout does not "
+                    "match the heap)" : db->table_window ? "their own sets (fixed sampler bindings, aligned windows)" :
+                    "their own sets (fixed sampler bindings)");
         }
     }
     db->dummy[0] = bd12_descriptor_heap_create_ex(device, 0, 1, BD12_HEAP_FLAG_SHADER_VISIBLE);

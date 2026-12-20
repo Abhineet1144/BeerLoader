@@ -865,6 +865,14 @@ class SteamPage(Gtk.Box):
 
         def wait_for_exit():
             try:
+                # A provider this manager started is its child: once it exits it stays a zombie (and kill(pid, 0)
+                # keeps succeeding) until reaped, which made "Restart provider" report that it did not stop.
+                try:
+                    reaped, _status = os.waitpid(pid, os.WNOHANG)
+                except ChildProcessError:
+                    reaped = 0                              # not our child: kill(pid, 0) below decides
+                if reaped == pid:
+                    raise ProcessLookupError
                 os.kill(pid, 0)
             except ProcessLookupError:
                 self.restarting_provider = False
@@ -905,8 +913,8 @@ class SteamPage(Gtk.Box):
         try:
             os.makedirs(storage.LOG_DIR, exist_ok=True)
             with open(self._log_path(), "ab") as log:
-                subprocess.Popen([binary, "serve"], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                                 start_new_session=True)
+                self.provider_process = subprocess.Popen([binary, "serve"], stdin=subprocess.DEVNULL, stdout=log,
+                                                         stderr=subprocess.STDOUT, start_new_session=True)
         except OSError as error:
             self._unavailable("Could not start %s: %s" % (binary, error))
             return False

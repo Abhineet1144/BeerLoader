@@ -384,6 +384,7 @@ static u64 __attribute__((ms_abi)) impl_NtResetEvent(u64 handle, s32 *previous)
     if (previous) *previous = event->signaled != 0;
     event->signaled = 0;
     pthread_mutex_unlock(&event->mtx);
+    if (event->traced) beer_event_trace("nt-reset", id, 0);
     return NT_STATUS_SUCCESS;
 }
 
@@ -493,7 +494,10 @@ static u64 __attribute__((ms_abi)) impl_NtResumeThread(u64 thread, u32 *previous
 static u64 __attribute__((ms_abi)) impl_NtTerminateProcess(u64 process, u32 status)
 {
     if (!process) return BEER_STATUS_NOT_IMPLEMENTED;
-    if (process == (u64)-1) fprintf(stderr, "[NTPROC] NtTerminateProcess(self, 0x%x)\n", status);
+    if (process == (u64)-1) {
+        fprintf(stderr, "[NTPROC] NtTerminateProcess(self, 0x%x) on thread %u\n", status, (unsigned)current_windows_thread_id());
+        dbg_dump_guest_callchain("NtTerminateProcess");
+    }
     return impl_TerminateProcess(process, status) ? NT_STATUS_SUCCESS : NT_STATUS_INVALID_HANDLE;
 }
 

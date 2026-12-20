@@ -377,6 +377,36 @@ the lock, and what the holder thread was doing meanwhile (sampled states, and th
   = 36k `readlink`s in 45 s, ~1% of CPU).
 - strace -c needs a quiet machine and wall-clock `-w`; under strace everything is slower, so use counts, not times.
 
+## First-run stutter: is caching the right approach? (2026-12-02, design note, not measured)
+
+Symptom: after the initial load, frame times mostly settle, but the first run through content is very bad (frame-time
+graph all red). Pipeline and shader caches only help the *second* run, so on their own they are an incomplete answer.
+
+What a new pipeline costs the first time:
+1. DXBC/DXIL -> SPIR-V translation on the CPU.
+2. Driver compile in `vkCreate*Pipelines` (usually the largest part).
+3. Anything that waits on 1 and 2.
+
+Caches (translation cache, `VkPipelineCache`, RT pipeline cache) remove 1 and 2 on later runs only.
+
+Options that help the first run:
+- **`VK_EXT_graphics_pipeline_library`** (what vkd3d-proton and DXVK use): compile vertex-input / pre-raster / fragment /
+  output parts separately and fast-link them, then optimise in the background. NVIDIA supports it. Check whether BD12
+  uses it; if not, this is the largest known gap.
+- **Never block the render or game thread on compile.** D3D12 expects a PSO to be ready at creation, and engines such as
+  UE5 create them on worker threads during load, which hides the cost only if translation and compile run in parallel.
+  A global lock or compile on the calling thread turns the same work into a hitch.
+- **Shareable precompiled data**: the SPIR-V translation cache is driver-independent and could be shipped; the driver
+  pipeline cache is per GPU and driver and cannot.
+- **Skip the draw while its pipeline is not ready** (last resort: trades a hitch for a brief visual pop).
+
+Do not assume pipelines are the cause. Other first-run costs that look the same on a frame graph: texture/buffer
+streaming uploads, memory allocation and first-touch page faults, disk reads and decompression, and guest thread
+contention. A correctness bug can also look like a performance one (PBZ: a 1x1 render area made Nanite draw nothing).
+
+Next step: take one first-run scene and split frame time into translation, `vkCreate*Pipelines`, memory/upload work and
+waiting (existing tools: `bd12_gpuprof`, shader-cache stats), then fix the biggest piece. Status: not yet measured.
+
 ## Open items / ideas (in priority order)
 
 1. ~~Pipeline compile in steady state~~ (resolved: loading only; see findings). Loading itself takes ~40 s of compile at 1.5 ms per
@@ -397,3 +427,783 @@ branchy code like the API shims, with no change in intended behaviour. The extra
 `-fno-strict-aliasing` (do not assume pointers of different types never overlap), `-fwrapv` (signed overflow wraps),
 `-fno-delete-null-pointer-checks` (keep null checks), `-fno-omit-frame-pointer` (the unwinder and crash dumper walk frames).
 The risk is code that only worked by accident at -O0 (uninitialised variables, undefined behaviour), which -O2 can expose.
+
+## 2026-12-02 Phantom Blade Zero (UE5, RTX 4070 Ti SUPER, 1440p DLSS Quality)
+
+- User-measured in gameplay: **57 fps RT off, 40 fps RT on**. GPU-bound (97% at 2685 MHz, ~180 W). Online references:
+  RT costs ~20-22% vs raster (Wccftech); the same card does ~67-68 fps base at 1440p Very High **path tracing** DLSS
+  Balanced (Gizbot); ~83 fps estimated at native 1440p Ultra without RT (CheckFPS). So Windows is likely 90+ fps RT off
+  and ~70+ RT on at these settings: Beer is ~35-40% slower overall, and RT costs 30% here instead of ~20%.
+- `BEER_BD12_GPU_PROF=1` in gameplay (RT on): AS builds looked like ~29% of GPU time (~150 BLAS refits/frame, ~48 us each)
+  but that is the profiler's per-operation timestamps serialising builds the driver normally overlaps.
+  `BEER_BD12_AS_FREEZE=1` (no refits at all) gains only ~4% (50 -> 52 fps in the same spot). Other top entries: one
+  indirect compute shader 7f3f3244c4a20b dispatched ~65k times/s (~9%); the rest spread thin. CPU side small.
+- AS build batching added (bd12_raytracing.c, like vkd3d-proton): consecutive builds are recorded as one
+  vkCmdBuildAccelerationStructuresKHR, flushed by any other command-list method (LIST_CUR), list close, CUDA launches and
+  scratch overlap. Batches average ~97 builds (largest 222). No measurable fps change (~50 either way); kept on as it
+  matches vkd3d-proton. `BEER_BD12_AS_BATCH=0` disables.
+- Conclusion: the gap is the general GPU overhead already seen in Onimusha (item 5 above), not RT-specific. Next step
+  (deferred): per-pass GPU time comparison against the same scene under vkd3d-proton (descriptor binding / root push,
+  barriers, translated shader cost).
+- Related fixes this session: shader SPIR-V cache and in-memory VkPipelineCache bounded (PBZ RSS ~10-11 GB -> ~5.6 GB);
+  persistent RT pipeline cache (PBZ RT boot probe needs < 500 ms per RT PSO).
+
+### 2026-12-02 (evening) PBZ: where the GPU time is not
+
+Same spot (bamboo bridge, the game boots straight into it), RT on, measured from `[BD12 PROF]` present counts.
+Per frame at ~50 fps: 52 ExecuteCommandLists, ~222 vkQueueSubmit2 (one per list plus one per Signal, as vkd3d-proton),
+~1050 barriers, ~320 full ALL_COMMANDS barriers, ~277 render passes, ~1850 indirect dispatches of one shader
+(7f3f3244c4a20b), ~150 BLAS refits. GPU 97% busy but only ~155 W (card limit 285 W).
+
+- **Aliasing barriers: not it.** `BEER_BD12_FULL_SITES=1` shows all ~320 full barriers per frame come from one site,
+  the aliasing-barrier case in `cl_barrier` (UE's transient resources). `BEER_BD12_ALIAS_BARRIER=none`: 51 fps vs 51.
+- **Root CBVs as pushed uniform buffers: no gain, left opt-in.** vkd3d-proton (state.c, bindless flags) avoids
+  raw-address root CBVs on NVIDIA ("CBV's really require push descriptors on NVIDIA ... ~15% in some cases"); Beer's
+  root-push path reads every root CBV through its address in the push block. Implemented the same thing:
+  `BEER_BD12_CBV_PUSH=1` enables VK_KHR_push_descriptor + descriptorBufferPushDescriptors, adds a 32-binding
+  push-descriptor set after the descriptor-buffer sets, translates root CBVs as UBOs there (layout hash changes) and
+  pushes changed ones per draw/dispatch (`bd12_db_push_cbvs`). Clean measurement (dynamic resolution off, 400 s run,
+  compiles finished, same spot): 50-51 fps vs 50.4 for the default run right after. Picture not compared in detail.
+  The first two cold runs ended in the game's own TerminateProcess(0xFFFF7001) as world rendering began (cause not
+  found; later runs did not).
+- **Measurement traps found.** (1) With the game's dynamic resolution on, fps follows the game's target, not GPU
+  cost (a 43 fps "baseline" during the evening was that setting). Check `bUseDynamicResolution=False` first.
+  (2) The game does not boot into gameplay by itself; someone has to enter, and the title/loading screen reads as
+  ~60 fps with ~4,500 render passes per window. (3) Anything that changes pipelines (`BEER_BD12_CBV_PUSH`,
+  `BEER_VK_ROBUST`) makes the driver rebuild ~900 slow pipelines (3-19 s for the largest compute shaders), minutes of
+  pop-in, and the next run rebuilds 673 of the same 700 again: runs ended by the scope's RuntimeMaxSec do not leave
+  them in the driver cache. `BEER_VK_ROBUST=0` never left the loading screen in 330 s, so it is unmeasured
+  (vkd3d-proton requires robustBufferAccess2/robustImageAccess2 as well, so parity is expected).
+  (4) `BEER_DLSS_RATIO`, `gq.Ind.ResolutionQualityLevel` and `ResolutionSizeX/Y` do not change PBZ's render size
+  (stays 1708x961); the resolution-scaling test needs the in-game menu.
+- Cache volume is at 98% (translation cache 16 GB).
+- Not yet tried: render resolution scaling (in-game DLSS mode) to split per-pixel cost from fixed per-frame cost, per-list GPU timestamps (the per-operation
+  profiler serialises the GPU), the 1850 small indirect dispatches per frame.
+
+### 2026-12-03 PBZ: the frame is mostly fixed cost (resolution test + per-list GPU timing)
+
+- **Resolution scaling (user, in-game DLSS mode, same spot, RT on):** DLAA 2560x1440 30 fps (33.3 ms), Quality
+  1708x961 50 fps (20.0 ms), Ultra Performance 853x480 63 fps (15.9 ms). Quality -> Ultra Performance removes 75% of
+  the pixels and saves 4 ms; extrapolated to zero pixels ~14.5 ms remains. Windows renders the whole Quality frame
+  in ~14 ms (70+ fps), so the gap is fixed per-frame cost, not per-pixel shader cost.
+- **Not a saturated CPU thread** at Ultra Performance: GameThread 78%, RHIThread 63%, RenderThread 38% of a core.
+  Present waits ~0.45 ms there (3.9 ms at Quality). GPU "96%" at ~150 W in every mode.
+- **New `BEER_BD12_GPU_PROF=lists`** (bd12_gpuprof.c): two timestamps per command list (start without a stage, end
+  after all its work) instead of one per operation, so the GPU is not serialised (fps 63 -> ~60 with it on). Reports
+  the GPU time per kind of list and how long no list was in flight. At Ultra Performance, per frame (~12.9 ms of GPU
+  clock, 119 frames per report): something in flight 87-88%, **nothing in flight ~12%** (~55 gaps per frame, ~29 us
+  each, plus ~0.4 ms in gaps over 0.2 ms). List times (overlapping, they add up to 17.4 ms per frame): AS build list
+  2.0 ms, the three lists of the ~1850 small indirect dispatches (7f3f3244c4a20b) 1.9 ms, compute list a276462fd3fb3d
+  1.8 ms, ~107 lists per frame with only copies/clears/barriers 1.35 ms, DLSS 1.2 ms, largest draw lists 0.8-0.9 ms
+  each. No single dominant list.
+- **CPU side of the same frames** (`[BD12 PROF]`, per frame at 63 fps): descriptor copies ~3.3 ms (~3,150 calls,
+  ~1.05 us each), vkQueueSubmit2 ~1.8 ms (~225), ExecuteCommandLists ~1.0 ms. With RT on every copy into a
+  shader-visible heap also updates the heap mirror descriptor set (`bd12_heap_copied` -> `bd12_mirror_write` ->
+  vkUpdateDescriptorSets plus liveness checks), which only the RT pipelines read. The ~12% of GPU time with nothing
+  in flight says parts of the frame are fed by the RHI thread slower than the GPU consumes them.
+- Leads, in order: (1) measure how much of the descriptor-copy time is the mirror (`BEER_PROF_SAMPLE`), then either
+  flush dirty mirror ranges once per DispatchRays or move RT pipelines to the descriptor buffers and drop the mirror;
+  (2) per-submit cost (~8 us x 225); (3) the 1850-dispatch lists and the AS list.
+- The game's own TerminateProcess(0xFFFF7001) during loading/entry also happened on the default path (1 of ~10 default
+  runs tonight), so it is not specific to `BEER_BD12_CBV_PUSH`. Cause unknown.
+- **Heap mirror made lazy (bd12_mirror.c), opt-in `BEER_BD12_MIRROR_LAZY=1` (off by default since 2026-12-07).** Measured
+  split first (`mirror-write=` in `[BD12 PROF]`): of 468 ms descriptor-copy time per 2 s window, 312 ms was
+  `bd12_mirror_write` (~617k single-slot writes, each under two locks with its own vkUpdateDescriptorSets). Now a
+  write only marks its slot in a bitmap and `bd12_mirror_prepare` (every draw/dispatch that binds the mirror: DXR
+  dispatches, per-draw bindless pipelines) writes the marked slots in runs. Result at the same spot, Ultra
+  Performance: descriptor-copy 468 -> 193 ms, mirror 312 -> 111 ms (130 flushes, ~240k slots) per window, i.e.
+  ~1.35 ms less RHI-thread time per frame; picture correct (screenshot). **fps unchanged (62 vs 61-63)**; the
+  present wait grew by about the same amount, so the frame is GPU-limited and the ~12% "nothing in flight" is not
+  the CPU feeding too slowly. The fixed ~14.5 ms is GPU work.
+- Always-on diagnostic for the intermittent self-exit: a TerminateProcess(self, nonzero) now prints `[SELF-EXIT]`
+  (deciding thread, seconds since start, a 64-deep chain, and for every thread its state, CPU ticks, blocking
+  syscall and pc).
+
+### 2026-12-06 PBZ: two leads ruled out (indirect count, UAV coherence scope)
+
+- **ExecuteIndirect dispatch with a count buffer: not used by PBZ.** `cl_execute_indirect` ignores the count buffer for
+  dispatch signatures (loops `max_count`), which looked like a source of the ~1850 indirect dispatches per frame.
+  `BEER_BD12_INDIRECT_LOG=1` (now also covering dispatch signatures) and the `[BD12 DROP]` counter showed zero
+  count-buffer ExecuteIndirect calls in gameplay: those dispatches are the game's own single indirect dispatches.
+- **dxil-spirv coherence-scope patch: no cost.** Beer's patch in `third_party/dxil-spirv/dxil_converter.cpp` makes
+  coherence inferred from group barriers device-scope (upstream: workgroup), which on NVIDIA could bypass L1.
+  New opt-in `BEER_DXIL_UAV_SCOPE=workgroup` restores upstream (part of the translation-cache key). Same standing
+  spot, RT on, no compiles running: workgroup 57.1 fps, default 59.0 fps (noise). Driver statistics for the two hot
+  compute shaders are identical in both modes. Almost no pipelines recompiled with the switch, so few PBZ shaders
+  are affected at all.
+- **New diagnostic `BEER_BD12_PIPE_STATS=all|<hash>,...`** (bd12_cmd.c, VK_KHR_pipeline_executable_properties):
+  `[PIPESTATS]` lines with the NVIDIA register count, binary size and shared memory per pipeline. Hashes match on their
+  low 56 bits, as `BEER_BD12_GPU_PROF` prints them. Only listed pipelines get the capture flag (it changes their
+  driver-cache key). PBZ: 7f3f3244c4a20b (the ~1850-dispatch shader) 128 registers, 9984 B shared memory;
+  a276462fd3fb3d 72 registers, 3072 B shared memory.
+- **Measurement trap:** running `./loader` directly skips the manager's `shader_cache_dir` (`BEER_CACHE_DIR`), so a run
+  uses an empty `~/.cache/beer` and recompiles everything (pop-in, wrong picture for minutes). Pass
+  `BEER_CACHE_DIR=<manager shader_cache_dir>` for measurements.
+- Beer's DXIL path is dxil-spirv itself (the vkd3d-proton translator), so the core translation is shared. What remains
+  to compare is the binding model and the options passed. Next: a vkd3d-proton (Proton) run at the same spot for a
+  Linux ground truth.
+
+### 2026-12-06 PBZ: submission batching (+6.6%)
+
+- **Submit mix** (new `queue-ops(...)` counter in `[BD12 PROF]`), per frame: 52 ExecuteCommandLists, each followed
+  directly by a Signal; 102 Signals in total; 71 Waits. Each operation was its own vkQueueSubmit2: ~225 per frame.
+  PBZ uses 3 Vulkan queues (direct 0, async compute 1, copy 2), so the Waits are real cross-queue syncs.
+  `BEER_BD12_GPU_PROF=lists`: nothing in flight on any queue for 14-15% of GPU time (~2.1 ms per frame, ~65 gaps).
+- **Submission batching** (bd12_com.c `queue_batch_*`): a Wait is kept for the next Execute on its queue, an
+  Execute for the next operation on its queue, and Wait + Execute + Signal go out as one submission. A Signal is
+  never kept (it sends what is pending at once), so fences become visible exactly as before; kept lists can only be
+  awaited through a later Signal. Present, tile mappings (sparse binds) and queue destruction send pending work first.
+- **Result** (same standing spot, RT on, both runs with `GPU_PROF=lists`, so ~5% below unprofiled fps): submits
+  24.5k -> 11.6k per 2 s window (~225 -> ~100 per frame), ExecuteCommandLists CPU time 180 -> 33 ms per window,
+  GPU in flight 86% -> 90%, **54.5 -> 58.1 fps (+6.6%)**. No visual problems or hangs in ~3 minutes of play.
+- **Default on** (2026-12-06); `BEER_BD12_SUBMIT_BATCH=0` restores one submission per operation. Watch RE8/RE9/Onimusha
+  (multi-queue, sparse binds) for ordering problems.
+- Remaining idle ~10%: still ~7,100 gaps per window, so most handoffs remain; the leftover cost is the cross-queue
+  semaphore latency itself.
+
+## 2026-12-07 RE8 in-game: where the 150 vs 180 fps gap is not
+
+Same in-game spot each run (user), RTX 4070 Ti SUPER, image quality 1.0. Baseline 149.2 fps (median of 40 reports).
+- **Not idle time or CPU:** `BEER_BD12_GPU_PROF=lists`: GPU in flight 97%, ~2.7% gaps; Beer's submit CPU time ~27 ms/s.
+  Per frame: main draw list ~5.1 ms, second draw list ~0.8 ms, AS builds + their compute ~0.55 ms.
+- **Resolution (user):** image quality 0.5 gives 230 fps, GPU still 100%: ~2.3 ms of the 6.67 ms frame scales with
+  pixels, ~3.6 ms (if 0.5 is per axis) is fixed GPU work. No Windows number at 0.5 to split the gap.
+- **Per shader (`BEER_BD12_GPU_PROF=1`):** cost spread over hundreds of operations, nothing dominant: top compute passes
+  0.18-0.32 ms each, ~156 tiny dispatches per frame of each of two shaders (~3 us), five full-screen copies (game's own).
+- **Translator is not the difference:** the six top compute shaders through BSC (`BEER_BSC_ONLY`) run within 1% of
+  dxil-spirv (one +7%). Decompiled code is clean.
+- **NaN-aware min/max/clamp:** `BEER_SPV_FMINMAX=1` (new diagnostic, bd12_translate.c) rewrote ~278k NMin/NMax/NClamp
+  to FMin/FMax/FClamp: 145.9 fps, no gain.
+- **Barriers (~124 per frame, no full drains):** `BEER_BD12_BARRIER_TEST` (new diagnostic, bd12_device.c / bd12_com_list.c):
+  1 = drop memory and buffer barriers: GPU hang (Xid 109) while loading the level (they carry real dependencies);
+  3 = drop UAV barriers only (~10 per frame): 142.4 fps, no gain; 4 = image transitions do not wait: 148.5, no gain.
+  Barriers are not the gap.
+- Left: the binding model (descriptor-buffer lookups for every texture/buffer/constant access vs NVIDIA's native
+  D3D12 binding), and per-operation GPU cost of draws/dispatches.
+- **Reference: Proton (vkd3d-proton) 165 fps at the same spot** (user), and it loads much faster. So ~10% of the gap is
+  Beer-specific. vkd3d-proton's SPIR-V for the same shaders was dumped (`VKD3D_SHADER_DUMP_PATH`, cache off;
+  /mnt/hdd2/beer-trace/vkd3d-dump; its .dxil files match Beer's FNV-1a hashes) and diffed against Beer's:
+  - vkd3d-proton translates min precision as native 16-bit: `BEER_DXIL_MIN16_NATIVE=1` (new, opt-in, part of the
+    cache key) does the same: 148.0 fps, no gain (Ada runs fp16 at the fp32 rate).
+  - vkd3d-proton uses VK_NV_raw_access_chains. Beer's `BEER_VK_RAW_ACCESS_CHAINS=1` rendered garbage and hung: dxil-spirv's
+    raw chains do not add the SSBO offset-buffer remainder, and Beer aligned SSBO descriptor bases down to 16. With raw
+    chains on (NVIDIA) Beer now aligns them to 4 (exact view starts, as vkd3d-proton effectively does): picture correct,
+    148.1 fps, no gain. Still opt-in.
+  - Root CBVs: vkd3d-proton reads them as uniform buffers; Beer's `BEER_BD12_CBV_PUSH=1` (same model) gave no gain earlier.
+  So the shader code is not where Beer and vkd3d-proton differ in speed. Next: pipeline/command-level differences, and
+  load time.
+- **All three vkd3d-like switches together** (raw chains + native min16 + CBV push): 145.3 fps, no gain.
+- **GPU work per kind** (`BEER_BD12_GPU_PROF=1` now prints a `by kind` total line): per frame ~650 dispatches (~4.7 ms),
+  ~1,060 draws (~3.1 ms), 5 game image copies (~0.48 ms), AS builds ~0.18 ms, clears/buffer copies negligible. Every top
+  operation is a game shader; no Beer-internal GPU work of note.
+- **Next (resume here):** count what Beer records around each dispatch/draw (pipeline binds, descriptor-buffer offset
+  sets, push-constant updates, dynamic-rendering breaks) against vkd3d-proton's pattern; opt-in test without
+  VK_PIPELINE_CREATE_DISPATCH_BASE_BIT on compute pipelines (bd12_cmd.c, never needed on the descriptor-buffer path);
+  load time (Proton loads RE8 much faster).
+
+## 2026-12-07 PBZ: redundant compute binds (no gain) and the 0xFFFF7001 exit explained
+
+- **One-frame command trace** (`BEER_BD12_TRACE_FILE`, now also logging every ResourceBarrier call with its
+  contents): per frame ~2,730 ExecuteIndirect calls (2,350 dispatch, all `max=1`, no count buffer), 1,841 of them
+  shader 7f3f3244c4a20b in long runs inside the same lists, **no barriers between them**; ~460 ResourceBarrier calls,
+  mostly aliasing batches and transitions. So Beer adds no synchronisation around those dispatches.
+- Beer re-bound the compute pipeline before every descriptor-buffer dispatch. Now skipped when the same pipeline is
+  bound (`list->bound_compute`, reset by any internal dispatch, CUDA launch, new command buffer or non-descriptor-
+  buffer bind). Opt-in: `BEER_BD12_SKIP_REBIND_CS=1`. Interleaved at the bridge (render 1263x710, RT on):
+  old 58.5 / 58.3 fps, new 59.0 fps: **no measurable gain**. Left opt-in.
+- **Pipeline compiles are not a cache bug.** Every run builds ~3,000 pipelines (~250 s of compile time across threads),
+  but no slow pipeline repeated across today's six runs: each run meets new variants, the driver cache keeps them
+  (its index is written even when RuntimeMaxSec ends the run).
+- **The intermittent exit 0xFFFF7001 is the game's crash reporter.** Disassembly of the caller (PBZ.exe 0x1491f97f1)
+  and its strings: crashpad's `UnhandledExceptionHandler` signals the crash server, waits 60 s, then
+  "crash server did not respond, self-terminating" with 0xFFFF7001. The dump shows the decision on **RHIThread**:
+  an exception nobody handled on the RHI thread, about a minute before the exit, around the first frames of world
+  rendering. Beer did not log it: exceptions handed to the top-level filter were silent unless
+  `BEER_EXCEPTION_DIAGNOSTICS`. Now always logged (`[UNHANDLED]`: code, address as module+offset, parameters,
+  thread, registers, a 64-deep chain from the faulting stack), at most 8 per run. Next occurrence gives the fault.
+- **Image creation for compression, opt-in `BEER_BD12_IMAGE_FORMATS=1`** (bd12_image.c): every Beer image was
+  MUTABLE_FORMAT with no format list, depth included (depth views always use the image's own format, so the flag
+  is useless there). The switch drops it for depth/stencil and gives colour images a VkImageFormatListCreateInfo
+  of their DXGI family (vkd3d-proton does the equivalent); views outside the list are logged (none in PBZ). No
+  pipeline changes, so no recompiles. Bridge, render 1263x710, RT on: on 57 / 57.4 / 59.5 fps, default 56 (and 58-59
+  in today's earlier default runs): **within noise, at most a few percent**. Picture correct. Left opt-in.
+- **Clocks and link are not it:** during gameplay 2700 MHz core, 10501 MHz memory (the card's maximum), PCIe Gen4 x16.
+  Still ~151 W at 96-97% "utilisation" (card limit 285 W): the GPU is occupied but its units are mostly waiting.
+
+## 2026-12-08 RE8: power draw matches Proton; depth-bounds test added (no gain)
+
+- **Power at the in-game spot:** Proton (165 fps) ~246 W, 99% busy, memory controller 44%; Beer ~250 W, 99%, 45%. So RE8
+  under Beer is not stalled (unlike PBZ at ~151 W): the GPU is fully loaded and does ~10% more work per frame than under
+  Proton.
+- **Capability answers compared with vkd3d-proton** for what RE8 queries (OPTIONS, 1, 2, 3, 4, 5, 6): Beer said no where
+  vkd3d-proton says yes for DepthBoundsTestSupported, ROVsSupported, ConservativeRasterizationTier,
+  VPAndRTArrayIndexFromAnyShader..., ViewInstancingTier, WriteBufferImmediate. VRS is answered tier 2.
+- **Depth-bounds test implemented, opt-in `BEER_BD12_DEPTH_BOUNDS=1`** (bd12_pso.c DEPTH_STENCIL1 flag, bd12_graphics.c
+  pipeline state + dynamic bounds, List1::OMSetDepthBounds was a no-op, OPTIONS2 answer). RE8 uses it as soon as it is
+  offered (`[BD12] pipeline with the depth-bounds test created`, `OMSetDepthBounds in use`). Picture correct (user).
+  Same spot, both runs with `BEER_BD12_PROF=1`: on ~140 fps (user moved during parts of it), off 142 fps: **no gain**.
+  49 render passes and ~125 barriers per frame either way.
+- DEPTH_STENCIL2 / RASTERIZER1 / RASTERIZER2 pipeline subobjects (types 26-28) are still stepped over unread.
+- Next: per-frame draw / dispatch / render-pass counts under Proton at the same spot against Beer's (~1,060 draws,
+  ~650 dispatches, 49 passes), to tell "different frame" from "same frame, dearer operations".
+
+## 2026-12-09 RE8: same frame under Beer and Proton (vkcount layer); bounds checks cost little
+
+- **New tool: `vkcount` Vulkan layer** (/mnt/hdd2/beer-tools/vkcount, installed as
+  ~/.local/share/vulkan/explicit_layer.d/VkLayer_BEER_vkcount.json + ~/.local/lib/libvkcount.so). Counts recorded
+  commands per presented frame, identically under Beer and Proton. Enable with
+  `VK_INSTANCE_LAYERS=VK_LAYER_BEER_vkcount` (Steam launch option: `VK_INSTANCE_LAYERS=VK_LAYER_BEER_vkcount %command%`);
+  output `$BEER_VKCOUNT_OUT` or `~/.cache/vkcount-<pid>.log`, one line of per-frame averages every 2 s.
+- **In-game medians, Beer / Proton** (layer on; fps 147 / 157): draws 193+869 indirect / 198+912; indices 122k / 148k;
+  dispatches 652 / 683; dispatch groups 660k / 874k; render passes 49.6 / 47.6; pass pixels 167M / 164M; image copies
+  34.8M / 35.5M pixels; barrier calls 135 / 96 (image barriers 236 / 235); compute pipeline binds 657 / 90; image
+  clears outside passes 3 / 0; push descriptors 0 / 577; push constants 1,719 / 2,583; submits 7 / 7.
+  The game draws the same frame under both (Proton's slightly heavier, possibly a different standing position), so the
+  gap is cost per operation, not a different path chosen from Beer's capability answers.
+- **The spot is not reproduced exactly between runs:** dispatches per frame were 652 (baseline run), 739
+  (`BEER_VK_ROBUST=0` run), 683 (Proton). Small fps deltas between runs are within that. The dispatch count works as a
+  fingerprint of the spot; compare runs only when it matches.
+- **`BEER_VK_ROBUST=0` on RE8** (first time it loaded and ran): 150.7 fps steady at 739 dispatches vs 147.3 at 652:
+  **+2% at most**, picture not checked in detail. vkd3d-proton requires the same robustness features, so this is not a
+  Beer-vs-Proton difference either.
+- Untested on RE8: `BEER_BD12_SKIP_REBIND_CS=1` (657 vs 90 compute binds), the two extra render passes and three
+  out-of-pass image clears per frame.
+- **Repeatable view (load the save, controls untouched): 651 dispatches per frame in both runs.** Baseline 148.0 fps;
+  `BEER_BD12_SKIP_REBIND_CS=1` (compute binds 657 -> 77 per frame) 145.6-148 fps: **no gain**. Both runs show
+  stretches at ~140 fps with the same counts (cause not looked at).
+- `BEER_BD12_IMAGE_FORMATS=1` on RE8, same view (651 dispatches): 147.6 fps vs 148.0 baseline: **no gain**, no views
+  outside the format lists.
+- Still open for RE8: a Proton number at this exact view (save loaded, controls untouched) to size Beer's own share of
+  the gap; the two extra render passes and three out-of-pass image clears per frame.
+- **Proton from the same save, controls untouched** (~/.cache/vkcount-201262.log): the view matches Beer's (draws
+  192 / 192, indices 124k / 122k, indirect draws 881 / 869), yet Proton records 668 dispatches and 874k dispatch
+  groups against Beer's 652 and 660k. So the extra ~214k groups are vkd3d-proton's own work (likely its compute-shader
+  clears: Beer does 3 vkCmdClear*Image per frame, Proton none), not the game's. Only two clean fps samples (161.8,
+  158.8; the game sat at 1 fps for most of the run, probably unfocused), so Proton is roughly 160 here against
+  Beer's 148 with the layer loaded: Beer's own share is about 7%.
+- Next: extend vkcount to put GPU timestamps around each render pass and each run of dispatches, so the same tool
+  gives per-pass GPU time under Beer and Proton and the pass where Beer loses its ~0.5 ms shows directly.
+
+## 2026-12-09 Presentation path: XWayland vs native Wayland (test cube, not a game)
+
+- Setup: GNOME Shell 50.1 (Wayland session), NVIDIA 610.57.04, 2560x1440 @ 180 Hz. Beer presents through an X11
+  surface on XWayland (`[VULKAN] XWayland swapchain presenter`), present mode IMMEDIATE, plus one vkCmdBlitImage per
+  frame into the swapchain image; the log also shows `swapchain suboptimal at present: kept`.
+- vkcube windowed 2560x1440, vkcount layer for fps: XWayland IMMEDIATE ~5,300 fps (0.19 ms per frame; Xwayland
+  process 20-25% GPU, gnome-shell 6-15% in nvidia-smi pmon); native Wayland MAILBOX ~16,500 fps (0.06 ms per frame,
+  Xwayland idle). Native Wayland offers no IMMEDIATE here and XWayland no MAILBOX, so the modes differ: mailbox drops
+  frames before the compositor, so the ~0.13 ms per frame difference is an upper bound for the XWayland cost.
+- At RE8's 148 fps (6.76 ms) that bound is ~2%. Not measured in a game: a fullscreen window may already take
+  Xwayland's flip path (no copy). Next game run: record `nvidia-smi pmon` for Xwayland / gnome-shell during gameplay.
+
+## 2026-12-09 (evening) RE8: what a tiny dispatch really costs; profiler `runs` mode; corrected ranking
+
+- **`BEER_BD12_SKIP_CS` on the five tiny buffer shaders (fe8bf9b48baee646, e052cfdfb90ad7d0, 283d10379a895ac9,
+  1f7fec65c691b6ea, e6841736885adb0e) hangs the GPU while loading** (Xid 109, CTX SWITCH TIMEOUT, then a SIGSEGV in the
+  driver from record_zero_fill). Later shaders loop on what they write. Do not drop them to size their cost.
+- **Standalone benchmark `/mnt/hdd2/beer-tools/dispbench`** (2,000 dispatches of a 256-thread bindless buffer copy in
+  one command buffer, GPU timestamps around the batch): 100 ns per dispatch; the same with a pipeline rebind, 16- or
+  128-byte push constants, or alternating two pipelines before each; **893 ns with a buffer barrier between
+  dispatches**. So Beer's per-dispatch setup is free on the GPU, RE8's ~550 tiny dispatches cost ~0.06 ms per frame,
+  and the per-operation profiler (`BEER_BD12_GPU_PROF=1`) overstates every small operation by ~2 us.
+- **New `BEER_BD12_GPU_PROF=runs`** (bd12_gpuprof.c): one timestamp per run (all consecutive draws of a render pass,
+  tagged with the first draw's pipeline; consecutive dispatches of one shader; everything else alone). RE8 at the
+  repeatable view runs at ~140 fps with it (148 unprofiled, 124 with per-operation timestamps).
+- **RE8 ranking in runs mode, per frame (7.05 ms measured):** 5 image copies 0.47 ms; compute 38eae42a3b43f2 0.45;
+  draw run 9b2bb254078eda (185 draws) 0.44; full-screen draw 6e5ebc4c038a3a 0.43; draw run 955f7cb96fb5ed (115) 0.33;
+  draw run 3519c8d0963dfc (260) 0.28; compute 1ee10add7210bb 0.26; compute 8efdc04ad574b4 0.24; draw run
+  ab6bf739d8659c (201) 0.22; then ~30 entries of 0.05-0.19 ms. The five tiny shaders together: ~0.3 ms (still one
+  timestamp each where they alternate). Nothing above 7% of the frame.
+- **Presentation:** during RE8 gameplay Xwayland shows no GPU use in `nvidia-smi pmon` (fullscreen flip path, no
+  copy); gnome-shell 7-8% in 5 of 20 samples, none in the rest.
+- **RE8 settings note:** Image Quality is 1.3 (user: same on Windows), so in-game targets are 3328x1871 at a
+  2560x1440 output.
+- **RE8's per-frame image copies** (`BEER_BD12_COPY_SUMMARY=1`, new: prints each distinct copy at first and 1000th
+  use): one colour copy (B10G11R11, 3328x1871) and two CopyResource of the D32_S8 depth-stencil buffer (3328x1871) to
+  two different destinations. cl_copy_resource issued each depth-stencil copy as two vkCmdCopyImage, one per plane.
+- **Fix, opt-in `BEER_BD12_DS_COPY_MERGE=1`** (bd12_com_list.c cl_copy_resource, bd12_image.c
+  bd12_cmd_copy_image_depth_stencil): depth and stencil of each mip/layer in one vkCmdCopyImage (aspect DEPTH|STENCIL)
+  when source and destination have the same format and sample count. Same view, `GPU_PROF=runs`: copies 5 -> 3 per
+  frame, copy time 0.47 -> 0.23 ms per frame, **140 -> 147 fps with the profiler on (+0.24 ms per frame)**.
+  Unprofiled fps and a picture check are pending. CopyTextureRegion is unchanged (the game names one plane there).
+- **Constant-buffer loads inside loops: not a lead for RE8.** New harness `/mnt/hdd2/beer-tools/dispbench/shbench`
+  (one 3328x1871 compute dispatch of a test shader, GPU timestamps; `loop.comp` variants). 18 BDA constant-buffer
+  row loads inside an 8-iteration loop: 0.71 ms; hoisted in front of the loop: 0.76 ms (slightly worse). Only when
+  the loop also stores to a buffer does the driver stop hoisting by itself (1.16 ms in-loop vs 0.80 ms hoisted).
+  RE8's 0638eae42a3b43f2 (18 row loads in its loop) and d91ee10add7210bb have no buffer/image stores inside their
+  loops (only Function variables), so hoisting in the translator would not help them. robustBufferAccess made no
+  difference to any variant. Worth remembering for shaders that write UAV buffers inside loops.
+- The `/mnt/hdd2/beer-trace/re8sh2` corpus SPIR-V is dxil-spirv output (generator 30017); BSC's generator word is
+  0x42455200.
+- **BSC vs dxil-spirv per shader, in-game** (`GPU_PROF=runs`, same view, both with DS copy merge): non-draw GPU time
+  3.42 vs 3.44 ms per frame, draws 2.45 vs 2.61, 294 vs 289 presents per 2 s. The big compute shaders are equal
+  (38eae42a3b43f2 0.40 -> 0.38/0.33, 1ee10add7210bb 0.265 -> 0.264, 8efdc04ad574b4 0.222 -> 0.223). Three looked
+  slower under BSC (8c016113a0bdcd +0.09, 2f4477f960d31c +0.07, 7cad8aebb74bbf +0.03) and 7fa10182e0ba76 faster
+  (-0.04). Graphics pipeline hashes differ between translators, so draws only pair up by rank.
+- **BSC now decorates write-only storage images NonReadable** (bsc_emit.c heap_mark / scan_image_reads /
+  decorate_image_access; `BEER_BSC_UAV_ACCESS=0` turns it off; in the cache key). dxil-spirv does this per resource;
+  BSC per shared variable (one reader keeps it readable). Corpus: 6010/6010 valid; no decorated image is read (checked
+  on 3000 shaders). In-game it moved the three shaders very little (0.251 -> 0.231, 0.166 -> 0.161, 0.086 -> 0.073).
+- **Offline check of a real shader: `/mnt/hdd2/beer-tools/dispbench/re8bench`** (mutable-descriptor set, push words as
+  RE8's 2a8c016113a0bdcd expects, 3328x1871): dxil-spirv output 0.049-0.052 ms, BSC output 0.050-0.052 ms.
+  Identical, although the SPIR-V differs (signed vs unsigned coordinates, 16-bit vs masked 32-bit Morton math,
+  phi vs Function variable, NonPrivateTexel). So the in-game per-shader differences of this size are attribution
+  shifts between neighbouring work in the profiler, not codegen. Conclusion so far: on NVIDIA, SPIR-V-level
+  differences of this kind are levelled by the driver's compiler; no translator-side time found on RE8 yet.
+- **DS copy merge, unprofiled, back to back, warm caches, same view (651 dispatches):** off 143.1-144.7 fps, on
+  147.0-148.9 fps (about +2.6%, ~0.18 ms per frame; the profiler showed the copy time go 0.47 -> 0.23 ms).
+  Open point: the morning baseline for this view was 148.0 without the merge, and a run with the merge right after a
+  rebuild (cold shader cache) gave 144.5. So either the baseline drifts ~4 fps between sessions or tonight's build
+  lost ~4 fps elsewhere that the merge wins back. Next session: re-run off/on twice each, alternating, and if off
+  stays at 144, bisect tonight's changes (gpuprof run mark in the render-pass path, copy summary block, depth bounds).
+  Do not measure in the first run after a rebuild: the cache key includes the loader binary.
+- **DS copy merge play test (RE8, user moving around, 2026-12-09 night):** nothing broken. Still opt-in until it has
+  been seen in other games (Pragmata, PBZ, RE9).
+
+## 2026-12-09 (night) PBZ reference numbers from the user
+
+- Windows, same card, settings similar to the Beer runs: **about 70+ fps with ray tracing, 50+ fps with path tracing**
+  (user's recollection, not a logged measurement). Beer: ~58 fps RT on at the standing spot (2026-12-06).
+- Proton cannot be used as a reference for PBZ on this machine: it fails at start with a "Visual C++ not found or
+  needs updating" error.
+- **PBZ path tracing (user, 2026-12-10, from memory):** path tracing also hung at some point. Separate issue, not
+  looked at yet; check before any path-tracing measurement.
+
+## 2026-12-10 Windows reference screenshots (from the user)
+
+Folder: `/mnt/FE5007855007443D/Users/MSI/Videos/NVIDIA/<game>/`, 2560x1440, overlay in the top-left corner
+(D3D12 row: current fps, a low figure, and a third fps figure that reads like an average). GPU 98-99% busy in all of them.
+
+| Game | Scene | fps now | third figure | GPU power | VRAM |
+|---|---|---|---|---|---|
+| RE8 Village | opening house, living room | 182 | 182 | 272 W | 6588 MB |
+| RE4 | night forest path at the start | 103 | 108 | 270 W | 8281 MB |
+| Pragmata | Level 4 hub room | 63 | 180 (not this scene) | 258 W | 10121 MB |
+| Phantom Blade Zero, shot 22.25.01 | bamboo path | 60 | 57 | 216 W | 7512 MB |
+| Phantom Blade Zero, shot 22.25.26 | bamboo path, a few steps on | 58 | 57 | 217 W | 7628 MB |
+
+- PBZ (user, 2026-12-10): the 60 fps shot (22.25.01) is ray tracing and the 58 fps one (22.25.26) is path tracing. The user changed PBZ's
+  settings to how they would play, which took Windows from ~70 to ~60; Beer has not been run with those settings yet
+  and is expected to drop too.
+- PBZ draws ~216 W at 98% busy where the RE games draw ~270 W.
+- RE8: same scene and settings as Beer's 651-dispatch view (user confirmed). Windows 182 vs Beer 148 fps:
+  5.49 vs 6.76 ms, so 1.27 ms per frame (19%) to find.
+
+## 2026-12-10 (late) PBZ at the Windows spot: 29.5 fps vs 60
+
+- Beer, bamboo path, the user's new settings, RT on, vkcount only (pbz-win-spot4): **29.5 fps average over 414 s**
+  (27-31), GPU 90-91% busy at 144 W, RHIThread ~90% of a core. Windows screenshot at the same spot: 60 fps, 98%, 216 W.
+  Per frame: ~1,000 draws, ~600 dispatches + **2,500 indirect dispatches**, 3,097 compute pipeline binds, 4,528 push
+  constant calls, 1,178 barrier calls, 227 AS builds in 2 calls, 3 trace-rays, 101 submits.
+- `GameUserSettings.ini` is the same on both sides apart from benchmark results and driver version
+  (Windows 621.24, here 610.57). The game's own GPU benchmark result stored in it: Windows 871.7, Beer 885.5.
+  DLSS ray reconstruction renders 1485x836 -> 2560x1440 here (log line `[NGX] CreateFeature 13`).
+- `BEER_BD12_GPU_PROF=runs` at the spot (pbz-spot-prof.log, 26 fps with it on), per frame of ~39.4 ms measured:
+  indirect dispatches 17.1 ms (7f3f3244c4a20b alone: 1,847 dispatches, 5.5 ms), dispatches 5.7 ms, AS builds 6.1 ms
+  (218 BLAS, 4.5 ms; TLAS 0.7 ms), DLSS (cuda) 3.5 ms, draws 4.2 ms, buffer copies 1.5 ms, clears 1.1 ms.
+- Open: this is below Beer's own earlier figures (2026-12-03: 50 fps at DLSS Quality, 30 at DLAA; 2026-12-06: 58 fps).
+  Either the new settings cost Beer far more than Windows, or the current build regressed. Also not known: whether
+  frame generation is on in the Windows figure (60 is exactly twice 30; the game calls Streamline's frame-generation
+  setup here every frame and it fails).
+- Memory: the first two launches after the loader rebuild peaked at 10.3 GB (+2 GB swap) while shaders compiled.
+- **Tests at the spot the same night** (user confirmed the drop from the old settings is expected: dynamic resolution
+  off, resolution scale 85% -> 100%, everything ultra; so 60 vs 29.5 is the gap to close):
+  - `BEER_BD12_MQ_LANES=0,0` (all three D3D12 queue types on Vulkan queue 0): 31.6 fps while standing (30.9 average
+    over 96 s). No change, so the cross-queue handoffs are not the cost, and the three queues give no overlap today.
+  - `BEER_BD12_GPU_PROF=lists` (pbz-lists.log, ~30 fps with it), per frame of ~35 ms summed list time: the 7 lists
+    with the 1,847 indirect dispatches of b67f3f3244c4a20b ("MainCS") 5.1 ms; ~110 lists with only copies/clears/
+    barriers 3.7 ms; DLSS ray reconstruction 3.5 ms; MicropolyRasterize (c0a276462fd3fb3d, 2 lists) 3.2 ms; AS lists
+    2.1 ms; TraceFromProbesCS (127697a222a8e135) 1.8 ms; 62a8f8378fc56bbd 1.8 ms; draw list 1b649656986bfd 1.75 ms.
+    The list times add up to about the frame time, so little runs in parallel.
+  - `BEER_BD12_IND_ARGS=1` + SIGUSR1 (pbz-indargs.log): of 640 sampled indirect dispatch arguments, **524 are
+    0,1,1 (empty)** and 46 are 1,1,1. Most of the 2,500 indirect dispatches per frame do nothing.
+  - `BEER_BD12_SKIP_CS=b67f3f3244c4a20b`: **32.9 fps** (63 s) against 29.5-30.9, i.e. 2-3 ms per frame for dispatches
+    that are mostly empty. Picture not checked.
+  - `/mnt/hdd2/beer-tools/dispbench/dispbench_ind` (new: indirect cases): 1,850 indirect dispatches cost 190-250 ns
+    each on the GPU, also with zero groups, also with a pipeline rebind and 128-byte push constants before each. So
+    the 1.1-1.6 us each costs in the game is not the indirect dispatch as such; the benchmark differs from the game in
+    using descriptor sets (game: descriptor buffers) and a trivial shader (game: 128 registers, 9984 B shared memory).
+  - Present: each Present waits for the previous frame's blit fence (vulkan_presenter.c); the 21 ms per frame spent
+    there is the GPU finishing the previous frame, so the frame is GPU-limited, not RHI-thread-limited.
+- Next: put the real shader and Beer's descriptor-buffer binding into dispbench_ind to find what makes an empty
+  dispatch cost over 1 us here; then the ~110 small lists per frame.
+
+## 2026-12-11 Dynamically indexed samplers cost ~2.4 us per dispatch on NVIDIA (found offline)
+
+- **Reproduction** (`/mnt/hdd2/beer-tools/dispbench/hotbench <dispatches> <groups> <shader.spv>`, Beer's set layout:
+  set 0 mutable heap, 1 sampler array, 3 offsets, 4 SSBO heap, 5 a sampler table as 32 single bindings): PBZ's
+  b67f3f3244c4a20b costs **2.1-2.3 us of GPU time per dispatch even with zero groups**, direct or indirect, with or
+  without rebinding or push constants; a trivial shader in the same layout costs 0.13-0.27 us.
+- **Cause, from a scan of 150 random PBZ compute shaders** (two groups: ~0.1 us and 2-3 us; 103 slow, 47 fast): every
+  slow one samples through the sampler heap. Minimal shaders (`samp*.comp`, 1,850 dispatches of 1 group):
+
+  | Sampler binding | ns per dispatch |
+  |---|---|
+  | `sampler smp[]`, index from a push constant (what dxil-spirv and BSC emit for a sampler table) | 2,116-2,850 |
+  | the same with `nonuniformEXT`, or a sized array `smp[16]` | 2,810-2,880 |
+  | combined image sampler array, dynamic index | 2,809 |
+  | `sampler smp[]` with a constant index | 230 |
+  | one `sampler` binding | 241-313 |
+  | immutable sampler | 475 |
+  | no sampler (texelFetch) | 134-278 |
+
+  The cost is fixed per dispatch (same at 0, 1 and 16 groups), so it is a per-launch cost of a shader whose sampler
+  index is not known at compile time. vkd3d-proton binds the sampler heap the same way.
+- **In PBZ**: the profile's 1.1-1.6 us per (mostly empty) dispatch of b67f3f3244c4a20b is this; ~70% of sampled
+  compute shaders have it, at ~3,100 dispatches per frame. Draws not measured yet.
+- **Fix, opt-in `BEER_BD12_SAMPLER_SETS=1`**: each sampler table of a root signature becomes its own set
+  (`BeerD3D12RootLayout.sampler_table_set`, up to 4 tables, 32 single sampler bindings each), bound with
+  vkCmdSetDescriptorBufferOffsetsEXT into the sampler heap's buffer at the table's first descriptor
+  (`bd12_db_bind_sampler_tables`), so a sampler's binding is its offset in the table and the shader has no computed
+  index. Enabled only if the driver lays the 32 bindings out like consecutive heap descriptors. Samplers past slot 32,
+  sampler arrays and SM 6.6 SamplerDescriptorHeap[] still read the heap array. Both translators map it
+  (d3d12_dxil_translator.c `sampler_cb`, bsc_emit.c); the layout hash includes it, so affected shaders are
+  retranslated. Sampler heap buffers got 32 descriptors of slack at the end.
+- **Offline result**: BSC output of b67f3f3244c4a20b, heap array 2,264 ns -> table set 205 ns per dispatch.
+- **NVIDIA needs set offsets on 64-byte boundaries** (descriptorBufferOffsetAlignment 64, sampler descriptor 4
+  bytes), so a set cannot start at an arbitrary table start. Each sampler heap buffer therefore carries, after its
+  descriptors, one aligned 128-byte copy ("window") of 32 descriptors per possible table start, kept current by the
+  descriptor write/copy paths (`sampler_windows_update`); the table's set is bound at its start's window. Drivers
+  whose alignment divides the sampler size bind straight into the heap.
+- **PBZ in-game, 2026-12-12** (bamboo path, RT, same settings as the 29.5 fps run; `pbz-smpset-on.log`): **41.7 fps
+  standing still** (39-42 over the last 40 s, 596 dispatches + 2,563 indirect per frame, GPU 98%, 190 W) against
+  29.5 before; Windows 60. Picture checked by the user and by screenshot: complete, textures filtered normally.
+  Baseline is from the 2026-12-10 build; a switch-off run on the same build is still owed.
+- **Draws** (`/mnt/hdd2/beer-tools/dispbench/gfxbench`, 2,000 small triangles, fragment shader sampling through a
+  sampler array): dynamic sampler index 32 ns/draw, constant 14 ns/draw (144 vs 71 ns with push constants before
+  every draw; one constant-index variant also measured 146, so that column is noisy). The per-launch cost is a
+  compute-dispatch matter: ~18 ns per draw at most, ~0.02 ms over PBZ's 1,000 draws.
+- **Corpus check with the table sets on** (`BSC_SAMPLER_SET=5`, BSC): RE8 6010/6010, Pragmata 1719/1719,
+  RE9 3174/3174 translated and valid.
+- **RE8 in-game, 2026-12-12** (the 651-dispatch save view, 2-minute runs, `re8-smp0/1`): switch off 145-146 fps,
+  switch on 141-145 fps with dips to 103-132 (first run with newly translated shaders; not re-run warm). No gain in
+  RE8, so its 1.27 ms gap to Windows is something else; a second warm run is owed to rule out a small loss.
+
+## 2026-12-13 Offline follow-ups to the sampler fix
+
+- **Coverage** (PBZ snapshot, 6,000 root-signature shaders, BSC with table sets on): no shader still reads a sampler
+  table through the heap array (compute 2,188 of 4,605 use fixed table samplers, pixel 939 of 1,034, vertex 107 of
+  356). Left on the computed index: SM 6.6 `SamplerDescriptorHeap[]` only.
+- **dxil-spirv mapping verified offline** with a new harness, `/mnt/hdd2/beer-tools/dxs/dxs <shader.dxil> <layout>
+  [out.spv]` (env `BSC_SAMPLER_SET=5`, `DXS_ACCEL=2`): its output for b67f3f3244c4a20b is byte-identical to the
+  in-game dump with the switch off, and with it on the shader is valid and costs 63 ns per empty dispatch (631 off).
+- **Absolute numbers moved**: today the same benchmark gives 106 ns (fixed sampler) and 630 ns (computed index) where
+  2026-12-11 gave 240 and 2,600 (same driver 610.57, after a reboot). The ratio is what holds; in-game the PBZ
+  profile had 1.1-1.6 us per mostly empty dispatch.
+- **Dispatch stream is otherwise clean**: pipeline rebind, 128-byte push constants and indirect dispatch add nothing
+  measurable (59-117 ns per dispatch in every variant). A buffer barrier between dispatches costs 200-900 ns.
+- **Running real shaders with 1 group on empty data hangs the GPU context** (Xid 109 CTX SWITCH TIMEOUT, contained
+  to the benchmark): scan with 0 groups only.
+- **PBZ's Lumen hardware ray tracing compute shaders were off the root-signature path.** 119 of the 121 PBZ shaders
+  dumped without a root layout (LumenRadianceCacheHardwareRayTracingCS and the like, logged as RAY-QUERY) take their
+  TLAS from `ResourceDescriptorHeap[]`; `rs_resource` had no case for that and failed the translation ("ray-query
+  TLAS in a root signature without it"), so they ran with per-draw descriptor sets and the heap mirror (the 7
+  bind-desc-sets per frame and the mirror creations in the log). Fix, opt-in `BEER_BD12_RS_HEAP_TLAS=1`
+  (`accel_in_heap` 2 in the root layout, so it is part of the translation hash): the TLAS is read from the mutable
+  heap like any other heap access. Offline all 121 translate with a corpus layout and validate (119 only with the
+  fix). BSC already handled this case. Not run in a game; gain unknown.
+- **Scan of all 4,605 compute shaders of the PBZ snapshot** (BSC output, table sets on, 1,850 empty dispatches each,
+  `/mnt/hdd2/beer-tools/bsc-corpus/scan.py` -> `scan-on.json`): 4,598 under 80 ns per dispatch (median 52; 33
+  without samplers, 53 with), the other 7 at 100-205 ns and all of them 0.9-1.4 MB shaders. No per-dispatch launch
+  cost is left in PBZ's root-signature compute shaders.
+- **PBZ in-game, 2026-12-13, both switches** (`pbz-both.log`, `pbz-both-prof.log`): 41-42 fps, as with the sampler
+  switch alone; with the list profiler 42-43.5. `BEER_BD12_RS_HEAP_TLAS=1` works (0 RAY-QUERY fallback
+  translations, 100 before; picture correct per the user) but changes no GPU time. The 7 bind-desc-sets per frame
+  and the 7 heap mirrors remain, so they belong to something else (not identified).
+- **List profile at 43 fps (23.1 ms/frame, 2 s window, ~86.5 frames)**, ms per frame, old profile in brackets:
+  DLSS 3.0 (3.5), Nanite rasterise c0a276462fd3fb3d 2.3 (3.2), AS lists 2.0 (2.1), b67f3f3244c4a20b lists 1.9
+  (5.1), draw list 2b41... 1.9 (1.75), compute ba4995... 1.8, TraceFromProbes 127697a222a8e135 1.7 (1.8),
+  "no work" lists 2.2 over 112 lists per frame (a list's time runs from its first to its last timestamp, so these
+  mostly wait behind earlier work; list times add up to 2,192 ms against 1,888 ms in flight). GPU has nothing in
+  flight 5.5% of the time: 1.3 ms per frame in ~70 gaps. 188 lists per frame.
+- GPU state during the run: 97% load, 186 W of a 285 W limit, 2,685 of 3,120 MHz, no throttle reason active.
+- **Submit pattern benchmark** (`/mnt/hdd2/beer-tools/dispbench/submitbench <cbs> <dispatches> <groups> <loop>`,
+  100 command buffers x 30 dispatches, GPU time first to last timestamp): one submit 0.80 ms; one submit per
+  command buffer 1.50 (+7 us per submit); signalling a timeline semaphore per submit 1.58; two semaphores per
+  submit 1.65; an extra empty signal-only submit after each 2.22 (+6 us each); one queue with each submit waiting
+  on the previous semaphore 1.65; two queues alternating without waits 1.53; **two queues alternating, each
+  waiting on the other's previous semaphore 8.5 ms (+70 us per cross-queue wait)**. PBZ per frame
+  (`[BD12 PROF]`): 52 Execute, 101 submits of which 49 are signal-only, 71 cross-queue Waits. In-game ceiling is the
+  measured idle time, 1.3 ms per frame. `BEER_BD12_MQ_LANES=0,0` (all on Vulkan queue 0) is the test; the first
+  attempt on 2026-12-13 (`pbz-1q2.log`) never left the menu, so no number yet. The 2026-12-10 single-queue runs
+  read 31.6/30.9 against 29.5 and were filed as no change.
+- **PBZ single queue in-game, 2026-12-13** (`pbz-1q2.log`, `BEER_BD12_MQ_LANES=0,0` + both switches + list
+  profiler): **45.5 fps** standing at the spot (45.0-45.8) against 42-43.5 with the same profiler on three Vulkan
+  queues: about 1.1 ms per frame. Gaps over 0.2 ms fell from ~24 ms to ~5 ms per 2 s window; total idle is still
+  5.6% (110 ms per 2 s) in ~8,400 gaps of ~13 us, i.e. one per submit (99 submits per frame, 47 of them
+  signal-only). Queue operations run in the caller's thread (`queue_push`), so a signal-only submit cannot be merged
+  by looking ahead; removing it needs a CPU-side signal chained to the queue's previous submission.
+- **Signal-only submits removed: no gain (2026-12-13, opt-in `BEER_BD12_SIGNAL_CPU=1`, leave off).** A Signal with
+  nothing pending on its queue is signalled from the CPU when the lane's last submission has retired, else kept and
+  delivered by the fence waiter thread or the next look at a fence; blocking waits, held queue operations and queue
+  Waits send kept Signals as submissions (`signal_without_submit`, `kept_process_locked` in bd12_com.c).
+  First version (kept only with no event waiter): 198,335 of ~215,000 still submitted, 44.5-45 fps. With the
+  waiter thread delivering (`pbz-sigcpu2.log`): 148,677 kept, of which 109,711 were sent as submissions anyway
+  (PBZ's ~71 queue Waits per frame force them), 27,235 delivered from the CPU; submits 96.8 per frame (102.7),
+  **43.5-44 fps against 45.5 without the switch**, vk-submit CPU time 172 ms per 2 s (113), GPU idle unchanged
+  (115 ms per 2 s in 8,395 gaps). So the ~13 us gaps are not caused by the signal-only submits. Not pursued:
+  dropping a queue Wait whose Signal is kept on the same lane.
+
+## 2026-12-13 Barrier cost by destination stage (offline)
+
+`/mnt/hdd2/beer-tools/dispbench/barrierbench` (2,000 one-group dispatches, one barrier before each, RTX 4070 Ti SUPER,
+driver 610.57.04). GPU time per dispatch:
+
+| barrier before each dispatch | ns |
+| --- | --- |
+| none | 104 |
+| memory / buffer / image, any shader, transfer, vertex-input or attachment stages | 870-1,270 |
+| destination includes DRAW_INDIRECT (alone, or via ALL_COMMANDS / ALL_GRAPHICS) | 4,100-4,850 |
+| ALL_COMMANDS -> compute (ALL_COMMANDS only as source) | 1,240 |
+| every stage listed explicitly except DRAW_INDIRECT -> same | 870 |
+
+So the expensive part is the DRAW_INDIRECT destination (~3.4 us extra per barrier), not the barrier type, layout
+change or source mask. PBZ records ~1,180 barrier calls per frame (188 are the ALL_COMMANDS barrier each command list
+starts with; state COMMON and STREAM_OUT also map to ALL_COMMANDS, INDIRECT_ARGUMENT to DRAW_INDIRECT).
+
+Opt-in `BEER_BD12_LAZY_INDIRECT=1` (bd12_device.c `lazy_indirect_barrier`, `bd12_cmd_indirect_sync`): every barrier
+goes out without DRAW_INDIRECT in its destination (ALL_COMMANDS becomes the explicit stage list), a buffer/global
+barrier that asked for it marks its command buffer, and one ALL_COMMANDS -> DRAW_INDIRECT barrier is recorded before
+the next render pass or indirect dispatch. Builds; **not yet run in a game** (gain depends on how many of the 1,180
+barriers carry the indirect destination versus ~270 render passes per frame; the log prints
+"[BD12] lazy indirect sync: ..." counts). Whether the measured cost carries over to a frame of mixed draws and
+dispatches is not known from the benchmark.
+
+In-game (PBZ bamboo spot, RT, with SAMPLER_SETS + RS_HEAP_TLAS + MQ_LANES=0,0 + profiler, 2026-12-13 19:14):
+`BEER_BD12_LAZY_INDIRECT=1` gave **45.0-45.5 fps settled, the same as without it (45.5)**. Picture correct, no errors,
+no Xid. About 2.9 barrier calls were rewritten per sync recorded; barrier calls rose from ~1,180 to ~1,308 per frame
+(the added syncs). The benchmark's ~3.4 us per draw-indirect destination does not show up as frame time in a real
+frame. Leave off.
+
+## 2026-12-13 PBZ acceleration-structure builds are at the driver's rate (checked)
+
+Probe counters (`BEER_DXR_PROBE=1`, "[BD12 RT] BLAS builds: ..."): at the bamboo spot ~218 bottom-level builds per
+frame, 98.6% updates, **all in place**, 15,100 primitives and 961 KB per build on average, flags 0x29 (ALLOW_UPDATE |
+PREFER_FAST_BUILD | PERFORM_UPDATE); ~61 builds per batch; one full top-level build of ~25,000 instances per frame.
+
+`/mnt/hdd2/beer-tools/dispbench/asbench 218 <triangles>` (same card):
+
+| 218 structures of 20,000 triangles | GPU ms | us each |
+| --- | --- | --- |
+| full builds, one call | 7.24 | 33.2 |
+| updates in place, one call | 0.78 | 3.6 |
+| updates in place, one call each | 0.78 | 3.6 |
+| updates in place, one call each + AS barrier between | 3.94 | 18.1 |
+| updates into a second structure, one call | 1.62 | 7.4 |
+| updates in place, shared scratch (serialised) | 3.89 | 17.9 |
+
+Scaled to 15,100 primitives the game's refits should take ~0.6 ms per frame. In game (single queue, lists profile,
+45 fps) the two acceleration-structure lists take **0.82 ms per frame** including the top-level build (~0.24 ms in the
+per-operation profile). So nothing is lost there; the 2.0 ms seen earlier was on three queues. Batching into one call
+does not matter to the driver; a barrier between builds (11-14 us each) or a shared scratch address would.
+
+Per-frame list profile at 45 fps (single queue): DLSS 3.0 ms, compute a276462fd3fb3d (2 lists) 2.6, draws
+2b415020102c32 1.7, compute b96155ff0fddb2 1.6, compute 7697a222a8e135 1.5, AS 0.8, b67f3f3244c4a20b 0.7.
+
+## 2026-12-13 PBZ hot compute shaders: dxil-spirv vs BSC in game (same GPU time)
+
+The game as the replay harness: `BEER_SHADER_TRANSLATOR=beer` with `BEER_BSC_ONLY=` the eight hottest compute shaders
+(c0a276462fd3fb3d, 6eb96155ff0fddb2, 127697a222a8e135, 8e94704ad8438c25, ad4e16e3a4e6642f, d0a763ca8286092d,
+a0b6ac4c986c1695, 5dd009bd7f0efda2), lists profile, bamboo spot, 12 steady windows each, ms per frame:
+
+| list (first shader) | dxil-spirv | BSC on the eight |
+| --- | --- | --- |
+| compute a276462fd3fb3d (2 lists) | 2.61 | 2.49 |
+| compute b96155ff0fddb2 (tagged 6f7b122310bb6f in the BSC run) | 1.60 | 1.52 |
+| compute 7697a222a8e135 | 1.46 | 1.38 |
+| compute d009bd7f0efda2 (tagged b9ad29e22a10bd) | 0.48 | 0.50 |
+| DLSS | 2.99 | 3.09 |
+| all lists | 18.10 | 18.23 |
+
+Picture identical (user). Two independent translators land within 5% of each other on every hot list and the frame
+total is the same, so the instruction-level code is not where milliseconds are lost. What both share is the binding
+model (heap arrays, SSBO array + offsets buffer, root data as push constants).
+
+## 2026-12-13 Buffer binding model costs nothing in the shader (offline)
+
+`/mnt/hdd2/beer-tools/dispbench/bindbench <groups> <reads> <log2 elements>`: one compute dispatch whose threads make
+dependent reads from one buffer and write another, with the buffers reached five ways (GPU ms, RTX 4070 Ti SUPER):
+
+| buffers reached through | 16384 groups, 64 reads, 16 MiB | same, 16 KiB (cache-resident) | 65536 groups, 4 reads |
+| --- | --- | --- | --- |
+| bound directly | 4.090 | 0.118 | 0.996 |
+| heap array, index from push constants | 4.087 | 0.118 | 0.997 |
+| heap array + offsets buffer (Beer's model) | 4.096 | 0.119 | 0.997 |
+| raw buffer addresses | 3.983 | 0.118 | 0.996 |
+| heap array, nonuniform index | 3.979 | 0.118 | 0.996 |
+
+All within 3%. The benchmark binds with ordinary descriptor sets, not descriptor buffers, and covers buffers only
+(not textures or the per-dispatch launch cost, which hotbench covers).
+
+## 2026-12-13 Render area of attachment-less passes costs nothing (offline)
+
+`/mnt/hdd2/beer-tools/dispbench/nabench`: draws in a render pass with no attachments (Nanite hardware raster; Beer
+uses a 16384x16384 render area there, ~5 such passes per frame in PBZ, pass-Mpixels 1,464 per frame) take the same
+GPU time with a 2560x1440, 4096^2, 8192^2 or 16384^2 render area (0.143 ms for 200,000 small triangles, 0.774 ms for
+2,000 large ones, 50 empty passes 0.002 ms).
+
+## 2026-12-13 PBZ barrier diagnostics (BEER_BD12_BARRIER_TEST)
+
+Clue: Windows 60 fps at ~216 W, Beer 45 fps at 186 W with 97% utilisation.
+- `=2` (memory and buffer barriers dropped, image transitions do not wait): the game crashed about a minute in,
+  before gameplay (access violation on GameThread at img+0x15b2b64, no Xid). No numbers.
+- `=4` (all barriers kept, image transitions do not wait for earlier work): **45.5 fps, 187 W, lists 18.3 vs 18.7
+  ms/frame** - no change; picture much greener than it should be (expected breakage). Waiting in image transitions is
+  not the gap.
+- `=1` (memory and buffer barriers dropped, image transitions kept): hung while loading the save (GPU 100% at 103 W,
+  no Xid when stopped). No gameplay numbers. PBZ cannot run without its buffer ordering, so this diagnostic cannot
+  bound the cost of memory/buffer barriers in this game; it would need a selective version (per barrier site).
+
+## 2026-12-14 Open: file I/O and installer throughput slower than Proton
+
+User report: the RDR2 FitGirl installer runs much faster under Proton than under Beer. This matches their
+experience of game load times, which are longer on Beer from both HDD and SSD. Not measured yet. Leads seen in the
+Beer installer log (`/mnt/hdd2/beer-trace/rdr2-setup-04.log`):
+- Every child process starts the full loader. That includes console tools such as `countdown.exe`, `x5.exe`,
+  `fart.exe` and `cmd.exe`, which the installer runs thousands of times. Each start sets up the Vulkan renderer, FMOD
+  audio and D3D11 COM objects, plus a control socket. Console programs that import no graphics DLLs could skip all of
+  that.
+- `hpatchz` (`x5.exe`) took 260.6 s to patch `anim_0.rpf` (4.1 GB). Compare against the same step under Proton.
+- `[TRIM] malloc_trim` runs repeatedly during long extractions.
+- Next steps:
+  - Time `ReadFile`/`WriteFile` sizes and counts, and any extra copies through the handle layer, against native `dd`
+    on the same files.
+  - Check whether unbuffered or overlapped reads (`FILE_FLAG_NO_BUFFERING`, `OVERLAPPED`) are serialised or split
+    into small reads.
+
+## 2026-12-16 File I/O measured (RDR2 on HDD, RE8 on ntfs-3g)
+
+New diagnostics: `BEER_API_TRACE=1 BEER_API_STATS=time` (per-API host time every 5 s, top 40, with /proc/self/io disk
+reads and CPU time; dircache lookups/rebuilds/lock wait; GetFileAttributes calls over 1 ms with their path and per-step
+times) and `BEER_READ_TRACE=<file>` (one line per file ReadFile: time, thread, handle, offset, size, result, how it ran
+s/o/i/q, duration, path).
+
+- **RDR2 story load from the HDD (/dev/sda, ext4, page cache evicted first) is seek-bound by the game's own pattern.**
+  One streaming thread does almost every read (33.6 s busy of 34.8 s), back to back (5-20 us apart), synchronous
+  positioned reads on handles opened without FILE_FLAG_OVERLAPPED (Beer passes the flag through correctly; it is
+  simply not used), 8 KB-512 KB each, offsets jumping 3-14 MB: median 5.6 ms, p90 20 ms, ~45 MB/s. The menu phase is
+  thousands of 8-600 byte header reads, each a seek when not cached. Wine reads the same way (pread), so this is not
+  Beer-specific; only queue depth would help and the game never issues more than one read at a time.
+- **RE8 (ntfs-3g FUSE on NVMe, warm cache): file APIs are not the load bottleneck.** 66 MB came from disk; the load is
+  ~4.7 cores of CPU. ReadFile totals ~3 s of thread time over the load (256 KB cached reads at ~1 GB/s = the ntfs-3g
+  daemon round trip, not the page cache). GetFileAttributes: ~20k probes of loose files under natives/STM (a folder
+  that does not exist), 115-215 us each, ~4 s of thread time; the dircache is not involved (15 ms total, no lock wait).
+  Each probe was ~25 FUSE lookups (lstat of every prefix, twice). ntfs-3g serves them one at a time, shared with all
+  game reads, so they queue (1-4 ms outliers).
+- **Fixes (default on):** GetFileAttributes reuses its first resolve for the parent check instead of resolving again;
+  the resolver, when the exact path is missing, starts the case-insensitive walk at the deepest existing prefix instead
+  of lstat-ing every component from the root (`BEER_RESOLVE_FULL_WALK=1` = old walk; `BEER_RESOLVE_CHECK=1` resolves
+  both ways and logs differences: 60,000 RE8 paths, 0 differ). Load-phase probe cost 213 -> 134 us; in-game probes
+  unchanged (~113 us, now ~5-7 lookups through the daemon).
+- **Biggest lever outside Beer:** the kernel ntfs3 driver instead of ntfs-3g for game partitions (applies to Proton too).
+- Still open: the FitGirl installer (child-process start-up cost per console tool, see 2026-12-14), and RE8's CPU-bound
+  load against Proton on the same partition (rchar 37 GB in 25 s = ffmpeg decoded-video pipes).
+
+### 2026-12-16 (later) RE8 save load (Beer ~3 s, Windows/Proton <=1 s) and NVIDIA pipeline compiles
+
+- **Pipeline compiles every run on NVIDIA (found, opt-in fix).** `BEER_BD12_SPV_HASH_LOG=<file>` (new) logs a hash
+  per final shader module and the time of each vkCreate*Pipelines. Two runs to the title hand the driver identical
+  SPIR-V (all 3,328 modules match), yet ~1,000-2,500 pipelines per run take >5 ms (10-20 s of compiling), a
+  different subset each run, and NVIDIA's disk cache barely grows. A 10 GB `__GL_SHADER_DISK_CACHE_SIZE` made no
+  difference. Creating pipelines with no VkPipelineCache (`BEER_BD12_PIPELINE_CACHE_NULL=1`, new, opt-in): 1,346 slow
+  creations / 10.7 s -> 32 / 1.1 s for the same 27,321 pipelines, repeatable. With the in-memory cache object passed,
+  NVIDIA compiles instead of serving its own disk cache. Other games not tested yet; candidate for default-on on
+  NVIDIA once checked (PBZ, RE9, Pragmata).
+- **Save load still ~3 s with that on (user timing).** Ruled out in the load window: file reads (346 MB from page
+  cache, 0.19 s of read time), pipeline creation (none slow after start-up), frame rate (250-290 fps, no frame over
+  50 ms), the enemy-health mod (A/B, same time; it reads /proc/self/mem at ~1.6 GB/s = the rchar figure), CPU (no
+  thread above ~40% of a core). Per-API time in the load window adds <1 s of thread time over dozens of threads.
+  So the load waits on something not yet measured: next is a wall-clock wait profile (which handle/event each loading
+  thread blocks on, and who signals it), or GPU-side upload/copy queue time.
+
+## 2026-12-16 RDR2 Vulkan renderer: real speed without vsync
+
+The user's "60 fps on Vulkan / 20 on DX12" were vsync numbers: the monitor is 179.94 Hz and RDR2 has vSync=1
+(FIFO, game present mode 2), so the rate snaps to 180/n (60 = 180/3, 20 = 180/9). New measurement switch
+`BEER_VK_PRESENT_MODE=immediate|mailbox|fifo` (vulkan_map.c) replaces the game's present mode; the log line
+"[VKMAP] swapchain ..., game present mode N, used M" shows both.
+
+RDR2 build 1311, Vulkan renderer, Ultra preset-ish, 2560x1440, TAA high, sitting on a rock above a river valley
+(story mode), `BEER_VK_PRESENT_MODE=immediate`: **96-104 fps (overlay 98, 10.2 ms), GPU 99%, 244 W, 2,685 MHz**,
+VRAM 6.1 GB. Per frame: 870 draws + 2,429 indirect draws, 1,070 dispatches, 127 render passes, 2,382 image barriers,
+4,293 descriptor-set binds, 3 submits (117 command buffers). GPU-bound; the game's own Vulkan runs on the driver
+through Beer's bridge with no translation. This is the control for the DX12 renderer at the same spot.
+
+## 2026-12-16 RDR2 DX12 renderer: CPU-bound in per-draw descriptor sets (DXBC shaders miss the root-signature path)
+
+Same rock, `BEER_PRESENT_MODE=immediate`, lists + CPU profile: **31 fps (32.6 ms), GPU busy only 43% of the time
+(1.1 s idle per 2 s in ~67 long gaps), 110 W** vs Vulkan 100 fps / 99% / 244 W. Per-frame work is nearly the same as
+the Vulkan renderer (853 + 2,348 indirect draws, 1,000 dispatches; 301 render passes vs 127, 2,455 barrier calls vs
+316). Picture correct.
+
+Cause: `[BD12] root-push graphics pipelines: 0 of 1800`, `compute 0 of 600`. RDR2's D3D12 shaders are DXBC (SM 5.x);
+`translate_rs` (d3d12_shader_translator.c) accepts only DXIL (`!beer_d3d12_is_dxil -> NULL`), so every RDR2 pipeline
+falls back to per-draw descriptor sets through vkd3d-shader. CPU profile per 2 s: resolve 4,126 ms over 266,397
+resolves (15.5 us each, ~8,300 per frame), update-sets 261 ms, resolve cache hit 2,871 vs miss 270,717 (229,349
+"state changed": root tables change every draw, 380k graphics table changes per 2 s), game descriptor writes
+(Create*View) 1.0 M = 152 ms, descriptor copies 450 k = 142 ms. The 8 recording threads each sit at ~28% CPU,
+mostly in resolve, and the GPU waits for them.
+
+Applies to every D3D12 game with DXBC shaders, not RDR2 only; DXIL games (RE8, PBZ, Pragmata, RE9) already take the
+root-signature path, which is why they never showed this. Fix directions: (1) give DXBC shaders the descriptor-heap
+model (vkd3d-shader's descriptor offset info: heap arrays indexed by root-table offsets from push constants, as
+upstream vkd3d does for its virtual heaps), so they use the same descriptor-buffer path as DXIL; (2) meanwhile make
+the per-draw resolve cheaper (cache per root table instead of per bind-state epoch, skip unchanged tables).
+
+### Fix: DXBC shaders on the root-signature path (`BEER_BD12_DXBC_RS=1`, opt-in)
+
+dxil-spirv parses DXBC containers too (its DXBC frontend, which vkd3d-proton uses for all DXBC shaders), so
+`translate_rs` now lets DXBC through when the switch is on (BSC stays DXIL-only; mesh linking stays DXIL-only).
+Refused DXBC shaders log "[DXBC-RS] <hash> not translated ..." and, with BEER_DUMP_SHADERS, dump
+<hash>.rsfail.dxbc/.layout; a running count is logged.
+
+Offline: all 722 Sifu DXBC shaders (/mnt/hdd2/beer-trace/sifu-shaders) translate with a generic root layout
+(/mnt/hdd2/beer-tools/dxbc-rs/generic.layout) and all 722 pass spirv-val (vulkan1.3, scalar block layout).
+
+**RDR2 in game, same rock, vsync off: 31 -> 57-60 fps** (overlay 59, 17.0 ms). 2,600 of 2,600 graphics pipelines and
+every compute pipeline on the root-signature path, 2,000 DXBC shaders translated, 0 refused; resolve 0 (was 4.1 s per
+2 s), bind-desc-sets 1 per frame (was 4,116); GPU now busy 95% at 169 W (was 43% at 110 W). Picture correct
+(screenshot; user to confirm), no errors, no Xid. The run dumped the RDR2 shaders with real layouts to
+/mnt/hdd2/beer-trace/rdr2-dxbcrs-sh.
+
+Next gap (Vulkan renderer 100 fps at 244 W, same work): DX12 records 267 render passes per frame vs 127 and moves
+726 Mpixels of attachment loads/stores per frame vs 336 (pass-loads 655), and 2,456 barrier calls vs 316. Render-pass
+splitting with load/store of attachments is the next lead, generic to Beer's D3D12 path.
+
+## 2026-12-16 SIFU: occlusion queries ended every render pass (`BEER_BD12_QUERY_IN_PASS=1`, opt-in)
+
+SIFU (UE4, DXBC, with BEER_BD12_DXBC_RS=1: 1,400/1,400 pipelines on the root-signature path, picture correct) ran
+~51 fps at the alley: 16,000 draws and **7,600 render passes per frame**, 28 Gpixels of attachment area per frame,
+one list 83% of GPU time, GPU "busy" 96% at only 91 W. BEER_BD12_PASS_SITES=1 (new diagnostic: counts the callers
+that end render passes, printed as loader offsets for addr2line) showed all 27 M ended passes came from
+cl_end_query -> bd12_cmd_end_query: UE4 wraps nearly every draw in an occlusion query, and Beer recorded
+reset+begin and end outside a pass (vkCmdResetQueryPool is not allowed inside one).
+
+Fix: slots start reset (host reset at heap creation) and a ResolveQueryData resets the slots it read (one barrier,
+then vkCmdResetQueryPool, outside a pass). BeginQuery on a reset slot no longer ends the pass; the query begins with
+the next draw inside that draw's pass and EndQuery ends it there (a pass closing first ends it early, logged; a slot
+reused without a resolve takes the old path). Result, same alley: render passes 7,600 -> 76 per frame, 51 -> ~250 fps
+standing still, 75-270 fps moving around; no early-ended queries, no errors, user saw nothing wrong while moving.
+Draw count fell 16,000 -> ~2,000 (occlusion culling now effective, or the view differed; to check with
+BEER_BD12_OCCLUSION_VISIBLE=1 if anything ever goes missing).
+
+Also added and measured: BEER_BD12_RT_KEEP=1 (OMSetRenderTargets with unchanged targets keeps the pass open): no
+change in SIFU (queries were the splitter). BEER_BD12_BARRIER_DEFER=1 (ResourceBarrier batches merge until the next
+GPU command): built, untested in game; RDR2 is the candidate (2,456 barrier calls/frame vs 316 on its Vulkan path).
+
+Offline checks (2026-12-16 night): all 1,896 RDR2 DXBC shaders dumped by the in-game run (real root layouts,
+/mnt/hdd2/beer-trace/rdr2-dxbcrs-sh) pass spirv-val (vulkan1.3, scalar layout), 0 invalid. QUERY_IN_PASS review: every
+draw kind goes through prepare_graphics, so lazy query starts cover indirect and mesh draws; fixed one hang risk (a
+second ResolveQueryData of slots already reset would have copied with WAIT_BIT from never-available queries: a reset
+now also clears the slot's written mark, so a repeat resolve zero-fills).
+
+RE8 (same save, same per-frame counts as 12-12): 114-121 fps vs 146 on 12-12, with or without the new switches (119
+with QUERY_IN_PASS + BARRIER_DEFER). Cause found outside Beer: the GPU's PCIe link sat at gen1 (2.5 GT/s) x16 under
+full load after the 12-16 boot. Re-measure after a power cycle before comparing anything against older baselines.
+
+**Default-on (2026-12-16, user's call):** BEER_BD12_DXBC_RS is now on unless set to 0, after RDR2 and SIFU passed (all
+pipelines root-push, pictures correct, SIFU's visual bugs gone, 2,618 shaders valid).
+
+**After the power cycle (2026-12-17):** the PCIe link reaches gen4 x16 under load again (39 of 40 samples; gen1 only at
+idle). RE8, same save, current build with default switches: 140-144 fps (`re8-postboot2-vkc.txt`), per-frame counts
+unchanged (650 dispatches, 50 passes, 134 barrier calls). So the 12-16 drop to 114-121 was the link, not Beer.

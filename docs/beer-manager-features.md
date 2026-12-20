@@ -38,7 +38,7 @@ Title "Beer", 900×680. A header bar with a view switcher and two buttons:
 - **Add a game** (`+`) — opens the Add game dialog.
 - **Loader settings** (gear) — opens the Loader settings dialog.
 
-Pages (view switcher): **Library, Steam, Running, Prefixes, Overlay, Display, Capture, Mods**. Toasts report events (started a
+Pages (view switcher): **Library, Steam, Running, Monitor, Prefixes, Overlay, Display, Capture, Mods**. Toasts report events (started a
 game, loader or exe not found, etc.). The manager polls running loaders continuously and refreshes the Running page and
 the library's "Running" state.
 
@@ -58,7 +58,8 @@ the library's "Running" state.
   the Steam launch option's working directory; `BEER_STEAM_API_MODE` from the Steam API choice (Automatic picks
   "Your Steam session" for Steam installs).
 - Passes the vkd3d-shader library (`BEER_VKD3D_SHADER_LIBRARY`) and the shader cache folder (`BEER_CACHE_DIR`).
-- Applies the starting game speed (`BEER_TIME_SCALE`) and starting frame cap (`BEER_FPS_LIMIT`).
+- Applies the starting game speed (`BEER_TIME_SCALE`), sound following it (`BEER_AUDIO_FOLLOWS_SPEED=1`) and starting
+  frame cap (`BEER_FPS_LIMIT`).
 - Turns MangoHud off unless allowed (it crashed the loader's swapchain; Beer has its own overlay).
 - Applies spoofed GPU/CPU, DLSS override, memory guard, presenter, present mode, every loader switch and value, the
   user's environment string, then extra loader arguments, the exe and game arguments.
@@ -152,6 +153,9 @@ One card per running game (empty state: "Nothing running"). Everything is live o
 - **Status**: fps, CPU % (and cores), memory, threads, uptime; "not responding" when the game stops answering.
 - **Low memory — game paused** row with **Continue** (the memory guard).
 - **Game speed**: log slider 0.05×–10× with marks and a readout; **Quick speeds** 0.25× / 0.5× / 1× / 2× / 4×.
+- **Sound follows game speed** (off by default, remembered per game): the game's sound plays at the game speed
+  (resampled, so the pitch changes with it) and the WASAPI/DirectSound play positions move at that rate, so cutscenes
+  and videos timed by their sound keep up instead of playing at 1× and stuttering against the faster game clock.
 - **Frame cap**: Off / 30 / 60 / 90 / 120 / 144 buttons and a custom value (0–1000).
 - **Volume** slider (per game, shows the number of audio streams) and **Mute**.
 - **Pause game time** (freezes the clocks the game sees; rendering keeps running).
@@ -159,7 +163,7 @@ One card per running game (empty state: "Nothing running"). Everything is live o
   resolution slider (33–100 %, with UP/P/B/Q/UQ/DLAA marks), custom `WxH`, model/preset
   (Game default, DLSS default for its version, J, K, L, M, F, E, or "No upscaling"), and a **?** help popover that
   explains each model.
-- **Session** buttons: **Log** (viewer), **Graphics…**, **Frame…**, **Memory…**, **Objects…**, **Stop**.
+- **Session** buttons: **Monitor** (opens the Monitor page on this game), **Log** (viewer), **Graphics…**, **Frame…**, **Memory…**, **Objects…**, **Stop**.
 - Speed, cap, volume and DLSS choices are remembered per game in the library.
 - Overlay and display settings are pushed to the game when its card appears (including games started from a terminal),
   and saved shader tweaks are re-applied.
@@ -167,6 +171,57 @@ One card per running game (empty state: "Nothing running"). Everything is live o
 
 ### Log viewer
 Shows the tail (last 200 KB) of the game's log, refreshes live, **Copy** copies it.
+
+## Monitor page (`monitor_page.py`, sampling in `hw_sampler.py`)
+
+What every piece of hardware is doing and what the chosen game does with it. A **Game** picker (running games) and a
+sampling interval (0.5 / 1 / 2 / 5 s); the toolbar shows how long one round of measuring took.
+
+Cost when unused: nothing. Sampling runs on its own thread only while the page is on screen and the window is not
+minimized; it reads `/proc`, `/sys` and NVML (ctypes, no subprocesses). Runtime-suspended devices (a sleeping dGPU, its
+hwmon sensors) are not read, NVML is not opened while every NVIDIA GPU is suspended and is shut down when the page is
+left. The loader records frame times only for 5 s after each `monitor` request; otherwise it pays one compare per
+frame. GPU-memory counters are relaxed atomic adds at resource create/destroy, draw/dispatch counts are per command list
+and summed when the list closes: nothing shared is touched per draw.
+
+Game panel (overlay style)
+- Frames: average fps and frame time, frame cap, a frame-time graph (last 480 frames; 120/60/30 fps lines; slow frames
+  orange/red), **1 % low**, **0.1 % low** (average of the slowest 1 % / 0.1 %), 99th percentile, longest, median,
+  fastest, stutters (frames over twice the median + 4 ms), frames measured (last 10 s), game speed, paused, uptime.
+- Work per frame (and per second): draw calls, compute dispatches, render passes, barriers, ray dispatches, rays,
+  command lists run, fence signals, GPU waits.
+- GPU memory (BD12 core: D3D12, D3D11, OpenGL): VRAM used by the game / budget / card (VK_EXT_memory_budget), VRAM used
+  by everything (NVML), a stacked bar and rows per kind with object counts — textures, render targets, depth buffers,
+  storage textures, streamed (reserved) textures, geometry & buffers, ray tracing (acceleration structures), streamed
+  buffers — plus free space in the game's heaps, free space in Beer's sub-allocation pool and "swapchain, pipelines,
+  driver" (the rest the driver reports). Shared memory: upload / readback buffers, Beer's constant rings, upload memory
+  in ReBAR VRAM, shared GPU memory used / budget, the game's committed (VirtualAlloc) memory. Objects: pipelines, heaps
+  per type, descriptor heaps, buffer views, fences, reserved resources and their mapped tiles, heaps kept for ray
+  tracing, BD12's driver allocations.
+- Process: CPU (% of a core, cores), the game's GPU share and memory bandwidth (NVIDIA per-process accounting), VRAM
+  (driver count), RAM split into allocated / mapped files / shared (bar), peak, swap, memory cap of the systemd scope,
+  disk read/write, file I/O, hard/soft page faults, context switches, threads by state, open files. **Busiest threads**
+  (name, last CPU, %, state) and **thread groups** (workers with the same name).
+
+This computer
+- CPU: model, user/kernel plot, one bar per logical CPU (P/E cores on hybrid Intel, frequency tick, tooltip), P/E
+  average, clock, busiest core, kernel and I/O wait, load, context switches and interrupts, CPU pressure (PSI), package
+  power (when RAPL is readable), frequency policy and EPP, thermal throttling events.
+- Each GPU: NVIDIA via NVML (busy, VRAM, memory controller, clocks with maxima, temperature, power and limit, fan,
+  P-state, PCIe link now/max and throughput, encoder/decoder, throttle reasons, the processes using it with VRAM and
+  share, driver); AMD/Intel via sysfs (busy, VRAM and GTT, clocks, temperatures, power, fan, link, Intel RC6-based load).
+- Memory: used / cache bar, free, swap and zram, swapping rate, committed vs limit, dirty/writeback, shmem, kernel,
+  huge pages, zswap, page faults, reclaim, memory pressure, OOM kills.
+- Storage: total read/write plot, per disk (model, NVMe/SSD/HDD) read/write, IOPS, busy %, temperature, and every local
+  filesystem's free space.
+- Network: per interface received/sent (link speed, Wi-Fi signal, virtual), totals and errors in the tooltip.
+- Sensors & power: every hwmon temperature, fan, power and voltage (CPU cores summarized), battery and charger, platform
+  power profile.
+
+Control command: `monitor` → `frames`, `uptime_s`, `fps_limit`, `time_scale_milli`, `paused`, `window` (frame statistics
+in µs over the last 10 s), `ft` (frame times since this connection's previous request, at most 1000) and `gpu_memory`
+(`bd12_monitor_json`: `categories` {kind: [bytes, count]}, `heaps`, `driver`, `owned`, `placed`, `pool`, `reserved`,
+`budget`, `pipelines`, `fences`, `views`, `descriptor_heaps`, monotonic `totals`, `as_quarantine`, `guest_vm`).
 
 ## Prefixes page
 

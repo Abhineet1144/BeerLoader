@@ -1,5 +1,454 @@
 # Beer Loader — Active Development Context
 
+## FH6 native process-query ABI repair (2026-12-12) — exit unresolved
+
+- User requested reverse engineering of incorrectly supplied runtime values. Audited actual Windows API
+  boundary/ABI only; no app-local protection-module inspection, ownership bypass or shutdown suppression.
+  Rejected another audit's invented IsBeingDebugged field in PROCESS_BASIC_INFORMATION and repeated
+  STARTUPINFO layout allegations. Actual PBI is48 bytes with PID32/parent40; no debug or time fields.
+- Prior process traces show class0 heavily exercised:589/711 calls, all length48/status0. Class37 image
+  information has a separate demonstrably suspicious Machine offset20 (actual48), but no observed calls;
+  not changed or presented as FH6 cause. Focused on the actual class0 Win64 boundary instead.
+- New test-native-process-basic-abi includes actual loader wrapper, independent48-byte structure/canaries,
+  real PID/parent, fake PEB, and a legal SysV process_vm_readv wrapper that performs the real probe then
+  clobbers XMM6..15. Correct five-argument Win64 home-space/stack call captures registers immediately.
+  Negative O0 AND O2 runs fail XMM preservation in normal/no-return-pointer/short-buffer cases while
+  data/status/length/bounds/last_error checks pass. Log fh6-process-basic-abi-negative-dec12.log.
+- Smallest repair: matching forward declaration and definition of impl_NtQueryInformationProcess gain
+  target(sse2), preserving Windows nonvolatile SIMD across host calls under global noSSE compilation.
+  No body/output/debug-class/termination behavior changes. Independent main O0/O2 regressions, main
+  build and full test-input PASS; whitespace checks PASS. Adversary proves ABI exposure, not that every
+  real libc invocation clobbers these registers. Focused fixture covers class0 only.
+- Scoped live /mnt/hdd2/beer-trace/fh6-process-basic-dec12.log still self-exits157.931s, thread50/code0,
+  memory peak2.7G. Corrected wrapper exercised585 successful class0 calls. Eight provider replies28..113us.
+  HTTP response records66x200/6x101/12x401 (may duplicate each request); no causal conclusion from401 alone.
+- This is a proven compatibility/ABI fix on an exercised surface, but insufficient to resolve FH6 shutdown.
+  No gameplay claim. Need actual Windows comparison of provided API/launch context, not guessed IDs,
+  fabricated parents or modifying debug/protection decisions. Original shortcut contrast remains open.
+
+## FH6 standard-handle contract repair (2026-12-12) — exit unresolved
+
+- Launch API audit initially alleged STARTUPINFO64 size96/shifted fields: independently rejected.
+  Actual Windows x64 structure is104 bytes, wShowWindow64, handles80/88/96; existing offsets correct.
+  A subsequent audit also incorrectly called SetStdHandle/NtQueryInformationProcess absent: both exist.
+  Verify source and derive ABI layouts independently rather than trusting audit conclusions.
+- Concrete generic defect: SetStdHandle returned success without storing anything; GetStdHandle always
+  returned fixed pseudo-handles. Added actual included-loader test-standard-handles BEFORE repair;
+  O0 failed first set/get round-trip assertion, core dumps disabled. Negative reproduction log:
+  /mnt/hdd2/beer-trace/fh6-standard-handles-negative-dec12.log.
+- Fixed three independent process standard-handle slots. Pre-PEB storage defaults to existing pseudo-handles;
+  once ProcessParameters exists, its StandardInput/Output/Error fields are authoritative. Set accepts arbitrary
+  values including NULL/INVALID_HANDLE_VALUE without validation or closing. Invalid selectors fail/error87
+  without mutation. Shared wrapper mutex plus local target(sse2) preserves Win64 nonvolatile XMM registers.
+  GetStartupInfo original snapshot/layout and actual I/O routing remain unchanged.
+- Actual-wrapper O0/O2 regressions PASS: independent slots, arbitrary values, errors, pre-PEB propagation,
+  fake PEB/direct sequential writes/pointer replacement, startup bounds, adversarial XMM6..15 clobbering,
+  6000 concurrent wrapper updates each. Unsynchronized raw guest writes not made race-safe; complete PEB
+  setup lifecycle not exercised by focused fixture. Main independent tests/build and full test-input PASS,
+  MangoHud disabled. Whitespace checks PASS.
+- Scoped FH6 run138.548s, memory peak2.5G, NtTerminateProcess(self,0)/thread50 unchanged:
+  /mnt/hdd2/beer-trace/fh6-standard-handles-dec12.log. Six provider replies29..133us, all transport replies.
+  Response diagnostics show58 status200, six101, six401 records (not necessarily unique requests).
+  Repair is a proven generic compatibility fix, NOT a proven FH6 cause/fix. No gameplay claim or alteration
+  to ownership/authentication/termination. Windows genuine shortcut launch contrast still unresolved.
+
+## FH6 named-pipe evidence (2026-12-11) — exit unresolved
+
+- Added exact cached BEER_PIPE_QUERY_TRACE=1 around all 27 returns of six existing named-pipe
+  create/connect/wait/open/peek/disconnect implementations. Fixed labels and numeric API scalars only;
+  preserves errno/g_last_error, no names, paths, payloads or pipe behavior/scheduling changes.
+- Independently reran test-pipe-query-trace: helper opt-in/cache/privacy/error tests and actual-wrapper
+  synthetic local-pipe success/failure tests PASS at O0/O2. Async worker races/resource exhaustion remain
+  untested. Main build, whitespace checks and editor diagnostics PASS.
+- Restarted ordinary beer-steam serve because provider was absent; checked only its signed_in state field.
+  Kept official Steam mode, optional real-provider process visibility, current Manager default prefix,
+  native GDK and normal ownership/authentication/termination decisions unchanged.
+- Scoped live run /mnt/hdd2/beer-trace/fh6-pipe-query-dec11.log ended after194.196s, exit0,
+  NtTerminateProcess(self,0) on thread50, memory peak3.1G. Zero PIPE-QUERY records: none of the six hooked
+  operations observed in this run, not proof that every possible IPC path is absent.
+- Eight provider requests all replied37..168us (game_session, games_played, six auth_ticket); no measured
+  provider transport timeout. Matching reply is not authentication success; active is a cached state.
+- No401 records were logged, but detailed HTTP request diagnostics were not enabled for this run:
+  do NOT conclude service401 responses disappeared. No causal compatibility fix or gameplay claim.
+  Named-pipe speculation is unsupported by this observation; genuine Windows shortcut launch context
+  remains the strongest unresolved behavioral contrast. Do not modify dormant pipe behavior as an FH6 fix.
+
+## FH6 Steam IPC timing / native process visibility (2026-12-10) — OPEN
+
+- Resolved previous full-suite crash: native negative test decommits an untracked stack address; legacy
+  beer_virtual_free host fallback accepted private writable mappings and MADV_DONTNEED discarded its live
+  stack/return addresses. Independently reproduced in GDB with ASLR ON. With default GDB ASLR OFF the stack
+  is above Beer's Windows user-address ceiling and class5 size probe instead returns ACCESS_VIOLATION: that
+  assertion was a debugger artifact, not proof the native snapshot implementation was broken.
+- Added beer_virtual_free_tracked backend path with ownership validation and decommit under the same lock;
+  NT decommit uses it. Win32 legacy host-heap fallback unchanged (still broader than positive heap ownership;
+  not globally repaired). New backend tests reject stack/untracked anonymous mappings without modification,
+  retain tracked decommit/recommit/release. Existing actual native negative test now passes. Full test-input
+  PASS with MANGOHUD=0 DISABLE_MANGOHUD=1, including native ABI/unwind/SEH tests. No FH6 crash-fix claim.
+- Added exact opt-in BEER_STEAM_SESSION_TRACE=1 around actual provider requests: fixed op label, monotonic
+  elapsed_us, matching transport-reply boolean and cached pre-reply active boolean only. No raw fields,
+  replies, identity, persona, tickets or errors. A matching reply is NOT authenticated success. Fixture
+  platform/beer_steam_session_trace_test.c includes actual source with synthetic sockets; enabled/disabled
+  passes main verification; agent O0/O2/sanitizers/failure-clock/output tests pass. No request behavior changes.
+- First timed run174.648s self0/thread50, six Forza401s; /mnt/hdd2/beer-trace/fh6-session-timing-dec10.log.
+  Eight requests all replied31..192us (game_session, games_played, six auth_ticket). No provider transport
+  timeouts. Thus sequential30s IPC timeout hypothesis is unsupported in this run. Cached active is not a
+  live CM status proof. RunningSteam/valid handle does NOT imply logged-in: do not adopt Explore's false
+  invariant. Unix socket EOF on peer close does not require waiting the receive timeout either.
+- Added exact BEER_PROCESS_QUERY_TRACE=1: fixed operations and numeric class/PID-if-known/capacity/result/
+  last_error only. No names/paths/commandlines/output strings or extra identity/provider lookups.
+  test-process-query-trace O0/O2 helper-only privacy/cache/error PASS, agent sanitizer PASS; not actual hook
+  integration test. Live /mnt/hdd2/beer-trace/fh6-process-query-dec10.log self-exits160.114s/five Forza401.
+  Native system process queries ARE heavily exercised; returned successful snapshots and normal short-buffer
+  probes. No hooked module/full-image-name queries observed; only one OpenProcess. Do not fix hypothetical
+  native-provider PE module-path queries as a proven FH6 cause. Class42 unavailable repeats; do not infer
+  shutdown cause from it or alter protection/debug decisions.
+- Concrete visibility inconsistency: optional real provider steam.exe entry previously added ONLY in Toolhelp,
+  not native SystemProcessInformation. Moved existing opt-in entry to shared collector; same actual SO_PEERCRED
+  provider PID, existing ppid1 policy preserved, duplicate prevention. Does not fabricate game parent/shortcut
+  identity, PE image metadata, launch IDs or entitlement. Native snapshots now honor same user visibility setting.
+- New test-provider-process-snapshot uses private XDG runtime + child Unix listener, never real provider;
+  actual Toolhelp/native APIs verify SO_PEERCRED childPID/name/exactly-once and enabled/disabled/missing modes.
+  All three PASS. Main builds PASS; full test-input plus diagnostic tests PASS again after final changes.
+- Fixed-visibility live run194.365s, same NtTerminateProcess(self,0)/thread50, five Forza401s:
+  /mnt/hdd2/beer-trace/fh6-provider-snapshot-dec10.log.434 native system queries, two Toolhelp snapshots,
+  no module/full-image-name trace. Nine provider requests all replied31..117us. Visibility inconsistency alone
+  is NOT sufficient explanation. No safe causal next fix established. Windows genuine shortcut launch contrast
+  remains unresolved; don't interpret narrow generic fixes as reproducing its actual launch context.
+
+## FH6 PEB/environment synchronization fix tested (2026-12-10) — exit unresolved
+
+- Reproduced stale PEB using a CPU-only actual-wrapper regression BEFORE implementation: successful
+  SetEnvironmentVariableA("synthetic fixture","first") updated API views but PEB scan failed assertion.
+  Negative log /mnt/hdd2/beer-trace/fh6-peb-negative-dec10.log. No game/protection code needed.
+- Fixed generic environment setters: construct prospective UTF-16 block before host mutation, abandon on
+  preparation/commit failure, publish ProcessParameters.Environment only after successful host update,
+  release previous live block while holding FastPebLock plus host environment mutex. A/W lookup, bulk and
+  expand wrappers use same locks. Caller-owned bulk snapshots remain independent; raw cached PEB pointers
+  without the PEB lock are NOT promised safe across mutation. Startup before PEB retains host-only behavior.
+  Local target(sse2) allows the Win64 wrappers to preserve nonvolatile SIMD across host calls.
+- Preparation deliberately follows existing exact POSIX setenv/unsetenv matching, including duplicate exact
+  names; this change does not fix pre-existing case-insensitive setter policy or non-ASCII conversion limits.
+  Native host environ users outside these wrappers remain outside this synchronization guarantee.
+- Added test-peb-environment: actual A/W setters, API/bulk/PEB agreement, empty/delete/invalid, retained W
+  snapshot, all three preparation allocation failures, two deletion failures, host commit failure, pre-PEB
+  calls,400 recursive locked updates and400 competing wrapper updates with lock-only PEB inspections.
+  O0/O2 under loader no-SSE flags PASS. Extended standalone helper tests cover duplicates/case/prefix/
+  absent delete/empty insert; ASan+UBSan+leak detection PASS. No adversarial XMM-clobber test added here.
+- First fixed live run self-exited176.459s, five Forza401s, same NtTerminateProcess(self,0)/thread50;
+  /mnt/hdd2/beer-trace/fh6-peb-sync-dec10.log.18 wide bulk reads retain prior0x3→0x7 masks.
+- Added allowlisted setter metadata to BEER_STEAM_LAUNCH_TRACE: canonical fixed name, delete boolean,
+  peb_updated, return/error/caller only. Captures canonical name before previous PEB reclamation, so inputs
+  aliasing old block are not accessed by diagnostics afterwards. No values/credential data emitted.
+  Actual-wrapper privacy/error tests O0/O2 PASS, including nonallowlisted setters and wide deletion.
+- Second fixed live run136.458s, four Forza401s, same self0/thread50;
+  /mnt/hdd2/beer-trace/fh6-peb-setter-dec10.log. Actual setters SteamAppId, SteamGameId AND
+  SteamOverlayGameId all return1/error0/peb_updated1. Thus corrected path IS exercised, but stale PEB
+  environment alone does not explain shutdown. Do not retry by inventing alternate Steam values.
+- Main loader builds and focused regressions pass. Broader make test-input DID NOT PASS: embedded
+  test-native-loader execution segfaulted. GDB retry with MangoHud disabled instead reaches assertion in
+  native_process_snapshot_contract_test, NtQuerySystemInformation class5 size probe (currently2257).
+  No demonstrated connection to these environment changes; NOT classified as pre-existing or fixed.
+  Logs /mnt/hdd2/beer-trace/fh6-peb-final-regressions-dec10.log and fh6-peb-native-gdb-dec10.log.
+- Windows non-Steam launch surviving remains strongest behavioral contrast. Neither metadata fallback nor
+  synced PEB proves Beer reproduces its genuine launch context. Ownership/auth/termination remain unchanged;
+  no FH6 gameplay fix. Next work should audit actual Beer Steam client/session lifecycle or measured process
+  contract failures, not suppress timers/exits, force an owned state, or chase PEB inconsistency again.
+
+## FH6 delayed-exit timing and bulk environment evidence (2026-12-10) — OPEN
+
+- User clarifies native Linux Steam launch fails; continue with local evidence. Windows direct launch also
+  exits later, whereas its Steam non-Steam shortcut survives. Faster Windows loading may explain reaching
+  gameplay before direct-launch exit. Do not equate reaching gameplay with surviving the delayed exit.
+- Added opt-in BEER_TIMER_SCHEDULE_TRACE=1 around actual threadpool/queue timer create, arm, disarm,
+  callback, wait and close operations. Fixed labels, monotonic elapsed nanoseconds, opaque object identity,
+  delay/period and callback presence only; no callback address, context, guest strings or credentials.
+  Preserves errno/g_last_error. No timer scheduling, lifetime, struct or API-output changes.
+  test-timer-schedule-trace passes O0/O2; helper-only privacy/opt-in/error tests, NOT timer integration tests.
+- Main build and first scoped live run pass through normal startup, then self-terminate at200.439s,
+  NtTerminateProcess(self,0), thread50; seven Forza401s. Log /mnt/hdd2/beer-trace/fh6-timer-schedule.log.
+  83 matched callback starts (72 threadpool +11 queue); none >1ms early against recorded arm delays.
+  Six long arms (two each300s,1200s,5400s) remain pending. No evidence that these timers expire early.
+  This does NOT rule out other waits, guest polling, separate watchdogs or timer lifecycle bugs.
+- Extended BEER_STEAM_LAUNCH_TRACE to GetEnvironmentStringsA/W and initial PEB block construction.
+  Logs fixed surface, success, allowlist presence/nonempty bitmasks, caller; never environment values or
+  arbitrary names. Bits0..8: SteamAppId, SteamGameId, SteamOverlayGameId, SteamClientLaunch, SteamEnv,
+  SteamPath, SteamAppUser, SteamUser, SteamClientLaunchType. Host construction input only: no guest block
+  scanning. PEB construction trace does not establish that the guest later reads that block.
+- Included-loader test-steam-launch-trace passes O0/O2 with actual A/W bulk wrappers, unchanged synthetic
+  payloads, privacy, empty/present masks, invalid surface and errno/last-error checks. PEB helper tested
+  directly, not full setup_teb_peb. Main build and editor diagnostics pass. No broad API/string trace used.
+- Second scoped run181.512s, same self0/thread50, six Forza401s:
+  /mnt/hdd2/beer-trace/fh6-bulk-launch-dec10.log. Initial PEB and first six wide-block requests mask0x3;
+  later twelve wide-block requests mask0x7. Thus bulk environment APIs ARE exercised, and the allowlisted
+  SteamOverlayGameId variable becomes nonempty during execution. No allowlisted per-variable queries.
+  Source search finds no Beer startup assignment of SteamOverlayGameId; exact mutation caller not traced.
+  77 matched callback starts (60 threadpool +17 queue), none >1ms early; same long arms pending at exit.
+- Concrete generic consistency gap for follow-up: SetEnvironmentVariableA/W changes host environ, whereas
+  ProcessParameters.Environment is constructed once in setup_teb_peb and is not refreshed. Initial AppId
+  fallback precedes setup, so initial IDs ARE in the PEB (not a startup-order bug). A later environment change
+  can leave PEB versus bulk API views different. Not yet regression-tested/fixed or proven causal to FH6;
+  do not infer direct PEB consumption, invent Steam variable values, or change identity/authentication.
+- Next bounded work: actual-wrapper synthetic regression for PEB/environment synchronization, verified
+  Windows contract and safe publication/lifetime before any fix; optionally allowlisted setter metadata to
+  identify mutation timing. Existing timer trace does not justify changing countdowns or suppressing exit.
+  No gameplay fix claimed; Forza401-to-exit causation remains unproven.
+
+## FH6 resumed launch-context isolation (2026-12-10) — still OPEN
+
+- Rebuilt current dirty tree without changing unrelated work. Established-settings baseline self-exited185s,
+  six Forza401s. Executable SHA256 still matches Windows reference37bc38ca...090ae4f.
+  Log `/mnt/hdd2/beer-trace/fh6-resume-dec10.log`.
+- Source-verified Beer provider has owned-app games_played reporting, but no non-Steam shortcut launch operation
+  in that path. Reporting games_played is NOT equivalent to launching a Steam shortcut. Process visibility
+  exposes the real provider PID as steam.exe, not a Steam-created guest parent/client launch context.
+  Do not remove entitlement gates from existing app/ticket/matchmaking operations to simulate a shortcut.
+- Added opt-in BEER_STEAM_LAUNCH_TRACE=1: allowlisted canonical Steam environment variable names only,
+  presence/length/return/error/caller metadata; never values, user names, paths or arbitrary queried names.
+  Startup records existing-vs-fallback provenance; environment origin is not authenticated Steam provenance.
+  Included-loader test-steam-launch-trace passes O0/O2: privacy, absent/empty, case variants, A/W probes,
+  guard buffers, errors, original environment retention and cached opt-in. Existing Steam init tests pass.
+- Traced run self-exited144s with five Forza401s. Both SteamAppId and SteamGameId were initially absent
+  and populated from application metadata. No allowlisted GetEnvironmentVariableA/W queries observed.
+  This does NOT rule out bulk GetEnvironmentStrings/PEB/native-runtime environment access.
+  Log `/mnt/hdd2/beer-trace/fh6-launch-trace-dec10.log`.
+- Native Linux Steam executable is installed but client is not running. Read-only inspection found one local
+  shortcut database and no FH6 matching shortcut. No native Steam client was started, shortcut added, session
+  changed or app identity fabricated. Windows shortcut identity/environment remain uncollected; cannot
+  honestly claim the Windows launch context is reproduced by existing Beer flags.
+- No guest/module patch, ownership override or authentication-success substitution added. Latest main build,
+  focused launch/init tests and scoped diff checks pass; gameplay remains unresolved. Next decisive comparison
+  requires actual Steam shortcut context rather than guessed environment IDs or another unrelated API fix.
+
+## FH6 Windows evidence (2026-12-07) — launch route is the strongest new lead
+
+- Reviewed user archive FH6-Windows-results-20261206.zip without extracting binaries or credentials.
+  Same installation and Steam/Xbox accounts reported; Steam account does not own app2483190.
+- Windows direct EXE with Steam running ALSO eventually closes. Run02 captured actual gameplay at
+ 17:44:46 after17:41:27 launch, then process absent17:45:59. Thus direct Windows is not a sustained
+  working reference, but it did reach gameplay; Beer reaching only loading remains a separate difference.
+- Existing Steam non-Steam shortcut targets the same EXE with no arguments; parent metadata is steam.exe.
+  User confirmed gameplay; same process retained414.1s after launch. This verifies process retention,
+  not independently measured five-minute continuous gameplay. Online features were not tested.
+- Loaded GDK runtime10.0.26100.9656 matches Beer's exact SHA256. Six shared important module hashes/paths
+  match between Windows direct and shortcut routes, including app-local steam_api64 and Steam-directory
+  steamclient64. Only Windows.UI.dll differs in the compared gameplay module snapshots; not causal evidence.
+- No Steam ticket results, GDK token/signature metadata, HTTP status/retry chronology, or launch-environment
+  values collected. Do NOT infer shortcut SteamAppId/SteamGameId values or successful ticket issuance.
+  Xbox app package updated between baselines (timing unknown), a possible uncontrolled variable.
+  Windows remote-clock probes report5.5h offset; shortcut route nevertheless worked. No clock adjustment made.
+- Revised priority: legitimate Steam non-Steam launch context (environment, working directory, parent/client
+  connection) ahead of more unrelated HTTP/GDK fixes. Mere steam.exe process visibility is NOT equivalent
+  to being launched by Steam. Current loader fills absent SteamAppId/SteamGameId from application metadata;
+  official facade routing is also not proof of matching Windows local-module/client dispatch.
+- Ownership failure and empty signatures remain unproven causes; Windows same-account shortcut success
+  weakens any claim that ownership alone necessarily prevents gameplay. No entitlement override, fabricated
+  shortcut identity, local-wrapper patch or code behavior change made from this evidence.
+
+## FH6 response/cookie/protocol isolation (2026-12-06) — still OPEN
+
+- Implemented documented WinHttpQueryHeaders SYSTEMTIME output: 16-byte UTC calendar, date validation,
+  truthful errors and unchanged outputs/index on failure. Old implementation fails new regression.
+  Added metadata-only response-query tracing; actual FH6 uses text status/content-length/raw-CRLF queries,
+  all succeed after normal insufficient-buffer probes. No SYSTEMTIME queries observed: fix unrelated here.
+- Added opt-in response-hop/header-category tracing: status and allowlisted field names/lengths only,
+  fixed challenge scheme names, never values/URLs/body. Retry182s observed32 HTTP200,3 WebSocket101,
+  six direct Forza401 with zero-byte bodies and no WWW-Authenticate/Location. No redirect in that run.
+  Two Set-Cookie headers came from sisu.xboxlive.com. No server error body available to classify.
+  Logs `/mnt/hdd2/beer-trace/fh6-response-query.log`, `fh6-response-hops-retry.log` in that directory.
+- Rejected speculative audit asserting curl concatenates redirect bodies: actual loopback100->302(body)
+  ->200 returns ONLY final body with current implementation. Do not add guessed resets or treat HTTP401
+  as WinHTTP transport failure. Header query completion is synchronous even on async sessions.
+- Implemented memory-only per-session CURLSH cookie cache with dedicated locks and retained-parent lifetime.
+  SDK-correct DISABLE_FEATURE option63/cookie bit1 (NOT83/bit29). Request cookie disable prevents automatic
+  sending/storage; manual cookies remain allowed. Session/path/domain/secure/expiry/isolation/redirect/async
+  and parent-close tests pass; agent O2/ASan+UBSan/leaks and20 repetitions pass. Curl matching/order is not
+  claimed RFC2109-identical; manual pairs remain request-local and follow jar pairs. No disk cookie storage.
+  Actual cookie-corrected run185s still five Forza401s/self shutdown, two received cookies, no disable calls.
+  Log `/mnt/hdd2/beer-trace/fh6-session-cookies.log`. Missing cache was real but not sufficient for gameplay.
+- Corrected explicit HTTP protocol default: WinHTTP default0 is HTTP1.1/prior, not curl autoHTTP2.
+  ENABLE_HTTP_PROTOCOL133 and HTTP_PROTOCOL_USED134 (73 is max-connections). Supports masks0/1 with
+  inheritance/override/validation; HTTP3 unsupported truthfully. WebSocket forcesHTTP1.1. Actual negotiated
+  protocol query supported with scalar diagnostics. Loopback verifiesHTTP1.1, notHTTP2 negotiation.
+  Final live run190s still three Forza401/self shutdown; every curl protocol value2 means HTTP1.1 (NOTHTTP2).
+  Log `/mnt/hdd2/beer-trace/fh6-http11-default.log`. Fix does not establish previous negotiated protocol.
+- Final loader build, transport/WebSocket focused tests and scoped diff check pass. All launches retained
+  official Beer Steam settings/current Manager prefix. No gameplay/full-suite claim, credential or licence
+  modifications. Remaining cause still unresolved; avoid equating native return provenance with independence
+  from Beer or Steam unowned-ticket failure with proven Forza shutdown causation.
+
+## FH6 native token-result boundary and UTC repair (2026-12-06) — still OPEN
+
+- Actual Microsoft PE disassembly verified users-provider external IID
+  `01acd177-91f9-4763-a38e-ccbb55ce32e0` and internal alias
+  `5131d685-4394-4ee6-8c18-bfb5d4aef1ff` return the same root+8 interface.
+  Vtable RVA 0x31b780, slots23/24/25 method RVAs 0xefc40/0xf0020/0xeffd0;
+  these are member calls with an extra this argument. Diagnostic retains exact native layout gates.
+- Added scalar-only Async/ResultSize/Result diagnostics. Corrected external-IID coverage and optional
+  bufferUsed handling: FH6 supplies NULL; metadata validation then uses supplied capacity, explicitly
+  logs bufferUsed unavailable, and never follows credential pointers. Focused actual-source GDK ABI
+  tests pass O0/O2 in results-only and legacy modes, including both aliases, NULL output, bad ranges,
+  inaccessible pointers, and privacy. Initial internal-IID-only run observed no target operations.
+- External-IID run lasted157s; successful calls initially could not decode because of NULL bufferUsed.
+  Optional-output-corrected run lasted214s: headerCount12/bodySize592 calls return S_OK throughout,
+  valid tokenSize2539/signatureSize0 with null signature. Other calls return token2368/signature105.
+  Four Forza401 responses followed. Empty signatures therefore exist already at the native result
+  boundary, not from WinHTTP dropping a returned signature. This does NOT establish native policy
+  independent of Beer inputs, or prove the signature absence causes shutdown; null is publicly valid.
+  Logs: `/mnt/hdd2/beer-trace/fh6-token-alias.log`, `fh6-token-optional.log` in that directory.
+- Independent audit found GetSystemTime incorrectly delegated GetLocalTime. Repaired UTC/local helpers
+  with CLOCK_REALTIME, reentrant calendar conversion and milliseconds. Actual included-loader tests
+  verify UTC/nonUTC half-hour/DST/rollover, canaries, NULL and Win64 XMM preservation; old implementation
+  fails negative control. `make test-system-time test-gdk-proxy-abi`, loader build and scoped diff check pass.
+- Clock-corrected first run self-exited181s before Forza requests (not evidence of auth improvement).
+  Repeat self-exited172s, four Forza401s, signatures105 on other calls and0 on five calls. Thus clock
+  repair is real generic correctness but does not resolve this loading exit. Logs:
+  `/mnt/hdd2/beer-trace/fh6-utc.log` and `/mnt/hdd2/beer-trace/fh6-utc-retry.log`.
+- All runs kept official Beer Steam session/client-process visibility and Manager current prefix.
+  No credential-cache edits, signature fabrication, ownership overrides or game/DLL patches. No gameplay
+  or full-suite pass claimed. Remaining generic audit candidates (NOT proven FH6 causes) include HTTP
+  SYSTEMTIME header conversion, codec/redirect policy, drained request reuse and CredWrite error semantics.
+
+## FH6 local signing check (2026-12-06) — no observed BCrypt signing failure
+
+- Added opt-in `BEER_BCRYPT_SIGN_TRACE=1` around BCryptSignHash: input/output sizes, flags, padding/output
+  presence, returned status and produced length only. No keys, hashes, signatures or input strings logged;
+  untouched result pointers are never read on early errors. Crypto semantics unchanged.
+  `make test-bcrypt-sign-trace` passed O0/O2/ASan+UBSan/no-SSE cached-environment fixtures, including guard-page
+  error paths and exact log privacy assertions; final loader rebuild passed.
+- Scoped diagnostic with both requested Steam settings and the current Manager prefix ran 207 seconds and
+  ended through the game's own shutdown. Twenty BCryptSignHash calls succeeded (hash32/output64/status0,
+  produced64). Other requests had twenty 114-byte Signature lines; Forza had seven empty 10-byte Signature
+  lines and seven 401 responses. Log: `/mnt/hdd2/beer-trace/fh6-sign-diagnostic.log`.
+- This establishes no observed failure at Beer's signing function, not that Forza's signing operation was
+  called or succeeded. Do not correlate these aggregate counts as a proven per-request callchain. The remaining
+  distinction is runtime policy/token-result selection vs caller handling before submission.
+- Public Microsoft documentation verified `XUserGetTokenAndSignatureData` fields: size_t tokenSize,
+  size_t signatureSize, const char* token, const char* signature (32 bytes on Win64, NOT the unrelated 48-byte
+  private COM record). Its published result example explicitly handles a null signature. Empty Signature alone
+  therefore cannot establish a signing bug. Private users-provider result slot remains unidentified; no guessed
+  struct/slot interpretation was added. Reference:
+  https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/system/xuser/structs/xusergettokenandsignaturedata
+
+## FH6 local-only diagnostic continuation (2026-12-06) — Windows not required for further investigation
+
+- Added selective `BEER_GDK_TRACE_IID_FILTER` (exact case-insensitive comma-separated IIDs) so unrelated providers
+  remain native. Added independently opt-in `BEER_GDK_TRACE_ASYNC_NAMES=1`: known XAsync Begin calls print only
+  allowlisted operation constants (`XUserAddAsync`, `XUserGetTokenAndSignatureAsync`) or `other`, never arbitrary
+  identity strings. Results-only mode otherwise does not inspect arguments. O0/O2 actual proxy ABI tests pass,
+  including inaccessible-pointer gating, filtering and secret-string exclusion. Loader build passed.
+- Local run with only XAsync IID proxied reached the same Forza authentication stage, unlike prior broad traces.
+  Both requested Steam switches remained enabled; initialization reports OK. Run self-exited at 215 seconds
+  before the 240-second cap. Seven Forza 401s; twenty nonempty 114-byte Signature lines on other requests and
+  seven empty 10-byte Signature lines on the game-service requests. No values or token contents were inspected.
+  Log: `/mnt/hdd2/beer-trace/fh6-selective-async.log`.
+- Observed XAsync GetResult slot 11 succeeds 16 times; status polling includes E_PENDING and one cancellation
+  (0x800704c7). Pending/cancellation alone are not a signing failure. Begin names all classify `other`, so the
+  whitelist did not identify the token/signature operation. These observations do NOT establish that the
+  specific token/signature result succeeded or failed: calls internal to the native runtime may bypass returned
+  proxies. Numeric returns from void methods must not be interpreted as HRESULTs.
+- Local next step remains a correctly identified users-provider token/signature result boundary, logging only
+  HRESULT and token/signature presence/length. Public XAsync slot knowledge is not enough to guess private users
+  slots. No guessed slot decoding, synthetic signature, token-cache edits or authentication-success override added.
+
+## FH6 Beer Steam service completion (2026-12-06) — init implemented, loading exit still OPEN
+
+- User clarified the intended contract: **Your Steam session** deliberately uses Beer's Steam service;
+  routing game calls to Beer is not itself a defect. Keep official mode and Steam-client-process visibility.
+- Implemented `SteamInternal_SteamAPI_Init` and `SteamAPI_InitFlat` through Beer's existing interface factory
+  and session initializer. SDK contract verified: interface list is NUL-separated/double-NUL-terminated,
+  optional `SteamErrMsg` is 1024 bytes; results are OK=0, FailedGeneric=1, NoSteamClient=2, VersionMismatch=3.
+  Missing interfaces and unavailable provider fail explicitly. Existing broad interface-version matching remains
+  a limitation; no exact-version completeness claim. Ownership/ticket validation is unchanged.
+- Added the actual no-argument `SteamAPI_ReleaseCurrentThreadMemory` export. The facade owns no disposable
+  API scratch TLS, so it does not release guest TLS, callback state, sessions or tickets. Both synthetic module
+  export builders and the implementation registry expose the new Steam API entries.
+- `make test-steam-api-init` passes offline/provider-failure/provider-success actual wrapper/resolver fixtures,
+  including second-interface rejection, optional error pointers, output canaries and PE exports. Agent O0 tests
+  also passed; main rebuilt and reran optimized tests. Provider I/O is substituted in these focused fixtures.
+- Live retest confirms `[REAL]` binding for init/cleanup, `SteamInternal_SteamAPI_Init -> OK`, and zero former
+  init/cleanup stub calls. FH6 still gets six Forza HTTP 401s and requests `TerminateProcess(self,0)` from
+  `0x14546dffb` at 187 seconds, before the 240-second cap. This closes real missing APIs but not gameplay.
+  Log: `/mnt/hdd2/beer-trace/fh6-steam-init-retest.log`.
+
+## FH6 OnlineFix loading check (2026-12-06) — loaded, full functionality unverified
+
+- Checked existing `fh6-http-current-prefix.log`, `fh6-accept-retest.log`, `fh6-gdk-safe-retest.log` directly.
+  All three explicitly report `onlinefix64.dll` mapped at `0x7fffec6d0000` and `process attach -> 1`.
+  `steam_api64.dll` is also mapped at `0x13b400000`, with `process attach -> 1`. Therefore a claim that
+  OnlineFix never loaded in these runs is false. Attach success establishes DLL initialization returned TRUE,
+  not that all later hooks/services/function calls work.
+- Logs confirm the configured System32 Microsoft `xgameruntime.dll` loads and attaches successfully; the
+  game-directory runtime shim is not the selected runtime. No DLL/search-path override was changed.
+- With the requested official Steam-session setting, the executable's logged Steam imports resolve to Beer
+  (`[REAL] SteamInternal_FindOrCreateUserInterface`, CreateInterface, ContextInit, RunCallbacks, etc.), not logged
+  guest export addresses. `SteamInternal_SteamAPI_Init` remains a generic stub; the cleanup export
+  `SteamAPI_ReleaseCurrentThreadMemory` also logs as a stub. Their role in the loading exit is unproven.
+  `GetModuleHandleA("steamclient64.dll")` returns NULL in all three logs; this alone does not prove an error.
+- Source distinction: `dll_name_to_handle_in()` selects Beer's Steam handle for explicit non-guest mode;
+  `bind_imports()` can prefer exports of an already mapped guest module if present. Do not generalize that
+  every possible call bypasses OnlineFix. Actual logged executable Steam imports use Beer in these runs.
+- No routing/configuration change or ownership-ticket workaround was made. Basic loading is confirmed;
+  complete OnlineFix behavior is not. The official Steam API surface and its returned ownership failure are
+  a configuration difference from application-local Steam API execution, not evidence of OnlineFix attach failure.
+
+## FH6 continuation (2026-12-06, later) — compatibility audit; still not playable
+
+- Continued checking Beer rather than treating the Steam rejection as proof of the shutdown cause.
+  Kept `BEER_STEAM_CLIENT_PROCESS=1`, `BEER_STEAM_API_MODE=official`, Xbox services and the Manager's current prefix.
+- Fixed documented WinHTTP header contracts: comma/semicolon coalescing merges the first matching field,
+  duplicate ADD_IF_NEW fails, explicit zero length does not scan input, malformed fields fail with error 87,
+  and additions are transactional with truthful error propagation. Short header-name comparisons are bounded.
+  NULL OpenRequest accept-types now suppress curl's automatic wildcard Accept; explicit arrays and later
+  replacement are honored. New loopback/query/guard-page/rollback tests and existing WebSocket tests pass.
+- These corrections did not establish a gameplay fix. Header-contract retest self-exited at 199 seconds before
+  reaching Forza Authenticate; Accept-corrected retest self-exited at 174 seconds with three Forza 401s.
+  Logs: `/mnt/hdd2/beer-trace/fh6-header-contract-retest.log`, `/mnt/hdd2/beer-trace/fh6-accept-retest.log`.
+  All observed AddRequestHeaders calls used ordinary ADD (0x20000000) and succeeded; coalescing fixes therefore
+  are not a demonstrated cause of this title's failure.
+- New safe metadata evidence: the Forza request is supplied a `Signature` header line of 10 bytes (empty value),
+  unlike other Xbox requests with 114-byte Signature lines. Its Content-Type is explicitly supplied, so curl's
+  default form Content-Type does not explain this request. Runtime/game-side provenance of the empty signature
+  remains unresolved; do not invent a signature, force success, or attribute this to Steam without a call result.
+  Handle addresses are reused: correlate header records by request lifetime, not pointer alone.
+- Fixed diagnostic GDK proxy Win64 XMM6-XMM15 preservation using scoped SSE2 compilation. Independent actual-source
+  96-slot fixture reproduces all ten clobbers in the no-SIMD negative control and passes O0/O2 for the correction,
+  verifying output pointers/results. Added `BEER_GDK_TRACE_RESULTS_ONLY=1` to avoid argument/identity-string logs.
+  `make test-gdk-proxy-abi` passes. This fixes trace reliability, not a proven non-traced gameplay defect.
+- Result-only GDK diagnostic run exited at 144 seconds before reaching the game service and logged no failed
+  proxied-method returns. It is not evidence that the empty-signature path succeeded, nor a useful matched
+  comparison with the later server-auth stage. Log: `/mnt/hdd2/beer-trace/fh6-gdk-safe-retest.log`.
+- Rejected an erroneous research conclusion that response-header clearing on redirects causes the empty outgoing
+  Signature. Final-response header replacement is expected; request and response header buffers are separate.
+  No redirect-buffering change was made. Native runtime produces token/signature results; Beer has no direct
+  XUserGetTokenAndSignature override. A matched successful Windows trace with signature *presence/length only*
+  and API HRESULTs would distinguish a legitimate unsigned request from a Beer-induced missing result.
+
+## FH6 continuation (2026-12-06, 00:52) — Steam settings matched; loading exit still OPEN
+
+- Retested with the Manager's **Show the Steam client process** (`BEER_STEAM_CLIENT_PROCESS=1`) and
+  **Your Steam session** (`BEER_STEAM_API_MODE=official`), verified in the live process environment.
+  Used the actual Manager prefix `~/.beer/prefixes/default`, not the older
+  `~/.local/share/beer/prefixes/default` (both exist). Xbox local services/network/native MSXML remained enabled.
+- Fixed an independently reproduced general WinHTTP bug: accepted header lines >=8192 bytes were silently
+  omitted when building curl's header list. Headers now use dynamically sized storage; allocation failure stops
+  transmission and releases the entire list. Added `BEER_WINHTTP_REQUEST_TRACE=1` (counts/sizes only, no values).
+  Loopback regression fails the old transport at the 8192-byte boundary and passes the fix at 8191/8192/8193,
+  including exact split binary POST payloads with NUL/high-bit bytes. Transport, WebSocket, O0, ASan+UBSan
+  (leak detection disabled), loader build, editor diagnostics and scoped diff checks passed.
+- This bug **does not explain this run's FH6 requests**: Authenticate POSTs have 14 supplied headers,
+  largest line 2552 bytes, body 592 bytes matching declared length, and still receive HTTP 401.
+- New direct evidence with the official Steam session: `[STEAM] auth_ticket for app 2483190 failed: this account
+  does not own the app`; `ISteamUser::GetAuthSessionTicket` returns handle 0 / 0 bytes, repeatedly.
+  No ticket was fabricated or ownership check overridden. This is a real failure but does not alone establish
+  that it caused the Forza server's 401 responses or shutdown.
+- Scoped run lasted 186 seconds and ended with the game's `TerminateProcess(self,0)` caller `0x14546dffb`,
+  before the 240-second cap (systemd result success). No gameplay success claimed. Log:
+  `/mnt/hdd2/beer-trace/fh6-http-current-prefix.log`. Earlier diagnostic used the legacy prefix and was deliberately
+  stopped; do not use it as a comparison with the Manager's signed-in session.
+- Keep both requested Steam settings for further runs. Further ownership-path testing requires a Steam session
+  that legitimately owns app 2483190; do not substitute another app's ticket or change authentication outcomes.
+
 ## FH6 startup (2026-11-29) — OPEN, supersedes the older OnlineFix error
 
 - Latest (session 2): hang is in the game's own task scheduler, not BD12/GPU. Main thread (lane 0) waits for the Render Thread (lane 1) startup semaphore; the Render Thread waits in a Sleep(1) loop (rva 0x30a56b0) on a task whose state byte +0x34 is 0 (never started). Scheduler lanes 2, 3, 4, 9 have no registered thread. Disproven: version-resource query, semaphore lost wake/overflow, NVAPI, DeleteTimerQueue stub, tid mismatch. Fixed along the way: ReleaseSemaphore now returns ERROR_TOO_MANY_POSTS (298) on overflow. Diagnostics: BEER_STACKS_RAW_RET, BEER_DUMP_GUEST_PTR/ABS, BEER_SEM_TRACE (see /memories/repo/beer-live-runs.md for the run recipe). Next: find why lanes 2/3/4/9 are never created (core count / affinity / CPU-set API results) and identify the stuck task.
@@ -34,6 +483,280 @@
   `CallNtPowerInformation` ProcessorInformation (was S_OK stub). Diagnostics: `BEER_ASYNC_LOG`, `BEER_SIGNAL_DEPTH_LOG`,
   `BEER_FAULT_DUMP_RIP=av` now also logs first SIGSEGVs in on_crash and works without BEER_EXCEPTION_DIAGNOSTICS,
   `BEER_CXX_THROW_TRACE` prints ThrowInfo + image return addresses, WMI NotImpl names the object, CLASSNOTREG logs the IID.
+- **2026-12-03 (user screenshot): FH6 renders, but Gaming Services still blocks startup.** The game draws its
+  own **Invalid Gaming Services Detected** dialog over the rendered scene. This is farther than the earlier
+  pre-swapchain stall. The dialog says the installed version is too old, but the screenshot alone does not
+  distinguish an outdated DLL from a failed service handshake. The user confirmed it appears **after pressing
+  Start Game**, matching the phase of the previously traced handshake failure. Next: verify the loaded runtime
+  path and capture the first failing Gaming Services call and HRESULT for this launch.
+  In the saved comparison, `fh6-gdktrace.log` loads the System32 runtime from the configured DLL path and
+  repeatedly returns `0x89240100` from `InitializeApiImplEx2`. The separate `fh6-gdktrace-folder.log` loads the
+  game-directory DLL and reports no version resource. Neither trace has been tied to the screenshot's launch.
+  **Fresh reproduction:** User pressed Start Game and confirmed the dialog. The run loaded the configured System32
+  runtime and logged `CreateSwapChain #1`. `InitializeApiImplEx2` first returned `0x8924010b` with third argument `2`,
+  then repeatedly returned `0x89240100` with third argument `3`. This run did not load the game-directory runtime.
+  Log: `/mnt/hdd2/beer-trace/beer-fh6-gdk-live-194000.log`.
+  [Microsoft GDK definitions](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/errorcodes#game-runtime):
+  `0x8924010b` is `E_GAMERUNTIME_GAMECONFIG_BAD_FORMAT` (cannot parse the supplied game config);
+  `0x89240100` is `E_GAMERUNTIME_NOT_INITIALIZED`, not a version mismatch (`0x89240102`). The trace shows registry
+  queries and named synchronization calls, but not their return values. Compare config input and file-read behavior
+  against a working installation before attributing this run to a missing service handshake. Stopped the diagnostic
+  instance after capturing the dialog; its SIGTERM was deliberate, not a game crash.
+  Follow-up: The on-disk config is well-formed XML (root `Game`, config version 1), which does not establish what
+  the runtime parsed. The captured call immediately before the first failure included `WindowsIsStringEmpty(NULL)`
+  incorrectly returning false through a stub. Added the documented HSTRING behavior and a regression test; its impact
+  on FH6 initialization still needs a fresh run.
+  Build passed, and `make test-native-loader NATIVE_LOADER_TEST_ARGS=--winrt-string-contracts` passed. The full suite
+  did not pass: it segfaulted outside the focused test, and a debugger rerun stopped earlier in the process-snapshot
+  contract (`NtQuerySystemInformation` class 5). No full-suite pass is claimed.
+  The rebuilt unattended run reproduced both HRESULTs before any injected input; the HSTRING correction is valid
+  independently but does not fix runtime initialization. Log: `/mnt/hdd2/beer-trace/beer-fh6-winrt-222736.log`.
+  The scoped run ended at its 110-second cap. Runtime disassembly shows the initial `BAD_FORMAT` HRESULT can wrap
+  a different underlying error. A second scoped test confirmed that the unpackaged fallback gets a normalized
+  Windows executable path and successfully stats the on-disk `MicrosoftGame.config` despite the case difference.
+  The filtered host trace shows no open of that file before the failure. Immediately after discovery, the runtime's
+  parser setup looks up resource type 500, ID 100 in its own module before proceeding. Check the PE resource directory
+  and capture the guest API result before attributing the failure to the XML or to the service handshake.
+  Debugger follow-up: the runtime returned `0x80070057` from its discovery helper before reaching the attribute-call
+  or parser checkpoints. The earlier host stat alone does not establish that this runtime located the config.
+  Root cause of that discovery failure: unpackaged lookup in the Microsoft runtime reuses the buffer
+  capacity passed to `GetCurrentPackagePath` after it returns `APPMODEL_ERROR_NO_PACKAGE`. The reference Windows
+  implementation leaves both outputs intact; Beer zeroed the capacity, causing the next path copy to fail.
+  Corrected `GetCurrentPackagePath` and `GetCurrentPackagePath2` without changing the no-package result or claiming
+  a package identity. Added a focused contract test for output preservation and argument validation.
+  Build and focused test passed. FH6 now reaches both config attribute probes and loads its embedded schema resource.
+  The next failure is `CoCreateInstance` for MSXML 6 XMLSchemaCache (`88d96a07-f192-11d4-a65f-0040963251e5`),
+  returning `REGDB_E_CLASSNOTREG`. The top-level error remains `0x8924010b`, and the swapchain still initializes.
+  An opt-in in-process XML activation experiment loaded the genuine Windows DLL, but its class factory depends
+  on unimplemented `NdrDllGetClassObject`. The installed Wine MSXML server instead returned the real COM objects,
+  then asserted because its forwarded target had been mapped without running process attach. Explicitly initialize
+  the pending DLLs before calling the factory and retest. Neither experiment bypasses schema validation.
+  Retest with `BEER_NATIVE_MSXML6=1`: the Wine forwarder target now runs process attach; six real MSXML activations
+  succeeded, the assertion did not recur, and the game created its swapchain. Initialization still returns the same
+  top-level error. Independently, lxml validated the unmodified on-disk XML against resource 500/100 from the same
+  Microsoft runtime. This rules out a mismatch with that embedded XSD, not a failure in Wine's MSXML path or a later
+  service check. Log: `/mnt/hdd2/beer-trace/beer-fh6-winexml-attach-230841.log`.
+  A filtered host trace with the same XML setup saw successful stats but no open/read of the on-disk config before
+  initialization failed. Next isolate the first failing MSXML method or local file-load step; do not edit the config.
+  **Render recheck after a black-screen report:** The debugger run did not reach swapchain creation. With the same
+  loader build and System32 runtime but no debugger, file tracing or GDK tracing, a bounded normal launch rendered
+  the Xbox Game Studios intro and then the title scene with **Start Game**, verified by two live screenshots.
+  No renderer change or rollback was needed for that run. This does not rule out an intermittent startup stall or
+  establish that gameplay works. Log: `/mnt/hdd2/beer-trace/beer-fh6-render-check-230068.log`.
+- **2026-12-02 (03:40): Gaming Services warning before the title resolved in one configuration; ~3 min exit still OPEN.** The GDK loader calls
+  LoadLibraryExW("xgameruntime.dll", 0, LOAD_LIBRARY_SEARCH_SYSTEM32); Beer ignored the flag and loaded the older
+  runtime in the game folder, which rejects the game's init options ("XGameRuntime is outdated..." -> "Invalid Gaming
+  Services Detected"). LoadLibraryEx(0x800) now searches only System32 = BEER_DLL_PATH dirs / Beer's own system
+  modules / API sets, never the app directory (BEER_LOADLIBRARY_IGNORE_SEARCH_FLAGS=1 restores the old behaviour).
+  Recipe: the real runtime from the Windows install in /mnt/hdd2/beer-tools/fh6-system32 ->
+  `BEER_DLL_PATH=/mnt/hdd2/beer-tools/fh6-system32:$HOME/.local/share/beer/runtime`; the game then goes straight to
+  the title screen. Also added NtNotifyChangeDirectoryFile (on the inotify dirwatch, STATUS_PENDING + event + IOSB).
+  Exit: protection worker thread 50 (entry 0x145369f9c, created late by 0x14546c843) runs the kill routine with
+  status 0 at 140-215 s. Before the kill it opens/maps `forzahorizon6.exe:4` 184x: an NTFS alternate data stream;
+  Beer creates a plain file named "forzahorizon6.exe:4" on the ntfs-3g mount (the real stream is xattr user.4,
+  26388 bytes from Windows). Test: putting the real stream bytes in that file did not stop the exit (the protection
+  rewrote it); backup in /mnt/hdd2/beer-trace/fh6-ads-backup, original restored. ADS support (file:stream ->
+  user.<stream> xattr on ntfs-3g) is still a fidelity gap. Next: find the protection's decision input.
+  CORRECTION (user, 03:45): with the real runtime the warning no longer shows before the title, but it still appears
+  when Start Game is pressed (Gaming Services is first used then).
+  Cause (traced with the new BEER_API_TRACE=1 BEER_API_TRACE_MODULE=xgameruntime.dll): the real runtime is only a
+  client of the Gaming Services Windows service. After Start Game its thread loops ~34k times: RegGetValueW(HKLM\
+  Software\Microsoft\XboxLive, Sandbox) (absent on the Windows install too), CreateMutexExW/OpenSemaphoreW named
+  "Wlro_<pid>..." handshake, which nothing answers under Beer, then the game reports "Invalid Gaming Services".
+  Fix needs the service side: either Beer implements the GDK runtime APIs itself (XUser/XGameSave/XStore... behind
+  InitializeApiImpl/QueryApiImpl) or emulates the service endpoint. Large; not started.
+  2026-12-02 (evening): Proton comparison. The Steam build works on Proton Hotfix (Valve's FH6 changes are graphics /
+  black-window, wine commit a4366f6); its game folder ships Microsoft's signed xgameruntime.dll. THIS install's folder
+  xgameruntime.dll is unsigned, 869 KB, built 2026-05-12, no version resource (not Microsoft's; the game reads its
+  version resource). The game never falls back from the SEARCH_SYSTEM32 load (352k retries without a System32 copy).
+  CachyOS wine issue #5: the real runtime also needs GetCurrentPackagePath2, PackageFamilyNameFromFullName,
+  PackageNameAndPublisherIdFromFamilyName, RegQueryMultipleValuesW (Beer has none yet). Experiment
+  BEER_GDK_LOCAL_SERVICES=1 (HKLM GamingServices ForceUseLocalServices=1) with the real runtime: game stalls in the
+  intro video (no sign-in window, no runtime thread active). Control-socket client: /mnt/hdd2/beer-tools/scripts/beerctl.py.
+  2026-12-02 (night): Gaming Services emulation approved (opt-in, lazy, no resident service). Added the four
+  functions (+ GetCurrentPackageFullName/FamilyName/Path, unpackaged -> APPMODEL_ERROR_NO_PACKAGE) with contract tests;
+  local-services mode no longer stalls (title screen), Start Game still -> warning. Named semaphores were broken:
+  OpenSemaphoreW created a new semaphore and succeeded for any name (the runtime's Gaming-Services handshake "found" a
+  service that does not exist), CreateSemaphoreA/W/ExW ignored names. Now one reference-counted object per name,
+  ERROR_ALREADY_EXISTS / ERROR_FILE_NOT_FOUND as on Windows (test: named semaphores). Start Game still -> warning.
+  NEXT: trace the game <-> runtime boundary (wrap the API tables QueryApiImpl returns) to see which XUser/XGame*
+  call fails and with which HRESULT; then implement that service-side behaviour in-process (opt-in manager option).
+  2026-12-03: investigation. Proton: Valve's only FH6 change is the force_below window hack (wine a4366f6); Proton
+  issue #10000 shows QR-code Microsoft sign-in succeeding in-game under Proton (Steam build). With BEER_GDK_TRACE the
+  real (System32) runtime's InitializeApiImplEx2 returns 0x89240100 (options 3, retried ~130k times) / 0x8924010B
+  (options 2); it never reaches QueryApiImpl. Its init: GetCurrentPackagePath, MicrosoftGame.config next to the exe
+  (present: MSAAppId 000000004CE146F7, TitleId 7bf69384), validation with MSXML6 XMLSchemaCache60, then
+  CoCreateInstance(834366da-2d43-4fe3-8dcd-42ff2274bd0d, CLSCTX 5, IID d8adeeb3-9e06-4568-a634-d5e8dd1843ee) = the
+  Gaming Services broker. Fixed: RPCRT4 NdrDllGetClassObject was a generic stub returning S_OK without an object, so
+  msxml6's DllGetClassObject (which asks it first) returned no factory; now CLASS_E_CLASSNOTAVAILABLE. Native MSXML6
+  (BEER_NATIVE_MSXML6=1 + msxml6.dll/msxml6r.dll in /mnt/hdd2/beer-tools/fh6-system32) now creates the schema cache.
+  BEER_GDK_SERVICE_PROBE=1 answers the broker class with a logging object: the runtime QIs d8adeeb3 and calls slot 3
+  User's Proton 11.0-3 run of THIS install (~/steam-2483190.log, +loaddll,+ole,+module): Wine searched the game
+  folder before System32 and loaded the crack's xgameruntime.dll; steamclient/Secur32/Kerberos/MSV1_0 load, then the
+  process exits with nothing on screen. So Proton is not a working reference for this install (Beer gets further).
+  (ptr, 0, 0x46, out) first. Next: learn the broker interface (MIDL proxy format strings in gamingservicesproxy.dll
+  describe each method's parameters), then follow the calls; stop if any is a licence/entitlement query.
+  2026-12-03 (later): **REAL RUNTIME INITIALIZES (InitializeApiImplEx2 -> S_OK), title screen ~500 fps, no timed exit
+  in 240 s.** Stand-ins in platform/win32_gdk_trace.inc (all behind BEER_GDK_SERVICE_PROBE=1, created only when the
+  runtime asks): telemetry (d8adeeb3), WNF server/client (method 3 = HSTRING name of a service-owned named event),
+  GamePlatformXRuntimeService (register/unregister callback), GameCoreInitService (method 3 = runtime announces its
+  package full name), GrtsUsersSkuSpecificServer / IUsersXalServer (method 8 = auth-stack query, answered "undocked";
+  Connect -> one connection object answering Connection v1-9 + IUsersXalServerConnection; every user/token request
+  answers "no signed-in user" - NO user or token is invented), GameInviteService (idle registration),
+  GameCorePackageIo (method 3: exe path -> {optional HSTRING, package full name}; answered with the registered title),
+  GameCorePackageService V10 (recorder; method 32 = package enumeration, 80-byte record decoded, answered from the
+  game's MicrosoftGame.config). Platform fixes (general): CoCreateFreeThreadedMarshaler, RoGetAgileReference,
+  RoActivateInstance, CoGetApartmentType (follows CoInitializeEx), Co{In,De}crementMTAUsage (all were output-less
+  generic stubs -> crashes), Windows.Networking.Connectivity.NetworkInformation statics (status-changed event; queries
+  E_NOTIMPL), midl_proxy.py now reads WinRT-named (__x_) proxy tables. Tests: FTM, agile ref, apartment type.
+  Diagnostics: BEER_GDK_SERVICE_RECORD=<clsid>, BEER_GDK_WINRT_RECORD=<class,...> (logging recorders), GDK proxy now one
+  per object (was exhausted after 256 QueryApiImpl calls).
+  FIXED 2026-12-03: "Invalid Gaming Services Detected" came from the game's statically linked GDK code reading
+  HKLM\Software\Microsoft\GamingServices CurrentVersion/AvailableVersion. Real Windows stores the installed
+  xgameruntime.dll version there (0xa000065f425b8 = 10.0.26100.9656); Beer seeded the Windows build 10.0.19045.5371,
+  which is "older". reg_seed_gaming_services now reports the version of the xgameruntime.dll on BEER_DLL_PATH
+  (falls back to the old value without one). Start Game now goes on to FH6's "Sign In Required" dialog
+  (fh6-gsver.log): XUserAddAsync (obj7 slot 7/8, AddDefaultUserAllowingUI) -> UsersConnection1 method 6 ->
+  0x89245106 NO_DEFAULT_USER. STOPPED HERE ON PURPOSE: going on needs a real Xbox/Microsoft account sign-in
+  (XAL sign-in UI + tokens); Beer does not invent users or tokens. Decision for the user.
+  PackageService methods 8 ("",3,[out] HSTRING) and 15 (full name, [out] HSTRING, probably install path) still E_NOTIMPL.
+  Not provided on purpose: XblAuthManager (legacy docked sign-in), Windows.System.User (not needed so far).
+  Env: BEER_GDK_SERVICE_PROBE=1 BEER_NATIVE_MSXML6=1 BEER_DLL_PATH=/mnt/hdd2/beer-tools/fh6-system32:$HOME/.local/share/beer/runtime
+  2026-12-04: REAL XBOX SIGN-IN PATH (user chose it). With ForceUseLocalServices (BEER_GDK_LOCAL_SERVICES=1) the
+  runtime hosts its own XAL user service in-process; Beer provides what it needs, all opt-in:
+  - bcrypt ECDSA P-256/P-384 (GenerateKeyPair/Finalize/Export/Import/SignHash/VerifySignature): XAL's device proof key.
+    Missing ECDSA_P256 was the local-mode E_FAIL.
+  - HSTRING buffers + string ops (WindowsPreallocateStringBuffer etc.): output-less stubs crashed FHE01 after Start Game.
+  - Credential Manager (CredWrite/Read/Enumerate/Delete/Free) persisted in <prefix>/beer/credentials.bin (0600):
+    XAL's MSA ticket cache. CoCreateInstance(GlobalOptions).
+  - WinHTTP transport through libcurl (dlopen), only with BEER_WINHTTP_NETWORK=1; offline as before otherwise.
+    Logs verb/URL/status/size only. tests: make test-winhttp-transport; native_sync_contract_test covers the rest.
+  - BEER_XBOX_SIGNIN=1 (platform/win32_xbox_signin.inc): FH6 registers no remote-connect prompt handlers, so Beer
+    registers them on the first users provider (vtable slot 43, XUserPlatformRemoteConnectSetEventHandlers) and shows
+    the MSA device code: log line "[XBOX] Sign in to Xbox: open <url> and enter the code <code>", notify-send, xdg-open.
+  Verified: NSAL, device auth, SISU and the login.live.com device code all 200; code shown (fh6-noprobe.log).
+  BEER_GDK_SERVICE_PROBE is not needed in local mode (telemetry class 834366da CLASSNOTREG is tolerated).
+  NOT YET VERIFIED: everything after the player enters the code (XSTS, token+signature, XUserAddAsync result).
+  Manager: one switch "Xbox services and sign-in" sets BEER_GDK_LOCAL_SERVICES, BEER_XBOX_SIGNIN, BEER_WINHTTP_NETWORK,
+  BEER_NATIVE_MSXML6; xgameruntime.dll must be in "Extra runtime DLL folders". The GamingServices version lookup now
+  runs only with the GDK options.
+  2026-12-04 (later): user signed in with their own account (MSA device code -> token 200 -> SISU authorize -> XSTS
+  -> PlayFab LoginWithXbox all 200; the saved sign-in is reused silently on the next launch). Next crash (FHE01) was
+  the missing WinHttpWebSocket* API (rta.xboxlive.com, PlayFab SignalR): implemented over libcurl CONNECT_ONLY
+  (upgrade via option 114, CompleteUpgrade, Send/Receive incl. fragments, Close/Shutdown/QueryCloseStatus, async
+  notifications); tests: make test-winhttp-websocket. Both sockets connect (101).
+  Then "LOAD FAILED E:0-17". Correction: provider 37e56907 / iid bf2346b2 is XNetworking (not XGameSave).
+  xgameruntime refuses it in local-services mode (0x18014bb84: config+0x708 bit0 -> 0x8924010d), as it does
+  b884675d (AnalyticsInfo) and af406016 (Package). User chose: Beer provides the refused service, FH6 path only.
+  2026-12-04 (night): FH6 NOW REACHES THE GAME'S OWN SERVER AUTH; STOPPED THERE (licence, see below).
+  - platform/win32_xnetworking.inc: Beer's XNetworking (21-slot vtable, async results through the runtime's XAsync
+    provider 073b7dcb). Bug found on the way: XAsync-provider slot 22 is XTaskQueueTerminate(queue, wait, ...),
+    18 is XTaskQueueSubmitCallback, 19 SubmitDelayedCallback (f510/f530/f560 disassembly). Using 22 terminated
+    PlayFab's queue with wait=1 -> PFLocalUserLoginAsync never completed (the "LOADING... PLEASE WAIT" + self-exit).
+    The caller is PlayFabCore (RegisterConnectivityHintChanged after LoginWithXbox), not the runtime.
+  - BEER_XNET_TRACE=1: caller module+offset and guest stack return addresses for the XNetworking query.
+  - BEER_HC_TRACE=1: libHttpClient trace level verbose + client callback -> "[HC]" lines (PlayFab's own diagnostics).
+  - E:0-17 was PlayFab GameSave: with ForceUseLocalServices PlayFab treats GRTS as unavailable (also needs the key
+    HKLM\...\OneSettings\xbox\GamingRuntimeServices\Settings) and picks its in-process Win32 provider, which needs a
+    saveFolder; FH6 passes none. The GRTS route is a 17-function private Gaming Services interface (slots 33-49 of
+    provider 704c3f58 / iid ab4ae4fb, also refused locally) -- not taken. Instead, under BEER_GDK_LOCAL_SERVICES the
+    game's import of PlayFabGameSave!PFGameSaveFilesInitialize goes through beer_pfgs_initialize, which supplies
+    C:\Users\Player\AppData\Local\PlayFabGameSaves\<exe> when saveFolder (args+0x10) is empty (hook point:
+    beer_guest_import_wrap in the guest-export import branch). Sync then works (ListManifests, CreatePendingManifest
+    v:1, download). Note: this created a pending manifest in the account's PlayFab game-save store.
+  - Next: POST gameservices.fh6.forzamotorsport.net/Services/o.xtsw (X-Method Authenticate, XBL3.0 Authorization +
+    Signature, encrypted body) -> 401, then the game exits (TerminateProcess(self,0) from 0x14546dffb). This copy is
+    a Steam build with CODEX steam_emu + OnlineFix (FakeAppId=480, emulated ownership tickets). Getting past it means
+    the server accepting a fabricated ownership ticket: stopped per the user's rule. A legitimately owned copy is
+    needed to test further.
+    User reports the same copy plays on Windows, so the gap may be Beer-side after all. Checked: the game makes no
+    Steam ticket call through Beer's ISteamUser (OnlineFix supplies its own), so the Steam part should match Windows.
+    Xbox side: all cached tokens (device/title/user/XSTS incl. RP xboxliveauth.forzamotorsport.net) are well formed
+    but "ClientAttested": false. xgameruntime has a client-attested title-token request (DeviceToken + TitleId, used
+    when it has no RpsTicket; 0x1802a3597), but in local mode XAL gets all tokens from sisu.xboxlive.com/authorize and
+    never makes that request (tried: forcing the branch + dropping the cached Ttoken -> SISU refresh, still false).
+    Offline (BEER_WINHTTP_NETWORK=0): token refresh fails 0x89235106, no offline mode, same self-exit.
+    Open: what Windows' Gaming Services sends differently (attested device? different token path); no reference
+    trace available (Proton does not get this far).
+  2026-12-06: Windows evidence from the user (docs/fh6-windows-checklist.md; no decrypted auth capture): same
+    System32 xgameruntime 10.0.26100.9656 loaded, same TitleId 7bf69384 / MSAAppId 000000004CE146F7, Gaming
+    Services 39.118.30001.0; works with Steam running + Xbox app signed in, even with the Windows clock 5.5 h off.
+    With Beer's "use Steam session" option the game shows the Steam name (session for app 2483190) but Authenticate
+    still gets 401 x7 and the same self-exit. Remaining difference: OnlineFix's Steam ticket (FakeAppId 480 on
+    Windows) -- the copy's ownership path, not pursued. Retest only with an owned Steam copy.
+    Crash-report check: the latest available Manager log, `Forza_Horizon_6-20261206-002517.log`, shows swapchain
+    creation, seven HTTP 401 responses from the game service, then `NtTerminateProcess(self, 0)` on thread 50.
+    This run ended with a game-requested exit; the log does not show a segmentation fault or Vulkan device loss.
+    User clarified: the close occurred during loading after rendering, not while driving. This is consistent with
+    the latest log. The final shutdown caller is `0x14546dffb`; the termination callchain also includes the existing
+    worker/shutdown path. The 401 responses precede the exit but do not prove they triggered it or identify which
+    authentication input was rejected. No renderer rollback or forced-success authentication change is justified.
+- **2026-12-02 (02:50): FH6 TITLE SCREEN.** Nothing was visible because Beer gave the native surface to FH6's second
+  top-level window (a disabled WS_EX_TOOLWINDOW popup) while the swap chain presents to the main window; tool windows
+  are now surfaceless while a native window exists. The "exit" was the game itself: an "Invalid Gaming Services
+  Detected" warning (OK continues). Added GetPackagesByPackageFamily (Gaming Services 39.118.30001.0, Store
+  22610.1401.10.0; BEER_GAMING_SERVICES_VERSION) and HKLM\SOFTWARE\Microsoft\GamingServices (CurrentVersion /
+  AvailableVersion packed 10.0.19045.5371, LastPackageName). Verified via the control socket: screenshot shows the
+  warning, injected Enter -> "Enter Start Game" title screen at ~270 fps. Real keyboard events arrive
+  (BEER_INPUT_DIAGNOSTICS). The earlier "hardware-bound licence" conclusion was wrong: the fingerprint reads are real
+  but the shutdown followed the warning; re-check whether exit-100 still happens once past it.
+- **2026-12-02 (late night): native registry + device/FS controls; exit is a hardware-fingerprint check.**
+  Added Nt registry services (platform/win32_native_registry.inc: NtOpenKey(Ex)/NtCreateKey/NtQueryValueKey/
+  NtEnumerateValueKey/NtSetValueKey/NtDeleteValueKey/NtFlushKey/NtQueryKey/NtEnumerateKey over the Reg* layer;
+  \Registry\Machine -> HKLM, \Registry\User\<sid> -> HKCU; `BEER_NTREG_LOG=1`), NtDeviceIoControlFile /
+  NtFsControlFile (log each code once, fail with STATUS_INVALID_DEVICE_REQUEST in the IOSB),
+  NtSetInformationProcess(ProcessWorkingSetWatch 15/42). Registry key handles and file handles are now multiples of
+  4 (0x71000 + 4*slot, 0x70000000 + 4*slot via fh_handle/fh_index/fh_handle_in_range); CloseHandle/NtClose close
+  keys. Contract test: native registry. FH6's protection reads at start-up: SMBIOS (mssmbios\Data), MachineGuid,
+  MSLicensing\HardwareID, DigitalProductId, SoftwareProtectionPlatform, TPM, EhStorClass, IOCTL_STORAGE_QUERY_PROPERTY
+  (0x2d1400) and FSCTL_QUERY_USN_JOURNAL (0x900f4) on C:. With the calls answering, the same kill routine runs on
+  another thread with exit code 0 at ~2:40 instead of 100 at ~3:00: a hardware-bound licence decision. Stopped here.
+- **2026-12-02 (night): DLSS-G hang FIXED; exit-100 = protection delayed kill.** The render thread spun in
+  sl.dlss_g.dll `while (WaitForSingleObject(swapchain->GetFrameLatencyWaitableObject(), 0) == 0) {}`: DXGI's
+  waitable is a semaphore of free latency slots, BD12 returned an always-signaled manual event. Now a semaphore
+  (initial = max latency 1, max 16), one count returned per Present (bounded by the max latency; SetMaximumFrameLatency
+  raises it; closed with the swapchain) via `bd12_com_set_latency_semaphore`. FH6 renders with DLSS-G loaded (no
+  BEER_DLL_DENY needed). Exit 100: protection worker thread (entry 0x145369f9c, mode 3, one of three started at
+  boot) sleeps on its own event ~2.5 min, then enumerates/suspends/rewrites every thread and NtTerminateProcess(100);
+  the decision is inside the obfuscated protection code with no failing API in its trace. The install is not a Steam
+  copy (OnlineFix64.dll + steam_emu.ini); a Proton run outside Steam is killed by the protection after 2.5 s, so no
+  comparison yet. Not pursued further: may be the protection reacting to the crack. New: `BEER_SYSCALL_TRACE_THREAD=<wtid>`,
+  NtTerminateProcess(self) prints the thread and guest chain.
+- **2026-12-02 (later): FIRST FRAMES.** With `BEER_DLL_DENY=sl.dlss_g.dll` FH6 plays the intro Bink video and then
+  renders steadily (~500 fps, 3 min) until the exit-100 timer. Fixed on the way: ISteamApps slot 21
+  `GetLaunchQueryParam` returned NULL (game strlen("+connect" value) -> AV after the intro; now ""); `xaudio2_9.dll`
+  (and _8/_9redist) is no longer faked for LoadLibrary (the export-less stand-in made FH6 cache the module and later
+  call the missing XAudio2Create through NULL -> FHE01 after the intro); semaphore slots are reused through a FIFO free
+  queue (the single "last closed" hint leaked slots; FH6 exhausted 65536 in ~3 min). Contract tests: wait-all,
+  semaphore reuse, suspended-thread affinity.
+  OPEN A: with Streamline DLSS-G loaded (`sl.dlss_g.dll`), the game thread waits forever before the first frame
+  (event set once by itself via 0x28d23b0 render callback, second wait never satisfied; the DLSS-G worker spins on a
+  signaled manual event with 0 ms timeouts). `BEER_REFLEX=0` does not help; `BEER_NO_NVAPI=1` or denying sl.dlss_g
+  does. OPEN B: exit 100 from 0x14546dffb (protection code) at ~3:00 after start regardless of progress (also before
+  any frame); time-based.
+  New diagnostics: `BEER_DLL_DENY=a.dll,b.dll`; `BEER_EVENT_TRACE=<slot,..>`, `BEER_EVENT_TRACE_THREAD=<wtid>`,
+  `BEER_EVENT_TRACE_WAITER=<rva>`, `BEER_EVENT_TRACE_CREATOR=<rva>` (create/set/reset/consume call chains);
+  `BEER_API_TRACE=1 BEER_API_TRACE_THREAD=<wtid,..>` (every import call of those threads with return rva); the SIGUSR1
+  dump (`kill -USR1 <pid>`) reports waited thread handles; `BEER_DUMP_IMAGE=<file>` + SIGUSR1 dumps the decrypted
+  image (some functions stay encrypted in memory). dbg_dump_guest_callchain no longer faults at stack ends.
+- **2026-12-02: remaining SUD holes closed; PlayFab start-up stall fixed.** FH6 was again killed ~12 s in ("bad frame in
+  rt_sigreturn" at the fake-ntdll NtClose stub). Three causes: (1) `hooked_ntdll()` only recognised the old
+  `mov rax,imm64; jmp rax` thunks as unhooked, so with real 32-byte syscall stubs every Nt export looked hooked and
+  every CreateFileA/GetFileAttributesA went through the guest stub via `call_guest_nested` with the selector at 0;
+  the SYSCALL ran as Linux 0x55 creat / 0x3d wait4 / 0xF rt_sigreturn. It now compares against
+  `beer_win32_syscall_write_stub` output. This was also why the seccomp backstop broke RE8 (the backstop served those
+  calls properly, so the virtual-file path took real files): with the fix RE8 runs with BEER_GUEST_SECCOMP=1 and the
+  backstop logs 0 traps in RE8 and FH6 (`[SYSCALL] seccomp backstop:` lines report any future leak). (2)
+  `call_guest_nested` now blocks guest calls for the duration (saves/restores the selector). (3) Host calls served in
+  the SIGSYS handler returned through the shared `beer_win32_syscall_resume_rip` slot, clobbering a guest resumption a
+  handler had armed; they now return via `beer_win32_syscall_resume_rcx` (jmp *rcx, as SYSCALL leaves RCX). Unit test
+  added.
+  Start-up stall: main thread waited on thread 17, which (in PlayFabMultiplayerWin.dll) waited forever on its worker
+  thread 84, created CREATE_SUSPENDED and never resumed: PlayFab calls SetThreadAffinityMask before ResumeThread and
+  bails when it fails; Beer refused affinity for unstarted threads. Now stored and applied at start
+  (`pending_affinity`). The SIGUSR1 stack dump (`kill -USR1 <loader pid>`) now prints the state of a waited thread
+  handle. NEXT: FH6 still exits 100 at ~2.5 min with no Present; game thread 17 waits forever on auto event971
+  (rva 0x2911086 <- 0x290cc39), created just before the swapchain/Streamline events; its producer is unknown.
 - **2026-12-01 (later): silent kill FIXED — guest SYSCALLs ran as Linux system calls.** Kernel log showed
   `bad frame in rt_sigreturn` from RIP 0xfef611f4 = fake-ntdll NtClose stub: Windows service 0xF executed natively as
   Linux rt_sigreturn. Guest code ran with the SUD selector off because (a) the SIGSYS handler's host-code branch
@@ -7400,3 +8123,34 @@ file `e` appeared in PBZ's platform/steam during these runs (likely the same pat
   `make -j4` passed; existing unrelated compiler warnings remain. Build log: `/tmp/beer-fh6-qscan-build.log`.
 - First run of the rebuilt diagnostic exited on the known AV at 9.6 s, before the scheduled snapshot. Lane 8 again
   returned ordinary ~1 s timeouts. Log: `/tmp/beer-fh6-qscan.log`.
+
+### 2026-12-01/02 PBZ ray tracing: GPU hang fixed (shader identifiers across pipelines)
+- Root cause of the DispatchRays hang (InjectShadowedDirectionalLightRGS): PBZ builds each raygen shader into its own small
+  state object, writes the shader table with that object's identifier and dispatches with the full pipeline. D3D12 keeps a
+  shader's identifier equal across state objects; Vulkan group handles differ per pipeline, so the GPU jumped to a foreign
+  handle. Found with BEER_DXR_RAYGEN_CHECK=1 (record vs bound pipeline; names the owner pipeline). Ruled out on the way:
+  traversal (BEER_DXR_CULL0 still hung), the 3D image write (BEER_DXR_NOWRITE still hung), CB heap indices (BEER_DXR_CB_LOG:
+  correct TLAS + 3D UAV slots), BLAS refits (BEER_BD12_AS_FREEZE).
+- Fix (bd12_rtpipe.c): every live pipeline's group handles map to export names; at DispatchRays each CPU-readable table region
+  with a foreign handle is copied to command-allocator scratch (64-byte aligned) with the bound pipeline's handle of the same
+  export. BEER_DXR_SBT_TRANSLATE=0 disables. Tables only the GPU can read are not translated (none seen in PBZ so far).
+- Result: RT on at the title screen, 18000+ dispatches over 3 min with AddToStateObject-grown pipelines, no hang or device loss.
+  Gameplay visuals not yet checked by the user.
+
+### RDR2 (FitGirl v1311), 2026-12-15: random load failures traced to two Beer bugs
+- **Vulkan driver ran with guest system calls blocked.** Guest code calls the Vulkan thunks directly (no import
+  trampoline), so every NVIDIA driver system call went through the SIGSYS handler (~1M in 2 min), and the calls that
+  cannot run there (clone3 for driver threads, rt_sigreturn) were re-run natively with the selector left off. The game
+  then ran with its raw SYSCALLs executing as Linux system calls: futex errors, stack smashing, `bad_alloc` in
+  libnvidia-gpucomp, an Xid 31 MMU fault. `beer_vk_common` now unblocks guest calls for the driver call and blocks them
+  again on return (per-thread return-address stack). `BEER_VK_KEEP_SELECTOR=1` restores the old behaviour.
+- **GetAdaptersAddresses returned NULL DnsSuffix/Description/FriendlyName.** RDR2's protection measures them with an
+  inline wcslen (img+0x7165e04). The access violation reached EMP.dll's vectored handler, which treats every AV as its
+  own NULL-call trick (resume at `add rsp,0x198; ret`): the thread climbed its stack 0x1a0 at a time into garbage, and
+  the game died with ERROR:FFFFFFFF (its allocator freeing 0xb30f6af7, line 0x361) or a SIGILL on 0xff bytes. Windows
+  never returns NULL there; Beer now returns L"", "Ethernet Adapter"/"Wireless Network Adapter" and "Ethernet"/"Wi-Fi".
+- Result: the first run after the fix reached the settings menu at 60 fps with no faults. Needs several more runs and a
+  story-mode check.
+- Diagnostics: `BEER_VEH_LOG=1` (every vectored dispatch, registers of guest AVs, NULL-call frames),
+  `BEER_MSGBOX_DUMP_IMAGE=<dir>`, `BEER_FAULT_NODEFER=1`, `BEER_VKERR_ALL=1` (noisy: void commands log garbage),
+  `[UNHANDLED]` lines now show the faulting code bytes, `BEER_SYSCALL_HOST_STATS` logs host calls re-run natively.

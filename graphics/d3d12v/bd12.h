@@ -248,6 +248,8 @@ typedef struct BD12Buffer {
     uint32_t accel_count, accel_capacity;
     int zombie;                   /* released by the game, kept addressable until its heap goes (bd12_buffer_destroy) */
     struct BD12Buffer *zombie_next;
+    uint8_t mon_cat;              /* resource monitor category (BD12_MON_*) its size is counted under */
+    uint8_t mon_owned;            /* its heap (owned) is counted in g_bd12_mon_owned_bytes */
 } BD12Buffer;
 
 typedef struct BD12AccelStruct {
@@ -310,6 +312,8 @@ typedef struct BD12Image {
     int sparse;
     uint32_t sparse_block[3];     /* texels per tile: the D3D12 standard tile shape */
     uint32_t sparse_tail_lod;     /* first mip of the packed tail */
+    VkDeviceSize mon_bytes;       /* resource monitor: the driver's size for it, counted under mon_cat */
+    uint8_t mon_cat;
 } BD12Image;
 
 typedef struct {
@@ -401,6 +405,7 @@ typedef struct {
     VkBuffer db_buffer;
     VkDeviceMemory db_memory;
     VkDeviceAddress db_address;
+    VkDeviceSize table_windows;              /* sampler heaps: buffer offset of the table windows (0 = none) */
     /* Storage-buffer mode (bd12_heapdb.c, BEER_BD12_SSBO): 16 bytes per descriptor for shaders, {offset, size} of a
      * raw/structured view inside its aligned SSBO and its UAV counter address. Shader-visible heaps keep it in their
      * descriptor buffer (`meta_desc_offset`: the set-3 storage-buffer descriptor pointing at it). */
@@ -625,6 +630,7 @@ typedef struct {
     int depth_bias_enable;
     float depth_bias, depth_bias_clamp, slope_scaled_bias;
     int depth_test, depth_write;
+    int depth_bounds;             /* depth-bounds test on; the bounds are dynamic state (OMSetDepthBounds) */
     VkCompareOp depth_func;
     int stencil_test;
     VkStencilOpState stencil_front, stencil_back;
@@ -655,6 +661,7 @@ typedef struct {
     VkShaderStageFlags stages;    /* every stage the pipeline carries */
     int tessellated;              /* draws must use a patch list */
     int mesh;                     /* mesh/amplification pipeline: DispatchMesh only, no vertex input */
+    int depth_bounds;             /* created with the depth-bounds test and dynamic bounds */
     uint32_t root_push_bytes;     /* nonzero: root arguments as push constants (bd12_rootpush.c) */
     uint64_t root_layout_hash;
     const struct BD12DbLayout *db_layout; /* descriptor-buffer pipeline (layout owned by the device) */
@@ -681,7 +688,8 @@ enum {
     BD12_DIRTY_STENCIL = 1u << 6,
     BD12_DIRTY_PIPELINE = 1u << 7,
     BD12_DIRTY_SHADING_RATE = 1u << 8,
-    BD12_DIRTY_ALL = 0x1ffu
+    BD12_DIRTY_DEPTH_BOUNDS = 1u << 9,
+    BD12_DIRTY_ALL = 0x3ffu
 };
 
 typedef struct {
@@ -705,6 +713,7 @@ typedef struct {
     VkDescriptorSet bound_set;    /* set 0 last bound; valid while the pipeline is not dirty */
     float blend_constants[4];
     uint32_t stencil_ref;
+    float depth_bounds[2];        /* OMSetDepthBounds min, max (D3D12 default 0, 1) */
     /* RSSetShadingRate / RSSetShadingRateImage (zero = 1x1, passthrough, no image). */
     uint32_t shading_rate;        /* D3D12_SHADING_RATE: (log2 width << 2) | log2 height */
     uint32_t shading_combiners[2];/* D3D12_SHADING_RATE_COMBINER for per-primitive and image rates */
@@ -777,9 +786,21 @@ typedef struct BD12CmdList {
     /* Descriptor-buffer binding state (bd12_heapdb.c), [graphics, compute] where indexed. */
     const BD12DescriptorHeap *db_heaps[2];  /* heaps whose buffers are bound; NULL = none bound */
     uint8_t db_offsets_valid[2];
+    VkPipeline bound_compute;                /* compute pipeline last bound by bind_compute_db (0 = unknown) */
     const struct BD12DbLayout *db_static[2]; /* layout whose immutable samplers (set 2) are bound */
+    /* Root CBVs pushed as uniform buffers (bd12_db_push_cbvs): the address pushed last per binding and bind point. */
+    uint64_t cbv_pushed[2][32];
+    uint32_t cbv_pushed_valid[2];            /* bit i: cbv_pushed[point][i] is what the command buffer holds */
+    /* Sampler-table sets (bd12_db_bind_sampler_tables): the offset each set was last given, per bind point. */
+    VkDeviceSize sampler_set_offset[2][4];
+    uint32_t sampler_sets_valid[2];
     /* Barrier batching (bd12_cmd_barrier_batch_begin): one ResourceBarrier call becomes one vkCmdPipelineBarrier2. */
     int barrier_batching;
+    /* Occlusion queries recorded inside render passes (BEER_BD12_QUERY_IN_PASS, bd12_cmd_begin_query_in_pass):
+     * state 1 begun by the title but not yet in Vulkan (waits for the next draw), 2 active inside the open pass,
+     * 3 ended early because the pass closed first. */
+    struct { VkQueryPool pool; uint32_t index, state; } pass_queries[8];
+    uint32_t pass_query_count;
     uint32_t batch_image_count;
     VkImageMemoryBarrier2 batch_images[32];
     VkMemoryBarrier2 batch_memory;            /* buffer and UAV barriers merged; srcStageMask 0 = none */
@@ -803,7 +824,12 @@ typedef struct BD12CmdList {
     BD12FlightOp op_flight[BD12_FLIGHT_OPS];
     uint64_t op_count;
     struct BD12GpuProfList *gpuprof;   /* BEER_BD12_GPU_PROF: per-list timestamp pools (bd12_gpuprof.c) */
+    struct BD12AsBatch *as_batch;      /* acceleration-structure builds waiting to be recorded as one call */
+    uint32_t mon_draws, mon_dispatches;   /* resource monitor: recorded since the list began */
 } BD12CmdList;
+/* Records the queued acceleration-structure builds of `list` (one vkCmdBuildAccelerationStructuresKHR); every other
+ * recording first calls this (bd12_raytracing.c). */
+void bd12_as_batch_flush(BD12CmdList *list);
 
 /* Device ------------------------------------------------------------- */
 BD12Device *bd12_device_create(void);
@@ -972,6 +998,13 @@ int bd12_cmd_push_root_arguments(BD12CmdList *list, BD12BindState *state, VkPipe
 /* Binds the heap mirror set (set 1) with the sampler heap the list has bound. */
 int bd12_mirror_bind(BD12CmdList *list, VkPipelineBindPoint point, VkPipelineLayout layout);
 void bd12_compute_pipeline_destroy(BD12ComputePipeline *pipeline);
+/* BEER_BD12_PIPE_STATS=all|<hash>[,<hash>...] (diagnostic, bd12_cmd.c): driver register/instruction statistics of
+ * those pipelines (VK_KHR_pipeline_executable_properties), printed as [PIPESTATS] lines after creation. Compute
+ * pipelines take their hash from g_bd12_stats_hash, set around their creation. Hashes match on their low 56 bits
+ * (the form BEER_BD12_GPU_PROF prints). */
+extern __thread uint64_t g_bd12_stats_hash;
+VkPipelineCreateFlags bd12_pipe_stats_flags(uint64_t hash);
+void bd12_pipe_stats_log(BD12Device *device, VkPipeline pipeline, uint64_t hash, const char *kind);
 void bd12_cmd_dispatch(BD12CmdList *list, BD12ComputePipeline *pipeline,
                        const void *push, uint32_t x, uint32_t y, uint32_t z);
 
@@ -1072,6 +1105,10 @@ void bd12_cmd_set_index_buffer(BD12CmdList *list, uint64_t gpu_va,
                                uint32_t size, VkIndexType type);
 void bd12_cmd_set_blend_constants(BD12CmdList *list, const float rgba[4]);
 void bd12_cmd_set_stencil_ref(BD12CmdList *list, uint32_t ref);
+void bd12_cmd_set_depth_bounds(BD12CmdList *list, float min, float max);
+/* Depth-bounds test (OPTIONS2.DepthBoundsTestSupported, OMSetDepthBounds): opt-in BEER_BD12_DEPTH_BOUNDS=1 where the
+ * Vulkan device has depthBounds. */
+int bd12_depth_bounds_enabled(void);
 /* ID3D12GraphicsCommandList5::RSSetShadingRate (combiners may be NULL) and RSSetShadingRateImage (NULL clears). */
 void bd12_cmd_set_shading_rate(BD12CmdList *list, uint32_t rate, const uint32_t *combiners);
 void bd12_cmd_set_shading_rate_image(BD12CmdList *list, struct BD12Image *image);
@@ -1113,6 +1150,8 @@ void bd12_cmd_clear_dsv(BD12CmdList *list, const BD12Descriptor *dsv,
                         const VkRect2D *rects);
 
 /* D3D12_RESOURCE_STATES -> Vulkan synchronization2 stage/access. */
+VkPipelineStageFlags2 bd12_all_stages_no_indirect(void);
+void bd12_cmd_indirect_sync(BD12CmdList *list);
 void bd12_state_sync(uint32_t state, int is_source,
                      VkPipelineStageFlags2 *stage, VkAccessFlags2 *access);
 
@@ -1183,6 +1222,9 @@ void bd12_cmd_copy_image_to_buffer(BD12CmdList *list, BD12Buffer *dst,
 void bd12_cmd_copy_image(BD12CmdList *list, BD12Image *dst, BD12ImagePoint at,
                          BD12Image *src, BD12ImagePoint from, uint32_t width,
                          uint32_t height, uint32_t depth);
+void bd12_cmd_copy_image_depth_stencil(BD12CmdList *list, BD12Image *dst, BD12ImagePoint at,
+                                       BD12Image *src, BD12ImagePoint from, uint32_t width,
+                                       uint32_t height, uint32_t depth);
 
 /* Image and sampler descriptors. */
 int bd12_descriptor_write_image_srv_aspect(BD12DescriptorHeap *heap, uint32_t index,
@@ -1306,6 +1348,21 @@ void bd12_hitch_present(void);
 extern uint64_t g_bd12_cmd_counts[4];
 enum { BD12_COUNT_BARRIER, BD12_COUNT_RENDER_PASS, BD12_COUNT_SUBMIT };
 
+/* Resource monitor (the manager's Monitor page, {"cmd":"monitor"}): live bytes and counts of every buffer and image
+ * by kind. Updated once per create/destroy with relaxed atomics; nothing runs per frame. */
+enum { BD12_MON_TEXTURE, BD12_MON_RENDER_TARGET, BD12_MON_DEPTH, BD12_MON_STORAGE_IMAGE, BD12_MON_STREAMED_TEXTURE,
+       BD12_MON_BUFFER, BD12_MON_UPLOAD, BD12_MON_READBACK, BD12_MON_STREAMED_BUFFER, BD12_MON_RAYTRACING,
+       BD12_MON_INTERNAL, BD12_MON_COUNT };
+extern uint64_t g_bd12_mon_bytes[BD12_MON_COUNT], g_bd12_mon_count[BD12_MON_COUNT];
+extern uint64_t g_bd12_mon_owned_bytes;   /* heaps owned by committed resources (the rest are the game's heaps) */
+extern uint64_t g_bd12_mon_placed_bytes;  /* resources placed in the game's heaps */
+extern uint64_t g_bd12_mon_draws, g_bd12_mon_dispatches;   /* recorded, summed when each list closes */
+/* Allocations made by this thread while it is >= 0 go to that category (Beer's own rings and readbacks). */
+extern __thread int t_bd12_mon_tag;
+void bd12_mon_retag_buffer(BD12Buffer *buffer, int category);
+/* Writes the monitor's "gpu_memory" JSON object (no trailing newline). Returns the length. */
+size_t bd12_monitor_json(char *out, size_t size);
+
 
 /* Work BD12 silently could not execute. Every site that skips a draw or
  * dispatch increments a counter; the totals are reported on stderr every few
@@ -1385,6 +1442,17 @@ void bd12_db_bind(BD12CmdList *list, VkPipelineBindPoint point, const BD12DbLayo
 /* Binding-state invalidation: `which` 0 = graphics, 1 = compute. */
 void bd12_cmd_invalidate_point(BD12CmdList *list, int which);
 int bd12_db_accel_in_heap(const BD12Device *device);
+/* The push-descriptor set root CBVs are bound in as uniform buffers (binding = root descriptor slot), 0 when root
+ * CBVs stay GPU addresses in the push block. Opt-in: BEER_BD12_CBV_PUSH=1. */
+uint32_t bd12_db_cbv_push_set(const BD12Device *device);
+/* First set index of the sampler-table sets, 0 when sampler tables are read from the heap array (default).
+ * Opt-in: BEER_BD12_SAMPLER_SETS=1. */
+uint32_t bd12_db_sampler_table_set(const BD12Device *device);
+void bd12_db_bind_sampler_tables(BD12CmdList *list, VkPipelineBindPoint point, const struct BD12DbLayout *layout,
+                                 const BD12BindState *state);
+/* Pushes the root CBVs of `state` that differ from what the list holds for this bind point. */
+void bd12_db_push_cbvs(BD12CmdList *list, VkPipelineBindPoint point, const struct BD12DbLayout *layout,
+                       const BD12BindState *state);
 int bd12_db_ssbo(const BD12Device *device, uint32_t *alignment);
 int bd12_db_split_raw(const BD12Device *device);
 void bd12_rp_trace_record(BD12CmdList *list, const BD12BindState *state, uint64_t shader_hash);
@@ -1399,6 +1467,12 @@ void bd12_rp_trace_submit(const BD12CmdList *list);
 void bd12_cmd_invalidate_bindings(BD12CmdList *list);
 /* Barrier batching: between begin and end, image, buffer and global barriers are collected and recorded as one
  * dependency (ending rendering once). Outside a batch they are recorded immediately. */
+int bd12_query_in_pass_enabled(void);
+int bd12_cmd_begin_query_in_pass(BD12CmdList *list, VkQueryPool pool, uint32_t index);
+void bd12_cmd_pass_queries_start(BD12CmdList *list);
+void bd12_cmd_pass_queries_stop(BD12CmdList *list);
+void bd12_cmd_reset_queries(BD12CmdList *list, VkQueryPool pool, uint32_t first, uint32_t count);
+void bd12_cmd_end_rendering_only(BD12CmdList *list);   /* without recording deferred barriers */
 void bd12_cmd_barrier_batch_begin(BD12CmdList *list);
 void bd12_cmd_barrier_batch_end(BD12CmdList *list);
 void bd12_cmd_barrier_flush(BD12CmdList *list);
@@ -1417,6 +1491,9 @@ static inline void bd12_cmd_note_set_binding(BD12CmdList *list, int which)
 {
     list->db_offsets_valid[which] = 0;
     list->db_static[which] = NULL;
+    list->cbv_pushed_valid[which] = 0;
+    list->sampler_sets_valid[which] = 0;
+    if (which) list->bound_compute = VK_NULL_HANDLE;
     bd12_cmd_push_disturbed(list);
 }
 /* Before a draw/dispatch outside rendering: creates the bound heap's mirror
@@ -1562,5 +1639,12 @@ void bd12_gpuprof_list_end(BD12CmdList *list);
 void bd12_gpuprof_list_destroy(BD12CmdList *list);
 void bd12_gpuprof_report(void);
 void bd12_cbt_handle(const char *cmd, const char *request, char *out, size_t size);
+
+/* bd12_translate.c: bindless descriptor-index clamp (BEER_BD12_HEAP_CLAMP, default on) and the module helper using it. */
+int bd12_heap_clamp_enabled(void);
+uint32_t *bd12_spv_heap_clamp(const uint32_t *in, size_t bytes, size_t *out_bytes);
+VkResult bd12_create_shader_module(BD12Device *device, const uint32_t *code, size_t bytes, VkShaderModule *module);
+uint64_t bd12_spv_hash_now_ns(void);
+void bd12_spv_hash_pipeline(const char *kind, uint64_t start_ns);
 
 #endif

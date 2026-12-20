@@ -10,14 +10,8 @@
 
 static VkShaderModule make_module(BD12Device *device, const BD12ShaderCode *code)
 {
-    VkShaderModuleCreateInfo info = {
-        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-        .codeSize = code->spirv_bytes,
-        .pCode = code->spirv
-    };
     VkShaderModule module = VK_NULL_HANDLE;
-    if (device->vk.CreateShaderModule(device->device, &info, NULL, &module) !=
-        VK_SUCCESS)
+    if (bd12_create_shader_module(device, code->spirv, code->spirv_bytes, &module) != VK_SUCCESS)
         return VK_NULL_HANDLE;
     return module;
 }
@@ -409,7 +403,10 @@ layout_done:;
         .depthCompareOp = desc->depth_func,
         .stencilTestEnable = desc->stencil_test,
         .front = desc->stencil_front,
-        .back = desc->stencil_back
+        .back = desc->stencil_back,
+        .depthBoundsTestEnable = desc->depth_bounds,
+        .minDepthBounds = 0.0f,
+        .maxDepthBounds = 1.0f
     };
     VkPipelineColorBlendAttachmentState blend_attachments[BD12_MAX_RENDER_TARGETS];
     VkBool32 any_logic = VK_FALSE;
@@ -435,7 +432,7 @@ layout_done:;
         .attachmentCount = desc->rt_count,
         .pAttachments = blend_attachments
     };
-    VkDynamicState dynamic_states[7] = {
+    VkDynamicState dynamic_states[8] = {
         VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT,
         VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT,
         VK_DYNAMIC_STATE_BLEND_CONSTANTS,
@@ -450,6 +447,12 @@ layout_done:;
     const int vrs = device->CmdSetFragmentShadingRateKHR != NULL;
     const int vrs_image = vrs && device->modern->vrs_tier >= 2;
     if (vrs) dynamic_states[dynamic_count++] = VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR;
+    if (desc->depth_bounds) dynamic_states[dynamic_count++] = VK_DYNAMIC_STATE_DEPTH_BOUNDS;
+    gp->depth_bounds = desc->depth_bounds;
+    if (desc->depth_bounds) {
+        static int logged;
+        if (!logged++) fprintf(stderr, "[BD12] pipeline with the depth-bounds test created\n");
+    }
     VkPipelineDynamicStateCreateInfo dynamic = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
         .dynamicStateCount = dynamic_count,
@@ -476,7 +479,8 @@ layout_done:;
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
         .pNext = &rendering,
         .flags = (db ? VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT : 0) |
-                 (vrs_image ? VK_PIPELINE_CREATE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR : 0),
+                 (vrs_image ? VK_PIPELINE_CREATE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR : 0) |
+                 bd12_pipe_stats_flags(gp->shader_hash),
         .stageCount = stage_count,
         .pStages = shader_stages,
         .pVertexInputState = mesh ? NULL : &vertex_input,
@@ -491,11 +495,16 @@ layout_done:;
         .layout = gp->layout
     };
     BD12_PROF_BEGIN();
+    const uint64_t spv_hash_start = bd12_spv_hash_now_ns();
     VkResult result = device->vk.CreateGraphicsPipelines(
         device->device, bd12_pipeline_cache_acquire(device), 1, &info, NULL, &gp->pipeline);
     bd12_pipeline_cache_release();
+    bd12_spv_hash_pipeline("gfx", spv_hash_start);
     BD12_PROF_END(BD12_PROF_PSO_VK);
-    if (result == VK_SUCCESS) bd12_pipeline_cache_note_new(device);
+    if (result == VK_SUCCESS) {
+        bd12_pipeline_cache_note_new(device);
+        bd12_pipe_stats_log(device, gp->pipeline, gp->shader_hash, "gfx");
+    }
     beer_vulkan_record_result(result, "BD12 graphics pipeline");
     if (result != VK_SUCCESS) goto fail;
     for (int i = 0; i < STAGES; ++i)
@@ -592,6 +601,25 @@ void bd12_cmd_set_render_targets(BD12CmdList *list,
 {
     BD12GfxState *g = &list->gfx;
     if (rtv_count > BD12_MAX_RENDER_TARGETS) rtv_count = BD12_MAX_RENDER_TARGETS;
+    /* BEER_BD12_RT_KEEP=1 (opt-in): setting the render targets the open pass already renders to keeps the pass open.
+     * Unreal Engine 4 calls OMSetRenderTargets around nearly every draw with unchanged targets; ending the pass each
+     * time cost SIFU 7,600 passes per frame for 16,000 draws, each reloading its full-screen attachments. */
+    static int keep = -1;
+    if (keep < 0) {
+        const char *v = getenv("BEER_BD12_RT_KEEP");
+        keep = v && *v && strcmp(v, "0");
+        if (keep) fprintf(stderr, "[BD12] render passes stay open when the same render targets are set again\n");
+    }
+    if (keep && g->rendering && rtv_count == g->rtv_count &&
+        (dsv && dsv->kind == BD12_DESC_DSV) == (g->has_dsv != 0) &&
+        (!g->has_dsv || !memcmp(dsv, &g->dsv, sizeof(*dsv)))) {
+        uint32_t i = 0;
+        for (; i < rtv_count; ++i) {
+            BD12Descriptor zero; memset(&zero, 0, sizeof(zero));
+            if (memcmp(rtvs[i] ? rtvs[i] : &zero, &g->rtv[i], sizeof(zero))) break;
+        }
+        if (i == rtv_count) return;
+    }
     bd12_cmd_end_rendering(list);
     g->rtv_count = rtv_count;
     memset(g->rtv, 0, sizeof(g->rtv));
@@ -689,6 +717,23 @@ void bd12_cmd_set_stencil_ref(BD12CmdList *list, uint32_t ref)
     list->gfx.dirty |= BD12_DIRTY_STENCIL;
 }
 
+int bd12_depth_bounds_enabled(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("BEER_BD12_DEPTH_BOUNDS");
+        on = v && *v && strcmp(v, "0") && beer_vulkan_enabled_features()->depthBounds;
+    }
+    return on;
+}
+
+void bd12_cmd_set_depth_bounds(BD12CmdList *list, float min, float max)
+{
+    list->gfx.depth_bounds[0] = min;
+    list->gfx.depth_bounds[1] = max;
+    list->gfx.dirty |= BD12_DIRTY_DEPTH_BOUNDS;
+}
+
 void bd12_cmd_set_shading_rate(BD12CmdList *list, uint32_t rate, const uint32_t *combiners)
 {
     if (!list->device->CmdSetFragmentShadingRateKHR) return;
@@ -728,9 +773,49 @@ void bd12_cmd_set_shading_rate_image(BD12CmdList *list, BD12Image *image)
 
 /* Rendering scopes ---------------------------------------------------------------- */
 
-void bd12_cmd_end_rendering(BD12CmdList *list)
+/* Ends the open render pass, then records barriers that BEER_BD12_BARRIER_DEFER kept pending (bd12_cmd_barrier_flush):
+ * every command that does GPU work outside a render pass calls this first, so pending barriers land right before it. */
+void __attribute__((noinline)) bd12_cmd_end_rendering(BD12CmdList *list)
+{
+    bd12_cmd_end_rendering_only(list);
+    if (!list->barrier_batching && (list->batch_image_count || list->batch_memory.srcStageMask))
+        bd12_cmd_barrier_flush(list);
+}
+
+/* BEER_BD12_PASS_SITES=1 (diagnostic): counts which code ends render passes (the caller of bd12_cmd_end_rendering and
+ * its caller), printed as loader offsets every 20,000 passes; resolve with addr2line -e loader. */
+#include <dlfcn.h>
+static void pass_site_note(void *a, void *b, void *c)
+{
+    static struct { void *a, *b, *c; uint64_t n; } sites[64];
+    static uint64_t total;
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lock);
+    uint32_t i = 0;
+    for (; i < 64 && sites[i].n && (sites[i].a != a || sites[i].b != b || sites[i].c != c); ++i) {}
+    if (i < 64) { sites[i].a = a; sites[i].b = b; sites[i].c = c; sites[i].n++; }
+    if (!(++total % 20000)) {
+        Dl_info info; uintptr_t base = 0;
+        if (dladdr((void *)pass_site_note, &info)) base = (uintptr_t)info.dli_fbase;
+        fprintf(stderr, "[PASS SITES] %llu passes ended:", (unsigned long long)total);
+        for (uint32_t k = 0; k < 64 && sites[k].n; ++k)
+            if (sites[k].n * 50 >= total)
+                fprintf(stderr, " %llu@%lx<%lx<%lx", (unsigned long long)sites[k].n,
+                        (unsigned long)((uintptr_t)sites[k].a - base), (unsigned long)((uintptr_t)sites[k].b - base), (unsigned long)((uintptr_t)sites[k].c - base));
+        fprintf(stderr, "\n");
+    }
+    pthread_mutex_unlock(&lock);
+}
+
+void __attribute__((noinline)) bd12_cmd_end_rendering_only(BD12CmdList *list)
 {
     if (!list->gfx.rendering) return;
+    if (list->pass_query_count) bd12_cmd_pass_queries_stop(list);
+    {
+        static int on = -1;
+        if (on < 0) { const char *v = getenv("BEER_BD12_PASS_SITES"); on = v && *v && strcmp(v, "0"); }
+        if (on) pass_site_note(__builtin_return_address(0), __builtin_return_address(1), __builtin_return_address(2));
+    }
     list->device->vk.CmdEndRendering(list->command_buffer);
     list->gfx.rendering = 0;
     if (getenv("BEER_BD12_CAPTURE_DEBUG") && bd12_trace_active()) fprintf(stderr, "[CAPTURE] end rendering cap=%u\n", list->gfx.cap_rtv_count);
@@ -749,6 +834,7 @@ static void begin_rendering_for(BD12CmdList *list,
                                 int clear_stencil, float depth,
                                 uint32_t stencil, int with_shading_rate)
 {
+    bd12_cmd_end_rendering(list);   /* records barriers kept pending (BEER_BD12_BARRIER_DEFER) before the pass */
     BD12Device *device = list->device;
     VkRenderingAttachmentInfo colors[BD12_MAX_RENDER_TARGETS];
     VkRenderingAttachmentInfo depth_info = {
@@ -847,12 +933,16 @@ static void begin_rendering_for(BD12CmdList *list,
         list->gfx.cap_hash = list->gfx.pipeline ? list->gfx.pipeline->shader_hash : 0;
     }
     g_bd12_cmd_counts[BD12_COUNT_RENDER_PASS]++;
+    bd12_gpuprof_mark(list, 250, 0);   /* runs mode: draws of a new render pass start a new run */
+    bd12_cmd_indirect_sync(list);      /* indirect draws of this pass read arguments written before it */
     device->vk.CmdBeginRendering(list->command_buffer, &info);
 }
 
 static void begin_draw_rendering(BD12CmdList *list)
 {
     BD12GfxState *g = &list->gfx;
+    /* Barriers kept pending (BEER_BD12_BARRIER_DEFER) must precede this draw: end the pass, record them, start again. */
+    if (list->batch_image_count || list->batch_memory.srcStageMask) bd12_cmd_end_rendering(list);
     if (g->rendering) return;
     begin_rendering_for(list, g->rtv, g->rtv_count, g->has_dsv ? &g->dsv : NULL,
                         0, NULL, 0, 0, 0.0f, 0, 1);
@@ -875,6 +965,7 @@ static int prepare_graphics(BD12CmdList *list, int mesh)
     BD12Device *device = list->device;
     BD12GfxState *g = &list->gfx;
     g->cap_draws++;
+    list->mon_draws++;
     BD12GraphicsPipeline *gp = g->pipeline;
     if (!gp || (!list->graphics.root_signature && !list->resolve_hook)) {
         BD12_DROP(BD12_DROP_DRAW_NO_STATE);
@@ -924,6 +1015,7 @@ static int prepare_graphics(BD12CmdList *list, int mesh)
             return 0;
         }
         begin_draw_rendering(list);
+        if (list->pass_query_count) bd12_cmd_pass_queries_start(list);
         if (g->dirty & BD12_DIRTY_PIPELINE)
             device->vk.CmdBindPipeline(list->command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, gp->pipeline);
         g->bound_set = VK_NULL_HANDLE;
@@ -948,6 +1040,7 @@ static int prepare_graphics(BD12CmdList *list, int mesh)
         return 0;
     }
     begin_draw_rendering(list);
+    if (list->pass_query_count) bd12_cmd_pass_queries_start(list);
     VkCommandBuffer cb = list->command_buffer;
     if (g->dirty & BD12_DIRTY_PIPELINE)
         device->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -1015,6 +1108,9 @@ static int prepare_draw_state(BD12CmdList *list)
     if (g->dirty & BD12_DIRTY_STENCIL)
         device->vk.CmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_AND_BACK,
                                           g->stencil_ref);
+    /* Dynamic only in pipelines created with the test: set when such a pipeline is (re)bound or the bounds change. */
+    if (gp->depth_bounds && (g->dirty & (BD12_DIRTY_DEPTH_BOUNDS | BD12_DIRTY_PIPELINE)))
+        device->vk.CmdSetDepthBounds(cb, g->depth_bounds[0], g->depth_bounds[1]);
     if ((g->dirty & BD12_DIRTY_SHADING_RATE) && device->CmdSetFragmentShadingRateKHR) {
         /* D3D12_SHADING_RATE and Vulkan's fragment size share the log2 encoding; D3D12_SHADING_RATE_COMBINER
          * PASSTHROUGH, OVERRIDE, MIN, MAX, SUM map to KEEP, REPLACE, MIN, MAX, MUL (a sum of log2 sizes is a

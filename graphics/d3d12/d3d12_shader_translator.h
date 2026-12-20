@@ -99,8 +99,39 @@ typedef struct {
                                   * {offset, size} (16-byte records) and the UAV counter address (bytes 8-15);
                                   * 4 = split raw/typed: heap SSBOs are read from set 4 binding 0 instead of set 0 */
     uint32_t ssbo_alignment;     /* the SSBO base alignment the offsets correct for */
+    uint32_t cbv_push_set;       /* nonzero: root CBVs are uniform buffers in this (push-descriptor) set, binding =
+                                  * the parameter's push_index; 0: GPU addresses in the push block */
+    uint32_t sampler_table_set;  /* nonzero: sampler tables are their own sets, starting at this set index (the Nth
+                                  * sampler table of the signature is set sampler_table_set + N). Each is
+                                  * BEER_SAMPLER_TABLE_SLOTS single sampler bindings placed at the table's start in
+                                  * the sampler heap, so binding = the sampler's offset in its table and the shader
+                                  * needs no computed index. On NVIDIA a dispatch whose shader indexes a sampler
+                                  * array dynamically costs ~2.6 us of GPU time even when it is empty (0.24 us with
+                                  * a fixed binding). 0: samplers are read from the heap array (set 1). */
     uint64_t hash;               /* of everything above that affects translation */
 } BeerD3D12RootLayout;
+#define BEER_SAMPLER_TABLE_SETS 4u
+#define BEER_SAMPLER_TABLE_SLOTS 32u
+/* Which sampler-table set root parameter `param` uses (0..BEER_SAMPLER_TABLE_SETS-1), or -1: not a sampler table,
+ * or sampler table sets are off. A sampler past BEER_SAMPLER_TABLE_SLOTS in its table still reads the heap array. */
+static inline int beer_root_sampler_table_ordinal(const BeerD3D12RootLayout *rl, uint32_t param)
+{
+    if (!rl || !rl->sampler_table_set || param >= rl->param_count) return -1;
+    int ordinal = -1;
+    for (uint32_t i = 0; i <= param; ++i) {
+        const BeerD3D12RootParam *p = &rl->params[i];
+        if (p->type != 0u /* BEER_ROOT_TABLE */ || !p->range_count) continue;
+        int fits = 1;
+        for (uint32_t r = 0; r < p->range_count; ++r) {
+            const BeerD3D12RootRange *rr = &p->ranges[r];
+            if (rr->type != 3u /* BEER_D3D12_SHADER_DESCRIPTOR_SAMPLER */) fits = 0;
+        }
+        if (!fits) { if (i == param) return -1; continue; }
+        ++ordinal;
+        if (i == param) return ordinal < (int)BEER_SAMPLER_TABLE_SETS ? ordinal : -1;
+    }
+    return -1;
+}
 #define BEER_HEAP_MODEL_CLASSES 0u
 #define BEER_HEAP_MODEL_MUTABLE 1u
 

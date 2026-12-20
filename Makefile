@@ -11,7 +11,7 @@ TARGET = loader
 
 AUDIO_SRCS = audio/audio_backend.c audio/wasapi_compat.c
 MEDIA_SRCS = media/media_foundation.c media/media_session.c
-PLATFORM_SRCS = platform/beer_env.c platform/xwayland_backend.c platform/win32_environment.c platform/win32_shared_data.c platform/win32_apiset.c platform/win32_bcrypt.c platform/win32_version.c platform/win32_winhttp_url.c platform/win32_winhttp.c platform/win32_full_path.c platform/win32_gdi.c platform/win32_gdiplus.c platform/win32_resource.c platform/win32_address_wait.c platform/win32_registered_message.c platform/win32_tsf.c platform/beer_time.c platform/beer_control.c platform/beer_memory.c platform/beer_objects.c platform/beer_overlay.c platform/beer_post.c platform/beer_capture.c platform/beer_gpu_stats.c \
+PLATFORM_SRCS = platform/beer_env.c platform/xwayland_backend.c platform/win32_environment.c platform/win32_shared_data.c platform/win32_apiset.c platform/win32_bcrypt.c platform/win32_version.c platform/win32_winhttp_url.c platform/win32_winhttp.c platform/win32_full_path.c platform/win32_gdi.c platform/win32_gdiplus.c platform/win32_resource.c platform/win32_address_wait.c platform/win32_registered_message.c platform/win32_tsf.c platform/beer_time.c platform/beer_control.c platform/beer_memory.c platform/beer_objects.c platform/beer_overlay.c platform/beer_post.c platform/beer_capture.c platform/beer_gpu_stats.c platform/beer_gamepad.c platform/beer_evdev.c \
 				platform/win32_nt_section.c platform/win32_virtual_memory.c platform/win32_entry.c platform/win32_onexit.c platform/win32_crt_init.c \
                 platform/x64_fault_emulation.c platform/win32_vectored_exception.c platform/win32_unwind.c \
 				platform/win32_seh.c platform/win32_syscall.c platform/beer_message_dialog.c platform/beer_steam_session.c platform/beer_steam_mms.c platform/beer_icon_png.c platform/win32_native_heap.c platform/win32_sddl.c platform/win32_shell_strings.c platform/win32_variant.c platform/win32_schannel.c platform/wow32_math.c
@@ -26,7 +26,13 @@ VULKAN_SRCS = renderer/vulkan/vulkan_context.c \
                renderer/vulkan/vulkan_renderer.c \
                renderer/vulkan/vulkan_graphics.c \
                renderer/vulkan/vulkan_indexed_renderer.c
-GRAPHICS_SRCS = graphics/d3d11/d3d11_impl.c \
+# Beer shader compiler (experimental DXIL -> SPIR-V, BEER_SHADER_TRANSLATOR=beer|beer-strict)
+BSC_SRCS = graphics/d3d12/bsc/bsc.c graphics/d3d12/bsc/bsc_bitcode.c graphics/d3d12/bsc/bsc_ir.c \
+           graphics/d3d12/bsc/bsc_dxil.c graphics/d3d12/bsc/bsc_cfg.c graphics/d3d12/bsc/bsc_spirv.c \
+           graphics/d3d12/bsc/bsc_emit.c
+GRAPHICS_SRCS = $(BSC_SRCS) \
+                graphics/d3dcompiler/d3d_reflect.c \
+                graphics/d3d11/d3d11_impl.c \
                 graphics/d3d12/d3d12_api.c \
                 graphics/d3d12/d3d12_shader_translator.c \
                 graphics/d3d12/d3d12_dxil_translator.c \
@@ -43,7 +49,7 @@ GRAPHICS_SRCS = graphics/d3d11/d3d11_impl.c \
                 graphics/opengl/bgl_entries_gen.c graphics/opengl/bgl_log.c graphics/opengl/bgl_vk.c \
                 graphics/opengl/bgl_wgl.c graphics/opengl/bgl_state.c graphics/opengl/bgl_objects.c \
                 graphics/opengl/bgl_buffer.c graphics/opengl/bgl_texture.c graphics/opengl/bgl_fbo.c graphics/opengl/bgl_shader.c \
-                graphics/opengl/bgl_draw.c graphics/opengl/bgl_sync.c graphics/opengl/bgl_debug.c
+                graphics/opengl/bgl_draw.c graphics/opengl/bgl_sync.c graphics/opengl/bgl_debug.c graphics/opengl/bgl_mipgen.c
 SRCS =loader.c $(AUDIO_SRCS) $(MEDIA_SRCS) $(PLATFORM_SRCS) $(VULKAN_SRCS) $(GRAPHICS_SRCS) steam/pb.c
 OBJS = $(SRCS:.c=.o)
 DEPS = $(OBJS:.o=.d)
@@ -71,6 +77,14 @@ test-child-startup:
 	/tmp/beer-child-startup-test
 
 .PHONY: test-child-startup
+
+# Offline synthetic signing only; normal host SSE defaults, no loader objects.
+BCRYPT_SIGN_TEST_CFLAGS ?= -O2 -g -Wall -Wextra -Werror -Wno-deprecated-declarations
+test-bcrypt-sign-trace:
+	$(CC) $(BCRYPT_SIGN_TEST_CFLAGS) -Iplatform tests/bcrypt_sign_trace_test.c platform/win32_bcrypt.c -lcrypto -o /tmp/beer-bcrypt-sign-trace-test
+	/tmp/beer-bcrypt-sign-trace-test
+
+.PHONY: test-bcrypt-sign-trace
 
 test-steam:
 	$(CC) -O2 -Wall -Wextra -Iplatform platform/beer_steam_voice_test.c platform/beer_steam_voice.c -lpthread -ldl -lm -o /tmp/beer-steam-voice-test
@@ -123,6 +137,10 @@ D3D12_ABI_CFLAGS = $(filter-out -O0 -mno-sse -mno-sse2 -mno-avx -mno-mmx,$(CFLAG
 graphics/d3d12v/%.o: graphics/d3d12v/%.c
 	$(CC) $(D3D12_ABI_CFLAGS) -Igraphics/d3d12v -idirafter $(VULKAN_HEADERS) -c $< -o $@
 
+# D3DReflect objects are called directly by guest code through their vtables (Win64 ABI, see wasapi_compat below).
+graphics/d3dcompiler/%.o: graphics/d3dcompiler/%.c graphics/d3dcompiler/d3d_reflect.h
+	$(CC) $(D3D12_ABI_CFLAGS) -c $< -o $@
+
 # BD11 (D3D11 on the BD12 core): same Win64-ABI/SSE needs as BD12.
 graphics/d3d11v/%.o: graphics/d3d11v/%.c graphics/d3d11v/bd11.h
 	$(CC) $(D3D12_ABI_CFLAGS) -fno-strict-aliasing -Igraphics/d3d12v -Igraphics/d3d11v -idirafter $(VULKAN_HEADERS) -c $< -o $@
@@ -133,6 +151,7 @@ graphics/opengl/%.o: graphics/opengl/%.c graphics/opengl/bgl_internal.h graphics
 	$(CC) $(D3D12_ABI_CFLAGS) -fno-strict-aliasing -Igraphics/d3d12v -Igraphics/opengl -idirafter $(VULKAN_HEADERS) -c $< -o $@
 
 # Memory accessor handles floats (strtod/strtof), which the SSE-less loader flags cannot compile.
+platform/beer_control.o: platform/beer_control.c platform/beer_gamepad.h platform/beer_evdev.h
 platform/beer_memory.o: platform/beer_memory.c platform/beer_memory.h platform/beer_control.h
 	$(CC) $(D3D12_ABI_CFLAGS) -Iplatform -c $< -o $@
 
@@ -185,10 +204,14 @@ platform/win32_tsf.o: platform/win32_tsf.c platform/win32_tsf.h
 # The on-disk shader translation cache is keyed by the translator's own sources (not the loader binary), so a rebuild
 # that does not touch translation keeps the cache. Any change to these files rebuilds this object with a new key.
 TRANSLATOR_KEY_SRCS = graphics/d3d12/d3d12_shader_translator.c graphics/d3d12/d3d12_shader_translator.h \
-                      graphics/d3d12/d3d12_dxil_translator.c graphics/d3d12/d3d12_dxil_translator.h
+                      graphics/d3d12/d3d12_dxil_translator.c graphics/d3d12/d3d12_dxil_translator.h \
+                      $(BSC_SRCS) $(wildcard graphics/d3d12/bsc/*.h)
 graphics/d3d12/d3d12_shader_translator.o: $(TRANSLATOR_KEY_SRCS)
 	$(CC) $(RENDER_CFLAGS) -DBEER_TRANSLATOR_SOURCE_KEY=0x$(shell cat $(TRANSLATOR_KEY_SRCS) | sha1sum | cut -c1-16)ull \
 	      -c $< -o $@
+
+graphics/d3d12/bsc/%.o: graphics/d3d12/bsc/%.c
+	$(CC) $(RENDER_CFLAGS) -c $< -o $@
 
 platform/xwayland_backend.o: platform/xwayland_backend.c
 	$(CC) $(RENDER_CFLAGS) -c $< -o $@
@@ -245,12 +268,108 @@ test-native-loader: $(filter-out loader.o,$(OBJS))
 
 .PHONY: test-native-loader
 
+test-provider-process-snapshot: $(filter-out loader.o,$(OBJS))
+	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections tests/provider_process_snapshot_test.c $(filter-out loader.o,$(OBJS)) $(LDFLAGS) -o /tmp/beer-provider-process-snapshot
+	MANGOHUD=0 DISABLE_MANGOHUD=1 /tmp/beer-provider-process-snapshot enabled
+	MANGOHUD=0 DISABLE_MANGOHUD=1 /tmp/beer-provider-process-snapshot disabled
+	MANGOHUD=0 DISABLE_MANGOHUD=1 /tmp/beer-provider-process-snapshot missing
+
+.PHONY: test-provider-process-snapshot
+
+test-steam-api-init: $(filter-out loader.o,$(OBJS))
+	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections tests/steam_api_init_contract_test.c $(filter-out loader.o,$(OBJS)) $(LDFLAGS) -o /tmp/beer-steam-api-init-test
+	/tmp/beer-steam-api-init-test --offline
+	/tmp/beer-steam-api-init-test --provider-fail
+	/tmp/beer-steam-api-init-test --provider-ok
+
+.PHONY: test-steam-api-init
+
+# Actual included-loader time wrappers only; GC-link unrelated code away.
+# Keep loader no-SSE flags to exercise the local Win64 ABI boundary at O0/O2.
+SYSTEM_TIME_TEST_CFLAGS = $(filter-out -O% -MMD -MP,$(CFLAGS)) -Wno-unused-function -Wno-unused-variable -Wno-cast-function-type -ffunction-sections -fdata-sections
+test-system-time:
+	$(CC) $(SYSTEM_TIME_TEST_CFLAGS) -O0 tests/system_time_contract_test.c platform/beer_env.c -Wl,--gc-sections,--wrap=clock_gettime $(LDFLAGS) -o /tmp/beer-system-time-O0
+	/tmp/beer-system-time-O0
+	/tmp/beer-system-time-O0 --negative-control
+	$(CC) $(SYSTEM_TIME_TEST_CFLAGS) -O2 tests/system_time_contract_test.c platform/beer_env.c -Wl,--gc-sections,--wrap=clock_gettime $(LDFLAGS) -o /tmp/beer-system-time-O2
+	/tmp/beer-system-time-O2
+	/tmp/beer-system-time-O2 --negative-control
+
+.PHONY: test-system-time
+
+# CPU-only actual standard-handle wrappers; keep global no-SSE for ABI coverage.
+test-standard-handles:
+	$(CC) $(SYSTEM_TIME_TEST_CFLAGS) -O0 tests/startup_standard_handle_test.c platform/beer_env.c -Wl,--gc-sections,--wrap=pthread_mutex_lock,--wrap=pthread_mutex_unlock $(LDFLAGS) -o /tmp/beer-standard-handles-O0
+	ulimit -c 0; /tmp/beer-standard-handles-O0
+	$(CC) $(SYSTEM_TIME_TEST_CFLAGS) -O2 tests/startup_standard_handle_test.c platform/beer_env.c -Wl,--gc-sections,--wrap=pthread_mutex_lock,--wrap=pthread_mutex_unlock $(LDFLAGS) -o /tmp/beer-standard-handles-O2
+	ulimit -c 0; /tmp/beer-standard-handles-O2
+
+.PHONY: test-standard-handles
+
+# Independent CPU-only class-0 actual-loader ABI test; no loader objects.
+# Build both first so a negative O0 result does not hide the O2 evidence.
+test-native-process-basic-abi:
+	$(CC) $(SYSTEM_TIME_TEST_CFLAGS) -O0 tests/native_process_basic_abi_test.c platform/beer_env.c -Wl,--gc-sections,--wrap=process_vm_readv $(LDFLAGS) -o /tmp/beer-native-process-basic-abi-O0
+	$(CC) $(SYSTEM_TIME_TEST_CFLAGS) -O2 tests/native_process_basic_abi_test.c platform/beer_env.c -Wl,--gc-sections,--wrap=process_vm_readv $(LDFLAGS) -o /tmp/beer-native-process-basic-abi-O2
+	@ulimit -c 0; result=0; /tmp/beer-native-process-basic-abi-O0 || result=1; /tmp/beer-native-process-basic-abi-O2 || result=1; exit $$result
+
+.PHONY: test-native-process-basic-abi
+
+# CPU-only actual environment wrappers/startup helper; no loader objects or PE execution.
+test-steam-launch-trace:
+	$(CC) $(SYSTEM_TIME_TEST_CFLAGS) -O0 tests/steam_launch_trace_test.c platform/beer_env.c platform/win32_environment.c -Wl,--gc-sections $(LDFLAGS) -o /tmp/beer-steam-launch-trace-O0
+	/tmp/beer-steam-launch-trace-O0
+	$(CC) $(SYSTEM_TIME_TEST_CFLAGS) -O2 tests/steam_launch_trace_test.c platform/beer_env.c platform/win32_environment.c -Wl,--gc-sections $(LDFLAGS) -o /tmp/beer-steam-launch-trace-O2
+	/tmp/beer-steam-launch-trace-O2
+
+.PHONY: test-steam-launch-trace
+
+test-peb-environment:
+	$(CC) $(SYSTEM_TIME_TEST_CFLAGS) -O0 tests/peb_environment_test.c platform/beer_env.c platform/win32_environment.c -Wl,--gc-sections,--wrap=calloc,--wrap=setenv $(LDFLAGS) -o /tmp/beer-peb-environment-O0
+	/tmp/beer-peb-environment-O0
+	$(CC) $(SYSTEM_TIME_TEST_CFLAGS) -O2 tests/peb_environment_test.c platform/beer_env.c platform/win32_environment.c -Wl,--gc-sections,--wrap=calloc,--wrap=setenv $(LDFLAGS) -o /tmp/beer-peb-environment-O2
+	/tmp/beer-peb-environment-O2
+
+.PHONY: test-peb-environment
+
+# Standalone diagnostic helper only: no timer scheduling or loader build.
+test-timer-schedule-trace:
+	$(CC) -std=c11 -O0 -Wall -Wextra -Werror -pthread tests/timer_schedule_trace_test.c -o /tmp/beer-timer-schedule-trace-O0
+	/tmp/beer-timer-schedule-trace-O0
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -pthread tests/timer_schedule_trace_test.c -o /tmp/beer-timer-schedule-trace-O2
+	/tmp/beer-timer-schedule-trace-O2
+
+.PHONY: test-timer-schedule-trace
+
+# Standalone diagnostic helper ONLY; does not build/test loader API wrappers.
+test-process-query-trace:
+	$(CC) -std=c11 -O0 -Wall -Wextra -Werror -pthread tests/process_query_trace_test.c -o /tmp/beer-process-query-trace-O0
+	/tmp/beer-process-query-trace-O0
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -pthread tests/process_query_trace_test.c -o /tmp/beer-process-query-trace-O2
+	/tmp/beer-process-query-trace-O2
+
+.PHONY: test-process-query-trace
+
+# Independent helper plus CPU-only actual included-loader local-pipe fixture.
+# No full loader build, existing runtime, provider or game execution.
+test-pipe-query-trace:
+	$(CC) -std=c11 -O0 -Wall -Wextra -Werror -pthread tests/pipe_query_trace_test.c -o /tmp/beer-pipe-query-trace-O0
+	/tmp/beer-pipe-query-trace-O0
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -pthread tests/pipe_query_trace_test.c -o /tmp/beer-pipe-query-trace-O2
+	/tmp/beer-pipe-query-trace-O2
+	$(CC) $(SYSTEM_TIME_TEST_CFLAGS) -O0 tests/pipe_query_wrapper_test.c platform/beer_env.c -Wl,--gc-sections $(LDFLAGS) -o /tmp/beer-pipe-query-wrapper-O0
+	/tmp/beer-pipe-query-wrapper-O0
+	$(CC) $(SYSTEM_TIME_TEST_CFLAGS) -O2 tests/pipe_query_wrapper_test.c platform/beer_env.c -Wl,--gc-sections $(LDFLAGS) -o /tmp/beer-pipe-query-wrapper-O2
+	/tmp/beer-pipe-query-wrapper-O2
+
+.PHONY: test-pipe-query-trace
+
 test-d3d11-multithread:
 	$(CC) $(D3D12_ABI_CFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -Igraphics/d3d11v -idirafter $(VULKAN_HEADERS) \
 		graphics/d3d11v/bd11_multithread_test.c graphics/d3d11v/bd11_obj.c graphics/d3d11v/bd11_dev.c graphics/d3d11v/bd11_ctx.c graphics/d3d11v/bd11_swap.c graphics/d3d11v/bd11_context_state.c \
 		$(D3D12V_SRCS) graphics/d3d12v/bd12_formats.c graphics/d3d12v/bd12_pso.c graphics/d3d12v/bd12_translate.c \
 		graphics/d3d12v/bd12_live.c graphics/d3d12v/bd12_ckpt.c graphics/d3d12v/bd12_gpuprof.c graphics/d3d12v/bd12_cbtweak.c graphics/d3d12v/bd12_com.c \
-		graphics/d3d12/d3d12_shader_translator.c graphics/d3d12/d3d12_dxil_translator.c renderer/vulkan/vulkan_context.c platform/beer_env.c \
+		graphics/d3d12/d3d12_shader_translator.c graphics/d3d12/d3d12_dxil_translator.c $(BSC_SRCS) renderer/vulkan/vulkan_context.c platform/beer_env.c \
 		-Wl,--wrap=pthread_mutexattr_init,--wrap=pthread_mutexattr_settype,--wrap=pthread_mutexattr_destroy,--wrap=pthread_mutex_init,--wrap=calloc \
 		$(LDFLAGS) -o /tmp/beer-bd11-multithread-test
 	/tmp/beer-bd11-multithread-test
@@ -262,7 +381,7 @@ test-d3d11-context-state:
 		graphics/d3d11v/bd11_context_state_test.c graphics/d3d11v/bd11_context_state.c graphics/d3d11v/bd11_obj.c graphics/d3d11v/bd11_dev.c graphics/d3d11v/bd11_ctx.c graphics/d3d11v/bd11_swap.c \
 		$(D3D12V_SRCS) graphics/d3d12v/bd12_formats.c graphics/d3d12v/bd12_pso.c graphics/d3d12v/bd12_translate.c \
 		graphics/d3d12v/bd12_live.c graphics/d3d12v/bd12_ckpt.c graphics/d3d12v/bd12_gpuprof.c graphics/d3d12v/bd12_cbtweak.c graphics/d3d12v/bd12_com.c \
-		graphics/d3d12/d3d12_shader_translator.c graphics/d3d12/d3d12_dxil_translator.c renderer/vulkan/vulkan_context.c platform/beer_env.c \
+		graphics/d3d12/d3d12_shader_translator.c graphics/d3d12/d3d12_dxil_translator.c $(BSC_SRCS) renderer/vulkan/vulkan_context.c platform/beer_env.c \
 		-Wl,--wrap=calloc,--wrap=b11_retain $(LDFLAGS) -o /tmp/beer-bd11-context-state-test
 	/tmp/beer-bd11-context-state-test
 
@@ -274,7 +393,7 @@ test-d3d11-extended-objects:
 		graphics/d3d11v/bd11_extended_objects_test.c graphics/d3d11v/bd11_context_state.c graphics/d3d11v/bd11_obj.c graphics/d3d11v/bd11_dev.c graphics/d3d11v/bd11_ctx.c graphics/d3d11v/bd11_swap.c \
 		$(D3D12V_SRCS) graphics/d3d12v/bd12_formats.c graphics/d3d12v/bd12_pso.c graphics/d3d12v/bd12_translate.c \
 		graphics/d3d12v/bd12_live.c graphics/d3d12v/bd12_ckpt.c graphics/d3d12v/bd12_gpuprof.c graphics/d3d12v/bd12_cbtweak.c graphics/d3d12v/bd12_com.c \
-		graphics/d3d12/d3d12_shader_translator.c graphics/d3d12/d3d12_dxil_translator.c renderer/vulkan/vulkan_context.c platform/beer_env.c \
+		graphics/d3d12/d3d12_shader_translator.c graphics/d3d12/d3d12_dxil_translator.c $(BSC_SRCS) renderer/vulkan/vulkan_context.c platform/beer_env.c \
 		-Wl,--wrap=calloc,--wrap=bd12_descriptor_heap_create,--wrap=bd12_descriptor_heap_destroy,--wrap=bd12_image_create_committed,--wrap=bd12_image_destroy,--wrap=bd12_fence_completed \
 		-Wl,--wrap=bd12_descriptor_write_image_srv_mapped,--wrap=bd12_descriptor_write_image_srv_aspect,--wrap=bd12_buffer_create_committed,--wrap=bd12_buffer_destroy,--wrap=bd12_descriptor_write_buffer_srv \
 		$(LDFLAGS) -o /tmp/beer-bd11-extended-objects-test
@@ -288,7 +407,7 @@ test-d3d11-private-data:
 		graphics/d3d11v/bd11_private_data_test.c graphics/d3d11v/bd11_context_state.c graphics/d3d11v/bd11_obj.c graphics/d3d11v/bd11_dev.c graphics/d3d11v/bd11_ctx.c graphics/d3d11v/bd11_swap.c \
 		$(D3D12V_SRCS) graphics/d3d12v/bd12_formats.c graphics/d3d12v/bd12_pso.c graphics/d3d12v/bd12_translate.c \
 		graphics/d3d12v/bd12_live.c graphics/d3d12v/bd12_ckpt.c graphics/d3d12v/bd12_gpuprof.c graphics/d3d12v/bd12_cbtweak.c graphics/d3d12v/bd12_com.c \
-		graphics/d3d12/d3d12_shader_translator.c graphics/d3d12/d3d12_dxil_translator.c renderer/vulkan/vulkan_context.c platform/beer_env.c \
+		graphics/d3d12/d3d12_shader_translator.c graphics/d3d12/d3d12_dxil_translator.c $(BSC_SRCS) renderer/vulkan/vulkan_context.c platform/beer_env.c \
 		-Wl,--wrap=malloc $(LDFLAGS) -o /tmp/beer-bd11-private-data-test
 	/tmp/beer-bd11-private-data-test
 
@@ -472,7 +591,7 @@ test-d3d12v:
 	rm -f /tmp/bd12-com-test /tmp/bd12-m1-test /tmp/bd12-m2-test /tmp/bd12-m3-test /tmp/bd12-m4-test /tmp/bd12-m4.vert.spv /tmp/bd12-m4.frag.spv /tmp/bd12-m1.spv /tmp/bd12-m2.spv /tmp/bd12-m3.spv
 
 test-d3d12:
-	$(CC) -O2 -Wall -Wextra -pthread -Igraphics/d3d12 -Ithird_party/dxil-spirv graphics/d3d12/d3d12_shader_translator_test.c graphics/d3d12/d3d12_shader_translator.c graphics/d3d12/d3d12_dxil_translator.c -ldl -o /tmp/beer-d3d12-shader-translator-test
+	$(CC) -O2 -Wall -Wextra -pthread -Igraphics/d3d12 -Ithird_party/dxil-spirv graphics/d3d12/d3d12_shader_translator_test.c graphics/d3d12/d3d12_shader_translator.c graphics/d3d12/d3d12_dxil_translator.c $(BSC_SRCS) -ldl -o /tmp/beer-d3d12-shader-translator-test
 	@if test -f /tmp/beer-d3d12-31b662b443572be7.dxbc; then \
 		/tmp/beer-d3d12-shader-translator-test /tmp/beer-d3d12-31b662b443572be7.dxbc; \
 	else \
@@ -521,3 +640,31 @@ $(DXIL_SPIRV_LIB):
 
 clean:
 	rm -f $(TARGET) $(OBJS) $(DEPS) $(VULKAN_SPV)
+
+test-winhttp-transport:
+	$(CC) -O1 -g -Wall -Wextra -D_GNU_SOURCE -Iplatform tests/winhttp_transport_test.c platform/win32_winhttp.c -lpthread -ldl -o /tmp/beer-winhttp-transport-test
+	/tmp/beer-winhttp-transport-test
+	rm -f /tmp/beer-winhttp-transport-test
+
+test-winhttp-websocket:
+	$(CC) -O1 -g -Wall -Wextra -D_GNU_SOURCE -Iplatform tests/winhttp_websocket_test.c platform/win32_winhttp.c -lpthread -ldl -o /tmp/beer-winhttp-websocket-test
+	timeout 60 /tmp/beer-winhttp-websocket-test
+	rm -f /tmp/beer-winhttp-websocket-test
+
+.PHONY: test-winhttp-websocket
+.PHONY: test-winhttp-transport
+
+# Offline actual-source GDK direct-vtable ABI/logging checks with loader no-SIMD flags.
+test-gdk-proxy-abi:
+	$(CC) $(filter-out -O% -MMD -MP,$(CFLAGS)) -O0 -Wno-unused-function -Wno-unused-variable -Wno-cast-function-type -ffunction-sections -fdata-sections tests/gdk_proxy_abi_test.c platform/beer_env.c -Wl,--gc-sections -lpthread -o /tmp/beer-gdk-proxy-abi-O0
+	/tmp/beer-gdk-proxy-abi-O0 results
+	/tmp/beer-gdk-proxy-abi-O0 legacy
+	$(CC) $(filter-out -O% -MMD -MP,$(CFLAGS)) -O2 -Wno-unused-function -Wno-unused-variable -Wno-cast-function-type -ffunction-sections -fdata-sections tests/gdk_proxy_abi_test.c platform/beer_env.c -Wl,--gc-sections -lpthread -o /tmp/beer-gdk-proxy-abi-O2
+	/tmp/beer-gdk-proxy-abi-O2 results
+	/tmp/beer-gdk-proxy-abi-O2 legacy
+
+.PHONY: test-gdk-proxy-abi
+
+test-evdev:
+	$(CC) -O1 -Wall -Wextra -D_GNU_SOURCE -Iplatform tests/beer_evdev_test.c platform/beer_gamepad.c -lpthread -o /tmp/beer-evdev-test
+	/tmp/beer-evdev-test

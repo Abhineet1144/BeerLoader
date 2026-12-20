@@ -115,6 +115,31 @@ static void test_decommit_validation(void)
     assert(!beer_virtual_free(memory, 0, 0) && errno == EINVAL);
 }
 
+static void test_tracked_only_decommit(void)
+{
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    volatile unsigned char stack_sentinel = 0x5a;
+    assert(!beer_virtual_free_tracked((void *)&stack_sentinel, 1, BEER_MEM_DECOMMIT));
+    assert(errno == EINVAL && stack_sentinel == 0x5a);
+    unsigned char *host = mmap(NULL, page, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(host != MAP_FAILED);
+    memset(host, 0xa5, page);
+    assert(!beer_virtual_free_tracked(host, page, BEER_MEM_DECOMMIT) && errno == EINVAL);
+    for (size_t i = 0; i < page; ++i) assert(host[i] == 0xa5);
+    assert(!munmap(host, page));
+    unsigned char *guest = beer_virtual_alloc(NULL, page,
+        BEER_MEM_RESERVE | BEER_MEM_COMMIT, BEER_PAGE_READWRITE);
+    assert(guest);
+    guest[0] = 0x7b;
+    assert(beer_virtual_free_tracked(guest, page, BEER_MEM_DECOMMIT));
+    BeerMemoryBasicInformation info;
+    assert(beer_virtual_query(guest, &info, sizeof(info)) && info.state == BEER_MEM_RESERVE);
+    assert(beer_virtual_alloc(guest, page, BEER_MEM_COMMIT, BEER_PAGE_READWRITE) == guest);
+    assert(!guest[0]);
+    assert(beer_virtual_free_tracked(guest, 0, BEER_MEM_RELEASE));
+}
+
 static void test_reserve_and_validation(void)
 {
     void *memory = beer_virtual_alloc(NULL, 4096, BEER_MEM_RESERVE,
@@ -310,6 +335,7 @@ int main(void)
     assert(beer_virtual_free(memory, 0, BEER_MEM_RELEASE));
     test_allocate_query_protect_release();
     test_decommit_validation();
+    test_tracked_only_decommit();
     test_reserve_and_validation();
     test_string_pointer_probes();
     test_image_pages();

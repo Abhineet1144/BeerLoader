@@ -379,6 +379,66 @@ static u64 w32_InitializeSListHead(const u32 *args)
     if (head) memset(head, 0, 8);
     return 0;
 }
+/* Lock-free list operations on that header: one 64-bit compare-exchange over {next, depth, sequence}, as Windows does
+ * with cmpxchg8b (the sequence makes a pop that raced with a pop+push fail and retry). */
+static u64 w32_slist_load(volatile u64 *head) { return __atomic_load_n(head, __ATOMIC_ACQUIRE); }
+static u64 w32_slist_make(u32 next, u32 depth, u32 sequence)
+{
+    return (u64)next | ((u64)(depth & 0xffffu) << 32) | ((u64)(sequence & 0xffffu) << 48);
+}
+static u64 w32_InterlockedPushEntrySList(const u32 *args)
+{
+    volatile u64 *head = W32_PTR(0);
+    u32 *entry = W32_PTR(1);
+    if (!head || !entry) return 0;
+    u64 old = w32_slist_load(head), next;
+    do {
+        *entry = (u32)old;
+        next = w32_slist_make(args[1], (u32)(old >> 32) + 1, (u32)(old >> 48) + 1);
+    } while (!__atomic_compare_exchange_n(head, &old, next, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+    return (u32)old;
+}
+/* (head, first, last, count): pushes an already linked list in one step. */
+static u64 w32_InterlockedPushListSListEx(const u32 *args)
+{
+    volatile u64 *head = W32_PTR(0);
+    u32 *last = W32_PTR(2);
+    if (!head || !args[1] || !last) return 0;
+    u64 old = w32_slist_load(head), next;
+    do {
+        *last = (u32)old;
+        next = w32_slist_make(args[1], (u32)(old >> 32) + args[3], (u32)(old >> 48) + 1);
+    } while (!__atomic_compare_exchange_n(head, &old, next, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+    return (u32)old;
+}
+static u64 w32_InterlockedPopEntrySList(const u32 *args)
+{
+    volatile u64 *head = W32_PTR(0);
+    if (!head) return 0;
+    u64 old = w32_slist_load(head), next;
+    do {
+        const u32 first = (u32)old;
+        if (!first) return 0;
+        next = w32_slist_make(*(volatile u32 *)(uintptr_t)first, (u32)(old >> 32) - 1, (u32)(old >> 48) + 1);
+    } while (!__atomic_compare_exchange_n(head, &old, next, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+    return (u32)old;
+}
+static u64 w32_InterlockedFlushSList(const u32 *args)
+{
+    volatile u64 *head = W32_PTR(0);
+    if (!head) return 0;
+    u64 old = w32_slist_load(head);
+    do {
+        if (!(u32)old) return 0;
+    } while (!__atomic_compare_exchange_n(head, &old, w32_slist_make(0, 0, (u32)(old >> 48) + 1), 0,
+                                          __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+    return (u32)old;
+}
+static u64 w32_QueryDepthSList(const u32 *args)
+{
+    volatile u64 *head = W32_PTR(0);
+    return head ? (u16)(w32_slist_load(head) >> 32) : 0;
+}
 static u64 w32_DeleteCriticalSection(const u32 *args) { (void)args; return 0; }
 
 static void w32_cs_enter(W32CritSec *cs)
@@ -1602,6 +1662,10 @@ static u64 w32_findh_get(u32 handle, int release)
 }
 static u64 w32_FindFirstFileW(const u32 *args) { return w32_findh_first("FindFirstFileW", args); }
 static u64 w32_FindFirstFileA(const u32 *args) { return w32_findh_first("FindFirstFileA", args); }
+/* (name, info level, data, search op, filter, flags): both info levels fill the same WIN32_FIND_DATA (Basic only
+ * leaves the short name empty); the directory-only search op is a hint Windows may ignore too. */
+static u64 w32_FindFirstFileExA(const u32 *args) { const u32 a[2] = { args[0], args[2] }; return w32_findh_first("FindFirstFileA", a); }
+static u64 w32_FindFirstFileExW(const u32 *args) { const u32 a[2] = { args[0], args[2] }; return w32_findh_first("FindFirstFileW", a); }
 static u64 w32_findh_next(const char *name, const u32 *args)
 {
     const u64 native = w32_findh_get(args[0], 0);
@@ -1868,7 +1932,6 @@ static u64 w32_LocalFileTimeToFileTime(const u32 *args)
 }
 /* Linux keeps no creation time and Beer's file handles carry no timestamp path: the call succeeds without changing
  * the times (installers set them cosmetically). */
-static u64 w32_SetFileTime(const u32 *args) { (void)args; return 1; }
 static u64 w32_EnumSystemLocalesA(const u32 *args)         /* (proc, flags): reports the one locale Beer has */
 {
     if (!args[0]) { g_last_error = 87; return 0; }

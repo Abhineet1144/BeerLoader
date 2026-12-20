@@ -311,6 +311,9 @@ typedef struct {
     VkQueryPool queries;               /* BEER_GL_STATS: GPU timestamps (list start, pass begin/end pairs, list end) */
     uint32_t query_count;
     uint8_t query_kind[2048];          /* 0 list start, 1 pass begin, 2 pass end, 3 list end */
+    uint16_t query_pass[2048];         /* pass begins: index into pass_meta */
+    struct { uint32_t width, height, format, program, draws; } pass_meta[512];
+    uint32_t pass_count;
 } BglSlot;
 
 typedef struct BglContext {
@@ -459,7 +462,8 @@ void bgl_sync(BglContext *ctx);                                  /* outside a re
 void bgl_transfer(BglContext *ctx, BglRes *src, BglRes *dst, VkDeviceSize dst_offset, VkDeviceSize dst_size);
 void bgl_barrier(BglContext *ctx);                               /* full barrier now (outside a render pass) */
 int bgl_begin_rendering(BglContext *ctx);
-int bgl_gl_clip_depth(void);                                     /* pipelines use GL clip depth */
+int bgl_gl_clip_depth(void);
+int bgl_mipgen_compute(BglContext *ctx, struct BglTexture *texture, uint32_t base, uint32_t top);   /* bgl_mipgen.c */                                     /* pipelines use GL clip depth */
 void bgl_end_rendering(BglContext *ctx);
 int bgl_surface_resize(BglSurface *surface, uint32_t width, uint32_t height);
 int bgl_present(BglContext *ctx, BglSurface *surface);
@@ -510,11 +514,14 @@ VkImageView bgl_texture_storage_view(BglTexture *texture, uint32_t level, int la
 typedef struct {
     uint64_t draws, dispatches, draw_ns, descriptor_sets, pipelines_created, pipeline_ns, upload_bytes, render_passes,
         barriers, submits, fence_submits, waits, wait_ns, ring_waits, ring_wait_ns, transfers, vram_promotions,
-        vram_bytes, vram_demotions, gpu_lists, gpu_span_ns, gpu_pass_ns;
+        vram_bytes, vram_demotions, gpu_lists, gpu_span_ns, gpu_pass_ns, barrier_why[6];
 } BglStats;
 extern BglStats g_bgl_stats;
 extern int g_bgl_stats_on;
 uint64_t bgl_now_ns(void);
+void bgl_stats_pass_draw(BglContext *ctx, uint32_t program, uint32_t draws);   /* attribute draws to the open pass */
+void bgl_stats_pass_time(uint32_t width, uint32_t height, uint32_t format, uint32_t program, uint32_t draws, uint64_t ns);
+void bgl_stats_pass_report(double frames);
 /* bgl_debug.c */
 void bgl_debug_frame(BglContext *ctx);                           /* BEER_GL_DUMP_DIR texture dumps */
 int bgl_trace_texture(const BglTexture *texture);               /* BEER_GL_TRACE_TEXTURE=<name> */

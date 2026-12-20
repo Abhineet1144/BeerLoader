@@ -170,7 +170,10 @@ void bd12_pso_parse_stream(const uint8_t *stream, size_t size, BD12PsoDesc *pso)
         case 8: parse_blend(pso, d); break;
         case 9: pso->sample_mask = rd32(d); break;
         case 10: parse_rasterizer(pso, d); break;
-        case 11: case 21: parse_depth_stencil(pso, d); break;
+        case 11: case 21:
+            parse_depth_stencil(pso, d);
+            pso->depth_bounds = type == 21 && rd32(d + 52);   /* DEPTH_STENCIL1 ends with DepthBoundsTestEnable */
+            break;
         case 12:
             memcpy(&pso->input_elements, d, sizeof(void *));
             pso->input_count = rd32(d + 8);
@@ -620,6 +623,7 @@ static void fixed_state(BD12GraphicsPipelineDesc *desc, const BD12PsoDesc *pso)
     desc->depth_test = pso->depth_enable;
     desc->depth_write = pso->depth_enable && pso->depth_write_mask;
     desc->depth_func = compare_op(pso->depth_func);
+    desc->depth_bounds = pso->depth_bounds && bd12_depth_bounds_enabled();
     desc->stencil_test = pso->stencil_enable;
     desc->stencil_front = stencil_state(&pso->stencil_front,
                                        pso->stencil_read_mask,
@@ -725,6 +729,8 @@ static uint64_t shader_hash(const uint8_t *p, size_t n)
     return h;
 }
 
+void beer_d3d_reflect_compare_shader(const void *code, size_t size);   /* graphics/d3dcompiler/d3d_reflect.c */
+
 static const uint8_t *shader_intern(const uint8_t *bytes, size_t size)
 {
     const uint64_t hash = shader_hash(bytes, size);
@@ -746,6 +752,7 @@ static const uint8_t *shader_intern(const uint8_t *bytes, size_t size)
         *bucket = e;
     }
     pthread_mutex_unlock(&g_shader_lock);
+    if (e) beer_d3d_reflect_compare_shader(e->data, size);   /* BEER_D3DREFLECT_COMPARE only; no-op otherwise */
     return e ? e->data : NULL;
 }
 

@@ -26,8 +26,41 @@ typedef struct BD12GpuProfList {
     uint32_t count;
     uint64_t when_ns;            /* host time the recording was closed */
     uint64_t frame;              /* present epoch at close (BEER_BD12_GPU_PROF_FRAME) */
+    uint32_t ops[5];             /* list mode: draws, dispatches, AS builds/copies, CUDA launches, other */
+    uint64_t first_hash;         /* list mode: shader of the first draw or dispatch */
     uint64_t tag[SLOTS];         /* kind << 56 | shader hash (low 56 bits) */
+    uint32_t run[SLOTS];         /* operations covered by this timestamp (runs mode; otherwise 1) */
+    int run_break;               /* runs mode: the next operation starts a new run (render pass boundary) */
 } BD12GpuProfList;
+
+/* BEER_BD12_GPU_PROF=lists: two timestamps per command list instead of one per operation (which serialises the GPU):
+ * one when the GPU starts consuming the list (no stage: not ordered after earlier work) and one when all its work has
+ * finished. Reports the GPU time of each kind of list and how long the GPU had no list in flight (idle gaps). */
+static int lists_mode(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("BEER_BD12_GPU_PROF"); on = v && !strcmp(v, "lists"); }
+    return on;
+}
+/* BEER_BD12_GPU_PROF=runs: one timestamp per run of operations instead of one per operation, so the measurement
+ * disturbs the frame far less (per-operation timestamps add ~2 us to each of ~1,700 operations in RE8). A run is all
+ * consecutive draws of one render pass (tagged with the first draw's pipeline), or consecutive dispatches of one
+ * shader; every other operation is its own run. */
+static int runs_mode(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("BEER_BD12_GPU_PROF"); on = v && !strcmp(v, "runs"); }
+    return on;
+}
+typedef struct { uint64_t t0, t1; } Interval;
+#define INTERVALS 16384
+static Interval g_iv[INTERVALS];
+static uint32_t g_iv_count;
+static int by_start(const void *a, const void *b)
+{
+    const Interval *x = a, *y = b;
+    return x->t0 < y->t0 ? -1 : x->t0 > y->t0;
+}
 
 typedef struct { uint64_t tag; uint64_t ns; uint64_t calls; } Entry;
 
@@ -82,18 +115,20 @@ static uint64_t now_ns(void)
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
-static void charge(uint64_t tag, uint64_t ns)
+static void charge_n(uint64_t tag, uint64_t ns, uint64_t calls)
 {
     size_t s = (size_t)((tag * 0x9E3779B97F4A7C15ull) >> 52) & (TABLE - 1);
     for (size_t n = 0; n < TABLE; ++n, s = (s + 1) & (TABLE - 1)) {
         if (g_table[s].tag == tag || !g_table[s].calls) {
             g_table[s].tag = tag;
             g_table[s].ns += ns;
-            g_table[s].calls++;
+            g_table[s].calls += calls;
             return;
         }
     }
 }
+
+static void charge(uint64_t tag, uint64_t ns) { charge_n(tag, ns, 1); }
 
 /* Caller holds g_lock. Reads finished recordings (oldest first) and returns their pools to the free list. A
  * recording still not readable after 3 s was never executed (or executed much later) and is dropped. */
@@ -108,13 +143,29 @@ static void harvest_locked(void)
         if (p->count < 2) done = 1;
         else if (g_device->vk.GetQueryPoolResults(g_device->device, p->pool, 0, p->count, p->count * sizeof(uint64_t),
                                                   values, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            if (lists_mode()) {
+                if (values[1] >= values[0]) {
+                    const uint64_t t0 = (uint64_t)((double)values[0] * g_bd12_timestamp_period);
+                    const uint64_t t1 = (uint64_t)((double)values[1] * g_bd12_timestamp_period);
+                    /* Kind of list: 240 AS builds, 241 CUDA (DLSS), 242 draws, 243 compute only, 244 no work. */
+                    const uint32_t kind = p->ops[2] ? 240u : p->ops[3] ? 241u : p->ops[0] ? 242u : p->ops[1] ? 243u : 244u;
+                    if (t1 - t0 < 1000000000ull) {
+                        charge(((uint64_t)kind << 56) | (p->first_hash & 0x00ffffffffffffffull), t1 - t0);
+                        g_total_ns += t1 - t0;
+                        if (g_iv_count < INTERVALS) g_iv[g_iv_count++] = (Interval){ t0, t1 };
+                    }
+                }
+                if (g_free_count < PENDING) g_free[g_free_count++] = p;
+                else { g_device->vk.DestroyQueryPool(g_device->device, p->pool, NULL); free(p); }
+                continue;
+            }
             FrameAgg *f = frame_threshold_ns() ? frame_agg(p->frame) : NULL;
             if (f) ++f->lists;
             for (uint32_t q = 0; q + 1 < p->count; ++q) {
                 if (values[q + 1] < values[q]) continue;
                 const uint64_t ns = (uint64_t)((double)(values[q + 1] - values[q]) * g_bd12_timestamp_period);
                 if (ns > 1000000000ull) continue;
-                charge(p->tag[q], ns);
+                charge_n(p->tag[q], ns, p->run[q] ? p->run[q] : 1);
                 if (f) frame_charge(f, p->tag[q], ns);
                 g_total_ns += ns;
             }
@@ -149,14 +200,37 @@ void bd12_gpuprof_list_begin(BD12CmdList *list)
     }
     list->device->vk.ResetQueryPool(list->device->device, p->pool, 0, SLOTS);   /* host reset (Vulkan 1.2) */
     p->count = 0;
+    p->run_break = 0;
     list->gpuprof = p;
+    if (lists_mode()) {
+        memset(p->ops, 0, sizeof(p->ops));
+        p->first_hash = 0;
+        list->device->vk.CmdWriteTimestamp2(list->command_buffer, VK_PIPELINE_STAGE_2_NONE, p->pool, p->count++);
+    }
 }
 
 void bd12_gpuprof_mark(BD12CmdList *list, uint32_t kind, uint64_t tag)
 {
     BD12GpuProfList *p = list->gpuprof;
     if (!p || p->count >= SLOTS - 1) return;
-    p->tag[p->count] = ((uint64_t)kind << 56) | (tag & 0x00ffffffffffffffull);
+    if (lists_mode() && kind != 255) {
+        const uint32_t slot = kind < 10 ? (kind < 4 ? 0u : 4u) : kind == 100 || kind == 101 ? 1u :
+                              kind == 200 || kind == 201 ? 2u : kind == 102 ? 3u : 4u;
+        p->ops[slot]++;
+        if (!p->first_hash && slot < 2) p->first_hash = tag;
+        return;
+    }
+    if (kind == 250) { p->run_break = 1; return; }       /* render pass boundary: only meaningful in runs mode */
+    const uint64_t full = ((uint64_t)kind << 56) | (tag & 0x00ffffffffffffffull);
+    if (runs_mode() && kind != 255) {
+        if (p->count && !p->run_break) {
+            const uint64_t prev = p->tag[p->count - 1];
+            if (kind < 4 ? (prev >> 56) < 4 : prev == full) { p->run[p->count - 1]++; return; }
+        }
+        p->run_break = 0;
+    }
+    p->run[p->count] = 1;
+    p->tag[p->count] = full;
     list->device->vk.CmdWriteTimestamp2(list->command_buffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, p->pool,
                                         p->count++);
 }
@@ -230,11 +304,55 @@ void bd12_gpuprof_report(void)
         if (n) fprintf(stderr, "[GPU FRAME] average of the last %llu complete frames: %.1f ms\n", (unsigned long long)n,
                        sum / 1e6 / n);
     }
+    if (lists_mode()) {
+        static Interval iv[INTERVALS];
+        pthread_mutex_lock(&g_lock);
+        const uint32_t n = g_iv_count;
+        memcpy(iv, g_iv, n * sizeof(*iv));
+        g_iv_count = 0;
+        pthread_mutex_unlock(&g_lock);
+        if (n) {
+            qsort(iv, n, sizeof(*iv), by_start);
+            uint64_t busy = 0, end = iv[0].t0, gaps = 0, gap_ns = 0, big = 0, big_ns = 0;
+            for (uint32_t i = 0; i < n; ++i) {
+                if (iv[i].t0 > end) {
+                    const uint64_t g = iv[i].t0 - end;
+                    ++gaps; gap_ns += g;
+                    if (g > 200000) { ++big; big_ns += g; }
+                    end = iv[i].t0;
+                }
+                if (iv[i].t1 > end) { busy += iv[i].t1 - end; end = iv[i].t1; }
+            }
+            const uint64_t span = end - iv[0].t0;
+            fprintf(stderr, "[GPU LISTS] %u lists over %.1f ms of GPU clock: in flight %.1f ms (%.0f%%), nothing in "
+                    "flight %.1f ms in %llu gaps (%.1f ms in %llu gaps over 0.2 ms); list times add up to %.1f ms\n",
+                    n, span / 1e6, busy / 1e6, span ? 100.0 * busy / span : 0, gap_ns / 1e6,
+                    (unsigned long long)gaps, big_ns / 1e6, (unsigned long long)big, total / 1e6);
+        }
+    }
     fprintf(stderr, "[GPU PROF] measured %.1f ms of GPU time in this window\n", total / 1e6);
-    for (int i = 0; i < 20 && snapshot[i].calls; ++i) {
+    {   /* Totals per kind of operation over every entry, not only the top 20. */
+        uint64_t kns[16] = { 0 }, kcalls[16] = { 0 };
+        for (int i = 0; i < TABLE && snapshot[i].calls; ++i) {
+            const uint32_t kind = (uint32_t)(snapshot[i].tag >> 56);
+            const int k = kind < 10 ? (int)kind : kind == 100 ? 10 : kind == 101 ? 11 : kind == 102 ? 12 : kind == 200 ? 13 :
+                          kind == 201 ? 14 : 15;
+            kns[k] += snapshot[i].ns; kcalls[k] += snapshot[i].calls;
+        }
+        static const char *const kn[16] = { "draw", "draw-idx", "draw-ind", "draw-idx-ind", "copy-buf", "copy-buf-img",
+                                            "copy-img-buf", "copy-img", "clear", "resolve", "dispatch", "dispatch-ind",
+                                            "cuda", "as-build", "as-copy", "other" };
+        fprintf(stderr, "[GPU PROF] by kind:");
+        for (int k = 0; k < 16; ++k)
+            if (kcalls[k]) fprintf(stderr, " %s %.1fms/%llu", kn[k], kns[k] / 1e6, (unsigned long long)kcalls[k]);
+        fputc('\n', stderr);
+    }
+    for (int i = 0; i < (runs_mode() ? 45 : 20) && snapshot[i].calls; ++i) {
         const uint32_t kind = (uint32_t)(snapshot[i].tag >> 56);
         const char *name = kind < 10 ? names[kind] : kind == 100 ? "dispatch" : kind == 101 ? "dispatch-ind" : kind == 102 ? "cuda" :
-                           kind == 200 ? "as-build" : kind == 201 ? "as-copy" : "other";
+                           kind == 200 ? "as-build" : kind == 201 ? "as-copy" : kind == 240 ? "list-as" :
+                           kind == 241 ? "list-dlss" : kind == 242 ? "list-draws" : kind == 243 ? "list-compute" :
+                           kind == 244 ? "list-empty" : "other";
         fprintf(stderr, "[GPU PROF]   %5.1f%% %8.2f ms %7llu x %-12s %014llx\n", total ? 100.0 * snapshot[i].ns / total : 0,
                 snapshot[i].ns / 1e6, (unsigned long long)snapshot[i].calls, name,
                 (unsigned long long)(snapshot[i].tag & 0x00ffffffffffffffull));

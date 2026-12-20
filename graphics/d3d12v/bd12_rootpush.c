@@ -68,6 +68,12 @@ static void build_layout(BD12RootSignature *rs)
     /* Descriptor-buffer heaps (bd12_heapdb.c) need the mutable-heap binding model. */
     layout->heap_model = rs->device && rs->device->db ? BEER_HEAP_MODEL_MUTABLE : BEER_HEAP_MODEL_CLASSES;
     layout->accel_in_heap = layout->heap_model == BEER_HEAP_MODEL_MUTABLE && bd12_db_accel_in_heap(rs->device);
+    {   /* 2: dxil-spirv shaders may also take a TLAS from ResourceDescriptorHeap[] on this path (opt-in
+         * BEER_BD12_RS_HEAP_TLAS=1 until tested across games; part of the hash below) */
+        static int heap_tlas = -1;
+        if (heap_tlas < 0) { const char *v = getenv("BEER_BD12_RS_HEAP_TLAS"); heap_tlas = v && *v && strcmp(v, "0"); }
+        if (layout->accel_in_heap && heap_tlas) layout->accel_in_heap = 2;
+    }
     /* Storage-buffer mode: raw/structured heap views are SSBOs with set-3 offsets and counter addresses. */
     /* 3 = the SSBO policy (every raw/structured heap view an SSBO with set-3 offsets), part of the hash. */
     layout->ssbo_heap = layout->heap_model == BEER_HEAP_MODEL_MUTABLE &&
@@ -79,6 +85,18 @@ static void build_layout(BD12RootSignature *rs)
         const uint32_t model[5] = { 0x6d6f646cu, layout->heap_model, layout->accel_in_heap, layout->ssbo_heap,
                                     layout->ssbo_alignment };
         h = fnv_words(h, model, layout->ssbo_heap ? 5 : layout->accel_in_heap ? 3 : 2);
+    }
+    /* Root CBVs as pushed uniform buffers (bd12_heapdb.c); joins the hash only when set. */
+    layout->cbv_push_set = layout->heap_model == BEER_HEAP_MODEL_MUTABLE ? bd12_db_cbv_push_set(rs->device) : 0;
+    if (layout->cbv_push_set) {
+        const uint32_t cbv[2] = { 0x63627670u, layout->cbv_push_set };
+        h = fnv_words(h, cbv, 2);
+    }
+    /* Sampler tables as their own sets (bd12_heapdb.c); joins the hash only when set. */
+    layout->sampler_table_set = layout->heap_model == BEER_HEAP_MODEL_MUTABLE ? bd12_db_sampler_table_set(rs->device) : 0;
+    if (layout->sampler_table_set) {
+        const uint32_t tables[3] = { 0x736d7074u, layout->sampler_table_set, BEER_SAMPLER_TABLE_SLOTS };
+        h = fnv_words(h, tables, 3);
     }
     layout->param_count = rs->parameter_count;
     for (uint32_t i = 0; i < rs->parameter_count; ++i) {
@@ -206,6 +224,8 @@ int bd12_cmd_push_root_arguments(BD12CmdList *list, BD12BindState *state, VkPipe
         /* Every descriptor-buffer layout has the same push range, so pushed arguments survive pipeline and root
          * signature changes: one compatibility class (key 1). */
         bd12_db_bind(list, point, db_layout);
+        if (rs->root_layout->cbv_push_set) bd12_db_push_cbvs(list, point, db_layout, state);
+        if (rs->root_layout->sampler_table_set) bd12_db_bind_sampler_tables(list, point, db_layout, state);
         layout = bd12_db_pipeline_layout(db_layout);
         stages = bd12_db_push_stages(list->device);
         key = 1;

@@ -37,6 +37,8 @@ from graphics_window import GraphicsWindow, apply_saved as apply_saved_tweaks  #
 from frame_window import FrameWindow  # noqa: E402
 from mods_page import ModRunner, ModsPage  # noqa: E402
 from steam_page import DEFAULT_PROVIDER, SteamPage  # noqa: E402
+from monitor_page import MonitorPage  # noqa: E402
+from input_page import InputTab, pad_environment, write_pads_file  # noqa: E402
 
 APP_ID = "dev.beer.Manager"
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -94,6 +96,9 @@ LAUNCH_FLAGS = [
     ("bd12_no_compile_at_create", "Compile pipelines on first use", "BEER_BD12_COMPILE_AT_CREATE", "0",
      "Instead of when the game creates them (less up-front work, more stutter in game)"),
     ("no_pipeline_library", "Disable D3D12 pipeline libraries", "BEER_D3D12_PIPELINE_LIBRARY", "0", "Report no pipeline library support to the game"),
+    ("beer_shader_translator", "Beer shader translator (experimental)", "BEER_SHADER_TRANSLATOR", "beer",
+     "Translate DXIL shaders with Beer's own translator instead of dxil-spirv; shaders it cannot handle yet fall back "
+     "to dxil-spirv (the log lists why). Vertex, pixel and compute shaders only for now"),
     ("no_shader_disk_cache", "Disable the shader translation cache", "BEER_SHADER_DISK_CACHE", "0", "Translate every shader again on each launch"),
     ("no_pipeline_cache", "Ignore the saved pipeline cache", "BEER_NO_PIPELINE_CACHE", "1", "Start without the Vulkan pipeline cache file (it is still written)"),
     # Window, media and I/O
@@ -101,7 +106,16 @@ LAUNCH_FLAGS = [
     ("single_window", "Single native window", "BEER_SINGLE_WINDOW", "1", "Give child windows no surface of their own (older behaviour)"),
     ("dstorage_cpu", "DirectStorage: decompress on the CPU", "BEER_DSTORAGE_CPU", "1", "Sets DirectStorage's own override that disables GPU decompression"),
     ("mf_composite", "Videos: direct blit", "BEER_MF_COMPOSITE", "1", "Old direct blit of decoded video frames"),
+    # Xbox (GDK) games
+    ("xbox_services", "Xbox services and sign-in (GDK games, e.g. Forza Horizon 6)", None, None,
+     "Runs the GDK runtime's services in the game, gives it real network access (WinHTTP) and shows the Xbox sign-in "
+     "code (notification + browser). Uses Microsoft's runtime DLLs from ~/.local/share/beer/runtime-gdk. Off: none of it loads"),
 ]
+# Variables set by the xbox_services switch (several loader options that only make sense together).
+XBOX_SERVICES_ENV = {"BEER_GDK_LOCAL_SERVICES": "1", "BEER_XBOX_SIGNIN": "1", "BEER_WINHTTP_NETWORK": "1",
+                     "BEER_NATIVE_MSXML6": "1"}
+# Where the switch finds Microsoft's GDK runtime DLLs (from a Windows install: System32\xgameruntime.dll, msxml6.dll).
+GDK_RUNTIME_DIR = os.path.expanduser("~/.local/share/beer/runtime-gdk")
 
 # Launch options that take a value: (key, label, environment variable, description). Empty = not set.
 LAUNCH_VALUES = [
@@ -268,6 +282,26 @@ PATH_VALUES = {"dll_path": (True, ":"), "ngx_path": (True, None), "steam_network
 BEER_HOME = os.path.expanduser("~/.beer")
 PREFIX_DIR = os.path.join(BEER_HOME, "prefixes")
 TRASH_DIR = os.path.join(BEER_HOME, "trash")
+def vulkan_gpus():
+    """Vulkan GPUs on this machine as [(id, label)], id being "vendor:device" in hex (what BEER_VULKAN_GPU takes).
+    Read from vulkaninfo; software rasterizers are left out. Empty when vulkaninfo is missing."""
+    try:
+        out = subprocess.run(["vulkaninfo", "--summary"], capture_output=True, text=True, timeout=15).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    gpus = []
+    for block in re.split(r"^GPU\d+:", out, flags=re.M)[1:]:
+        field = lambda key: (re.search(r"^\s*%s\s*=\s*(.+)$" % key, block, re.M) or [None, ""])[1].strip()
+        if "CPU" in field("deviceType"):
+            continue
+        try:
+            ident = "%04x:%04x" % (int(field("vendorID"), 16), int(field("deviceID"), 16))
+        except ValueError:
+            continue
+        gpus.append((ident, field("deviceName") or ident))
+    return gpus
+
+
 # Default folder for games the Steam session provider downloads; more can be added in Loader settings.
 STEAM_LIBRARY_DIR = os.path.join(BEER_HOME, "steam-library")
 LEGACY_PREFIX_DIR = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share")), "beer", "prefixes")
@@ -671,6 +705,14 @@ class RunningCard(Adw.PreferencesGroup):
         quick.add_suffix(box)
         self.add(quick)
 
+        # Sound at the game speed: cutscenes and videos timed by their audio then follow the speed too.
+        game_entry = next((g for g in app.lib.games if g.get("exe") == exe), {})
+        self.audio_speed = Adw.SwitchRow(title="Sound follows game speed",
+                                         subtitle="Cutscenes timed by their sound keep up with the game speed; pitch changes with it")
+        self.audio_speed.set_active(bool(game_entry.get("audio_follows_speed", False)))
+        self.audio_speed.connect("notify::active", self._on_audio_speed)
+        self.add(self.audio_speed)
+
         cap = Adw.ActionRow(title="Frame cap", subtitle="Limits presented frames per second (D3D12 games); Off = unlimited")
         cap_box = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
         self.cap_buttons = {}
@@ -729,6 +771,10 @@ class RunningCard(Adw.PreferencesGroup):
         self.add(dlss_row)
 
         actions = Adw.ActionRow(title="Session")
+        monitor = Gtk.Button(label="Monitor", valign=Gtk.Align.CENTER,
+                             tooltip_text="Frame times, GPU memory by kind, threads and every piece of hardware")
+        monitor.connect("clicked", lambda _b: app.show_monitor(self.pid))
+        actions.add_suffix(monitor)
         log_button = Gtk.Button(label="Log", valign=Gtk.Align.CENTER)
         log_button.connect("clicked", lambda _b: app.show_log(self.name, self.log_path))
         log_button.set_sensitive(bool(log_path))
@@ -810,6 +856,11 @@ class RunningCard(Adw.PreferencesGroup):
             self.control.request({"cmd": "set", "name": name, "value": value})
         self.remember("dlss", settings)
         return False
+
+    def _on_audio_speed(self, row, _param):
+        value = bool(row.get_active())
+        self.control.request({"cmd": "set", "name": "audio_follows_speed", "value": value})
+        self.remember("audio_follows_speed", value)
 
     def _on_pause(self, row, _param):
         if not self._updating:
@@ -1292,6 +1343,8 @@ class Manager(Adw.Application):
         run_scroll = Gtk.ScrolledWindow(vexpand=True)
         run_scroll.set_child(run_outer)
         self.stack.add_titled_with_icon(run_scroll, "running", "Running", "utilities-system-monitor-symbolic")
+        self.monitor_page = MonitorPage(self)
+        self.stack.add_titled_with_icon(self.monitor_page, "monitor", "Monitor", "power-profile-performance-symbolic")
 
         # Prefixes page
         self.prefix_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
@@ -1585,10 +1638,14 @@ class Manager(Adw.Application):
         dialog.present(self.window)
 
     def show_settings(self):
-        dialog = Adw.Dialog(title="Loader settings", content_width=560)
+        dialog = Adw.Dialog(title="Loader settings", content_width=640, content_height=720)
         view = Adw.ToolbarView()
-        view.add_top_bar(Adw.HeaderBar())
+        tabs = Adw.ViewStack()
+        header = Adw.HeaderBar()
+        header.set_title_widget(Adw.ViewSwitcher(stack=tabs, policy=Adw.ViewSwitcherPolicy.WIDE))
+        view.add_top_bar(header)
         page = Adw.PreferencesPage()
+        steam_tab = Adw.PreferencesPage()
         group = Adw.PreferencesGroup(description="Paths the manager uses to start games. Defaults are detected automatically.")
         loader = Adw.EntryRow(title="Loader binary")
         loader.set_text(self.lib.settings["loader"])
@@ -1605,6 +1662,21 @@ class Manager(Adw.Application):
         language = Adw.ComboRow(title="Steam game language", model=Gtk.StringList.new(languages))
         current = self.lib.settings.get("steam_language", "english")
         language.set_selected(languages.index(current) if current in languages else 0)
+        gpu_list = vulkan_gpus()
+        gpu_ids = [""] + [g[0] for g in gpu_list]
+        saved_gpu = self.lib.settings.get("vulkan_gpu", "")
+        if saved_gpu and saved_gpu not in gpu_ids:
+            gpu_ids.append(saved_gpu)       # a GPU that is not present now: keep the choice
+            gpu_list.append((saved_gpu, "%s (not found)" % saved_gpu))
+        vulkan_gpu = Adw.ComboRow(title="Vulkan GPU", subtitle="Which GPU games render on; applies at the next launch",
+                                  model=Gtk.StringList.new(["Automatic (first available)"] + [g[1] for g in gpu_list]))
+        vulkan_gpu.set_selected(gpu_ids.index(saved_gpu) if saved_gpu in gpu_ids else 0)
+        present_modes = ["Automatic", "Direct", "Through system memory"]
+        vulkan_present = Adw.ComboRow(title="Frame presentation",
+                                      subtitle="Automatic copies frames through system memory when the chosen GPU is not an NVIDIA one "
+                                               "(needed when the desktop is drawn by another GPU; a little slower)",
+                                      model=Gtk.StringList.new(present_modes))
+        vulkan_present.set_selected(max(0, min(2, int(self.lib.settings.get("vulkan_present", 0)))))
         provider = Adw.EntryRow(title="Steam session provider")
         provider.set_text(self.lib.settings.get("steam_provider") or DEFAULT_PROVIDER)
         add_path_picker(loader, "Choose the loader binary")
@@ -1615,6 +1687,8 @@ class Manager(Adw.Application):
         group.add(loader)
         group.add(vkd3d)
         group.add(cache)
+        group.add(vulkan_gpu)
+        group.add(vulkan_present)
         group.add(provider)
         page.add(group)
 
@@ -1624,7 +1698,7 @@ class Manager(Adw.Application):
         add_folder = Gtk.Button(icon_name="list-add-symbolic", valign=Gtk.Align.CENTER, tooltip_text="Add a folder")
         add_folder.add_css_class("flat")
         steam_group.set_header_suffix(add_folder)
-        page.add(steam_group)
+        steam_tab.add(steam_group)
         steam_options = Adw.PreferencesGroup()
         steam_options.add(language)
         steam_options.add(bandwidth)
@@ -1646,7 +1720,7 @@ class Manager(Adw.Application):
 
         restart_provider.connect("clicked", confirm_provider_restart)
         steam_options.add(restart_row)
-        page.add(steam_options)
+        steam_tab.add(steam_options)
         folders = list(self.lib.settings.get("steam_libraries") or [STEAM_LIBRARY_DIR])
         folder_rows = []
 
@@ -1676,7 +1750,10 @@ class Manager(Adw.Application):
         add_folder.connect("clicked", lambda _b: Gtk.FileDialog(title="Choose a Steam downloads folder")
                            .select_folder(self.window, None, folder_picked))
         show_folders()
-        view.set_content(page)
+        tabs.add_titled_with_icon(page, "general", "General", "preferences-system-symbolic")
+        tabs.add_titled_with_icon(steam_tab, "steam", "Steam", "folder-download-symbolic")
+        tabs.add_titled_with_icon(InputTab(self), "input", "Input", "input-gaming-symbolic")
+        view.set_content(tabs)
         dialog.set_child(view)
 
         def closed(_d):
@@ -1685,6 +1762,8 @@ class Manager(Adw.Application):
             self.lib.settings["shader_cache_dir"] = os.path.expanduser(cache.get_text().strip()) or storage.CACHE_DIR
             self.lib.settings["steam_libraries"] = folders
             self.lib.settings["steam_provider"] = provider.get_text().strip() or DEFAULT_PROVIDER
+            self.lib.settings["vulkan_gpu"] = gpu_ids[vulkan_gpu.get_selected()]
+            self.lib.settings["vulkan_present"] = vulkan_present.get_selected()
             self.lib.settings["steam_bandwidth_mbps"] = bandwidth.get_value()
             self.lib.settings["steam_language"] = languages[language.get_selected()]
             self.steam_page.send_bandwidth()
@@ -1714,12 +1793,23 @@ class Manager(Adw.Application):
             mode = "official" if game.get("source") == "steam" else None
         if mode:
             env["BEER_STEAM_API_MODE"] = mode
+        if mode == "official":
+            # A real Steam session is online, as the game is on Windows: DRM activation (Denuvo over WinINet) and
+            # the game's own HTTP need the transport.
+            env["BEER_WINHTTP_NETWORK"] = "1"
         if self.lib.settings.get("vkd3d_library"):
             env["BEER_VKD3D_SHADER_LIBRARY"] = self.lib.settings["vkd3d_library"]
         # Where shader caches live (pipeline caches and translated shaders), chosen here rather than by the loader.
         cache_dir = self.lib.settings.get("shader_cache_dir") or storage.CACHE_DIR
         storage.migrate_cache(cache_dir)
         env["BEER_CACHE_DIR"] = cache_dir
+        if self.lib.settings.get("vulkan_gpu"):
+            env["BEER_VULKAN_GPU"] = self.lib.settings["vulkan_gpu"]
+            # Mesa drivers (Intel, AMD) cannot hand frames to a compositor running on another GPU through dmabuf; its
+            # shared-memory present path can. NVIDIA's driver ignores the variable.
+            mode = int(self.lib.settings.get("vulkan_present", 0))
+            if mode == 2 or (mode == 0 and not self.lib.settings["vulkan_gpu"].lower().startswith("10de:")):
+                env.setdefault("MESA_VK_WSI_DEBUG", "sw")
         # A Windows drive left dirty/hibernated mounts read-only: old shaders still load, new compiles are lost and the
         # same stutters come back every session.
         if os.path.isdir(cache_dir) and not os.access(cache_dir, os.W_OK):
@@ -1729,6 +1819,8 @@ class Manager(Adw.Application):
             env["BEER_TIME_SCALE"] = "%g" % scale
         if int(game.get("fps_limit", 0)) > 0:
             env["BEER_FPS_LIMIT"] = str(int(game["fps_limit"]))
+        if game.get("audio_follows_speed"):
+            env["BEER_AUDIO_FOLLOWS_SPEED"] = "1"
         # Third-party Vulkan overlays hook the loader's swapchain; MangoHud crashed it. Beer has its own overlay.
         if not game.get("flags", {}).get("mangohud"):
             env["MANGOHUD"] = "0"
@@ -1751,13 +1843,24 @@ class Manager(Adw.Application):
                 env[variable] = value
             elif key == "renderer_vulkan":
                 cmd.append("--renderer=vulkan")
+            elif key == "xbox_services":
+                env.update(XBOX_SERVICES_ENV)
         values = game.get("values", {})
         for key, _label, variable, _description in LAUNCH_VALUES:
             if str(values.get(key, "")).strip():
                 value = str(values[key]).strip()
                 # dlopen does not expand '~'; a saved library path must also work outside a terminal.
                 env[variable] = os.path.expanduser(value) if key == "steam_networking_library" else value
+        if flags.get("xbox_services"):
+            # Microsoft's GDK runtime (xgameruntime.dll, msxml6.dll) is the game's System32 only on this path:
+            # its folder goes first on the DLL search path; without a chosen path, Beer's usual runtime follows it.
+            extra = env.get("BEER_DLL_PATH") or os.path.expanduser("~/.local/share/beer/runtime")
+            if GDK_RUNTIME_DIR not in extra.split(":"):
+                env["BEER_DLL_PATH"] = GDK_RUNTIME_DIR + ":" + extra
+            if not os.path.exists(os.path.join(GDK_RUNTIME_DIR, "xgameruntime.dll")):
+                self.toast("Xbox services: copy Microsoft's xgameruntime.dll to %s" % GDK_RUNTIME_DIR)
         env.update(dlss_environment(game))
+        env.update(pad_environment(self.lib.settings))
         guard = game.get("memguard") or {}
         if guard:
             env["BEER_MEMGUARD"] = "1" if guard.get("enabled", True) else "0"
@@ -1820,6 +1923,10 @@ class Manager(Adw.Application):
             pass
         except PermissionError:
             self.toast("Not allowed to stop PID %d" % pid)
+
+    def show_monitor(self, pid):
+        self.monitor_page.select_game(pid)
+        self.stack.set_visible_child_name("monitor")
 
     def show_log(self, name, path):
         LogDialog(name, path).present(self.window)

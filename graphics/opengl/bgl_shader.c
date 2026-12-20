@@ -1582,3 +1582,23 @@ GLuint BGL_MS bgl_glGetProgramResourceIndex(GLuint name, GLenum interface, const
     }
     return GL_INVALID_INDEX;
 }
+
+/* Internal shaders (bgl_mipgen.c): GLSL to SPIR-V with the same compiler; NULL on failure. The caller frees. */
+uint32_t *bgl_compile_internal(const char *source, int compute_kind, size_t *words)
+{
+    *words = 0;
+    if (!shaderc_ready()) return NULL;
+    pthread_mutex_lock(&g_sc.lock);
+    void *result = g_sc.compile(g_sc.compiler, source, strlen(source), compute_kind, "bgl_internal", "main", g_sc.options);
+    pthread_mutex_unlock(&g_sc.lock);
+    if (!result || g_sc.status(result) != 0) {
+        fprintf(stderr, "[GL] internal shader failed to compile:\n%s\n", result ? g_sc.error(result) : "shaderc failed");
+        if (result) g_sc.release(result);
+        return NULL;
+    }
+    const size_t length = g_sc.length(result);
+    uint32_t *code = malloc(length);
+    if (code) { memcpy(code, g_sc.bytes(result), length); *words = length / 4; }
+    g_sc.release(result);
+    return code;
+}

@@ -160,6 +160,24 @@ void beer_win32_shared_data_initialize(void *memory, size_t size)
     if (processors < 1) processors = 1;
     put_u32(data, 0x3c0, (uint32_t)processors); /* ActiveProcessorCount */
     put_u32(data, 0x3c4, 1);                    /* ActiveGroupCount */
+    put_u16(data, 0x36a, (uint16_t)processors); /* UnparkedProcessorCount */
+    /* Fields every real Windows 10 PC fills in. Copy protection (Denuvo in RE9) reads them directly and treats an
+     * all-zero page as a sign of an emulated environment. The values are per machine but stable across launches
+     * (hash of /etc/machine-id): the protection folds them into its hardware fingerprint, and a value that
+     * changed every run would re-activate the game each launch. */
+    {
+        uint64_t h = 0xcbf29ce484222325ull;
+        FILE *id = fopen("/etc/machine-id", "r");
+        int ch;
+        while (id && (ch = fgetc(id)) != EOF && ch != '\n') { h ^= (uint8_t)ch; h *= 0x100000001b3ull; }
+        if (id) fclose(id);
+        put_u64(data, 0x250, 1u + (h & 7u));                  /* RNGSeedVersion */
+        put_u32(data, 0x2c4, 16u + (uint32_t)((h >> 8) & 0x7f)); /* BootId: boots since install */
+        put_u32(data, 0x2d0, 0x100);                          /* SuiteMask: VER_SUITE_SINGLEUSERTS (client) */
+        put_u64(data, 0x2f8, 0xc3);                           /* TestRetInstruction: RET */
+        uint32_t cookie = (uint32_t)(h >> 32) ^ (uint32_t)h;
+        put_u32(data, 0x330, cookie ? cookie : 0x5eed1234u);  /* Cookie (RtlEncodeSystemPointer) */
+    }
     {   /* TimeZoneBias (KSYSTEM_TIME, 100 ns units, UTC = local + bias) */
         time_t now = time(NULL);
         struct tm local;

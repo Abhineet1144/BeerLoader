@@ -197,6 +197,7 @@ static uint64_t bd12_rt_now_ns(void)
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 static void sbt_prepare(BD12Device *device);
+static void rt_registry_remove(BD12RtPipeline *p);
 BD12RtPipeline *bd12_rt_pipeline_create(BD12Device *device, const BD12RtDesc *desc)
 {
     sbt_prepare(device);
@@ -208,9 +209,13 @@ BD12RtPipeline *bd12_rt_pipeline_create(BD12Device *device, const BD12RtDesc *de
     return p;
 }
 
+static void rt_registry_remove(BD12RtPipeline *p);
+static void handle_map_update(BD12RtPipeline *p, int add);
 void bd12_rt_pipeline_destroy(BD12RtPipeline *p)
 {
     if (!p) return;
+    rt_registry_remove(p);
+    if (p->built && p->ok) handle_map_update(p, 0);
     BD12Device *device = p->device;
     if (p->built && p->ok) {
         /* Not while the saver reads the pipeline cache out: on NVIDIA, destroying a pipeline that came from the cache
@@ -356,6 +361,32 @@ static int build(BD12RtPipeline *p)
                 const char *from = lib->exports[e].rename_from[0] ? lib->exports[e].rename_from : lib->exports[e].name;
                 if (!strcmp(from, translated[i].name)) export_name = lib->exports[e].name;
             }
+            if (export_name && getenv("BEER_DXR_CULL0") && strstr(export_name, getenv("BEER_DXR_CULL0"))) {
+                /* BEER_DXR_CULL0=<export substring> (diagnostic): that shader's ray queries get cull mask 0, so no
+                 * instance is ever visited; tells a traversal hang from one in the rest of the shader. */
+                uint32_t *w = (uint32_t *)translated[i].spirv;
+                const size_t n = translated[i].spirv_size / 4;
+                uint32_t uint_type = 0, zero = 0, patched = 0;
+                for (size_t k = 5; k < n && (w[k] >> 16); k += w[k] >> 16) {
+                    const uint32_t op = w[k] & 0xffff, len = w[k] >> 16;
+                    if (op == 21 && len == 4 && w[k + 2] == 32 && w[k + 3] == 0) uint_type = w[k + 1];   /* OpTypeInt 32 0 */
+                    if (op == 43 && len == 4 && uint_type && w[k + 1] == uint_type && w[k + 3] == 0 && !zero) zero = w[k + 2];
+                    if (op == 4473 && len >= 9 && zero) { w[k + 4] = zero; ++patched; }   /* OpRayQueryInitializeKHR */
+                }
+                fprintf(stderr, "[DXR] %s: %u ray queries get cull mask 0\n", export_name, patched);
+            }
+            if (export_name && getenv("BEER_DXR_NOWRITE") && strstr(export_name, getenv("BEER_DXR_NOWRITE"))) {
+                /* BEER_DXR_NOWRITE=<export substring> (diagnostic): that shader's OpImageWrite become OpNop */
+                uint32_t *w = (uint32_t *)translated[i].spirv;
+                const size_t n = translated[i].spirv_size / 4;
+                uint32_t patched = 0;
+                for (size_t k = 5; k < n && (w[k] >> 16); ) {
+                    const uint32_t op = w[k] & 0xffff, len = w[k] >> 16;
+                    if (op == 99) { for (uint32_t j = 0; j < len; ++j) w[k + j] = (1u << 16) | 0u; ++patched; }
+                    k += len;
+                }
+                fprintf(stderr, "[DXR] %s: %u image writes removed\n", export_name, patched);
+            }
             if (export_name && getenv("BEER_DXR_DUMP")) {
                 char path[640];
                 snprintf(path, sizeof(path), "%s/%s.spv", getenv("BEER_DXR_DUMP"), export_name);
@@ -460,9 +491,8 @@ static int build(BD12RtPipeline *p)
     groups = calloc(group_capacity ? group_capacity : 1, sizeof(*groups));
     if (!stages || !groups) goto done;
     for (uint32_t i = 0; i < shader_count; ++i) {
-        VkShaderModuleCreateInfo info = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-                                          .codeSize = shaders[i].spirv_size, .pCode = (const uint32_t *)shaders[i].spirv };
-        if (device->vk.CreateShaderModule(device->device, &info, NULL, &shaders[i].module) != VK_SUCCESS) {
+        if (bd12_create_shader_module(device, (const uint32_t *)shaders[i].spirv, shaders[i].spirv_size,
+                                      &shaders[i].module) != VK_SUCCESS) {
             fprintf(stderr, "[BD12 RT] shader module for %s rejected\n", shaders[i].name);
             goto done;
         }
@@ -571,6 +601,13 @@ static uint32_t g_all_count, g_all_capacity;
 #define SBT_SLOTS 16u
 static BD12Buffer *g_sbt_rb;
 static struct { BD12RtPipeline *bound; uint32_t dims[3]; int used, reported; uint64_t when_ns; } g_sbt_meta[SBT_SLOTS];
+static void rt_registry_remove(BD12RtPipeline *p)
+{
+    pthread_mutex_lock(&g_sbt_lock);
+    for (uint32_t i = 0; i < g_all_count; ++i)
+        if (g_all[i] == p) { g_all[i] = g_all[--g_all_count]; break; }
+    pthread_mutex_unlock(&g_sbt_lock);
+}
 static const char *sbt_name(const uint8_t *id, BD12RtPipeline *bound, char *out, size_t size)
 {
     int zero = 1;
@@ -583,8 +620,15 @@ static const char *sbt_name(const uint8_t *id, BD12RtPipeline *bound, char *out,
         if (!q || !q->handles) continue;
         for (uint32_t g = 0; g < q->group_count; ++g)
             if (!memcmp(q->handles + (size_t)g * q->handle_size, id, 32)) {
-                snprintf(out, size, "%s of %s%p", q->group_names[g], q == bound ? "the bound pipeline " : "OTHER pipeline ",
-                         (void *)q);
+                snprintf(out, size, "%s of %s%p (%u groups, %u libraries, %u hit groups, %u locals; bound: %u groups, "
+                         "%u libraries, %u hit groups, %u locals; same desc bytes: %s)", q->group_names[g],
+                         q == bound ? "the bound pipeline " : "OTHER pipeline ", (void *)q, q->group_count,
+                         q->desc.library_count, q->desc.hit_group_count, q->desc.local_count, bound->group_count,
+                         bound->desc.library_count, bound->desc.hit_group_count, bound->desc.local_count,
+                         q->desc.library_count == bound->desc.library_count && q->desc.library_count &&
+                         q->desc.libraries[0].size == bound->desc.libraries[0].size &&
+                         !memcmp(q->desc.libraries[0].code, bound->desc.libraries[0].code, q->desc.libraries[0].size) ?
+                         "library 0 identical" : "libraries differ");
                 pthread_mutex_unlock(&g_sbt_lock);
                 return out;
             }
@@ -656,6 +700,109 @@ static void sbt_prepare(BD12Device *device)
     else fprintf(stderr, "[DXR SBT] reporter thread: %s\n", strerror(created));
 }
 
+/* Shader identifiers across pipelines. D3D12 gives a shader the same identifier in every state object that contains it,
+ * and titles rely on it: PBZ (UE5) builds each ray generation shader into a small state object of its own, writes the
+ * shader table with that object's identifier and dispatches with the full pipeline (GPU hang). Vulkan group handles
+ * differ per pipeline, so every live pipeline's handles are mapped to their export names, and at DispatchRays a table
+ * record holding another pipeline's handle is rewritten, in a scratch copy of the table, to the bound pipeline's handle
+ * of the same export. Works for tables the CPU can read at record time (upload heaps); others are left as they are. */
+#define HANDLE_MAP_BITS 18u
+typedef struct { uint8_t handle[32]; char name[128]; int used; } HandleEntry;
+static HandleEntry *g_handle_map;
+static uint32_t g_handle_map_count;
+static pthread_mutex_t g_handle_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t handle_hash(const uint8_t *h)
+{
+    uint64_t x = 1469598103934665603ull;
+    for (int i = 0; i < 32; ++i) { x ^= h[i]; x *= 1099511628211ull; }
+    return (uint32_t)(x ^ (x >> 32)) & ((1u << HANDLE_MAP_BITS) - 1);
+}
+static void handle_map_update(BD12RtPipeline *p, int add)
+{
+    if (!p->handles || p->handle_size != 32) return;
+    pthread_mutex_lock(&g_handle_lock);
+    if (!g_handle_map) g_handle_map = calloc(1u << HANDLE_MAP_BITS, sizeof(*g_handle_map));
+    for (uint32_t g = 0; g_handle_map && g < p->group_count; ++g) {
+        const uint8_t *h = p->handles + (size_t)g * 32;
+        uint32_t i = handle_hash(h);
+        for (uint32_t probe = 0; probe < 64; ++probe, i = (i + 1) & ((1u << HANDLE_MAP_BITS) - 1)) {
+            HandleEntry *e = &g_handle_map[i];
+            if (add) {
+                if (e->used == 1 && memcmp(e->handle, h, 32)) continue;
+                if (e->used != 1) ++g_handle_map_count;
+                memcpy(e->handle, h, 32);
+                snprintf(e->name, sizeof(e->name), "%s", p->group_names[g]);
+                e->used = 1;
+                break;
+            }
+            if (!e->used) break;
+            if (e->used == 1 && !memcmp(e->handle, h, 32)) { e->used = 2; --g_handle_map_count; break; }   /* tombstone */
+        }
+    }
+    pthread_mutex_unlock(&g_handle_lock);
+}
+/* The bound pipeline's handle for the export whose handle (from any live pipeline) is `h`, or NULL. */
+static const uint8_t *handle_translate(const BD12RtPipeline *p, const uint8_t *h)
+{
+    char name[128] = "";
+    pthread_mutex_lock(&g_handle_lock);
+    uint32_t i = g_handle_map ? handle_hash(h) : 0;
+    for (uint32_t probe = 0; g_handle_map && probe < 64; ++probe, i = (i + 1) & ((1u << HANDLE_MAP_BITS) - 1)) {
+        const HandleEntry *e = &g_handle_map[i];
+        if (!e->used) break;
+        if (e->used == 1 && !memcmp(e->handle, h, 32)) { snprintf(name, sizeof(name), "%s", e->name); break; }
+    }
+    pthread_mutex_unlock(&g_handle_lock);
+    if (!name[0]) return NULL;
+    for (uint32_t g = 0; g < p->group_count; ++g)
+        if (!strcmp(p->group_names[g], name)) return p->handles + (size_t)g * p->handle_size;
+    return NULL;
+}
+/* A shader table region for the bound pipeline: its own address, or a scratch copy with foreign handles translated. */
+static uint64_t sbt_fix_region(BD12CmdList *list, BD12RtPipeline *p, uint64_t va, uint64_t size, uint64_t stride)
+{
+    static int off = -1;
+    if (off < 0) { const char *e = getenv("BEER_DXR_SBT_TRANSLATE"); off = e && *e == '0'; }
+    if (off || !va || !size || p->handle_size != 32) return va;
+    if (!stride) stride = size;
+    const uint64_t count = size / stride;
+    if (!count || stride < 32) return va;
+    VkDeviceSize offset = 0;
+    BD12Buffer *b = bd12_va_resolve(list->device, va, &offset);
+    if (!b || !b->cpu || offset + size > b->size) return va;
+    const uint8_t *src = (const uint8_t *)b->cpu + offset;
+    int foreign = 0;
+    for (uint64_t r = 0; r < count && !foreign; ++r) {
+        const uint8_t *id = src + r * stride;
+        int own = 0, zero = 1;
+        for (int k = 0; k < 32; ++k) zero &= !id[k];
+        for (uint32_t g = 0; g < p->group_count && !own; ++g) own = !memcmp(p->handles + (size_t)g * 32, id, 32);
+        foreign = !own && !zero && handle_translate(p, id);
+    }
+    if (!foreign) return va;
+    BD12Buffer *scratch;
+    VkDeviceSize scratch_offset;
+    void *ptr;
+    if (!bd12_scratch_alloc(list->allocator, size + 64, &scratch, &scratch_offset, &ptr) || !scratch->va) return va;
+    const uint64_t base = scratch->va + scratch_offset, aligned = (base + 63) & ~63ull;
+    uint8_t *dst = (uint8_t *)ptr + (aligned - base);
+    memcpy(dst, src, size);
+    uint32_t translated = 0;
+    for (uint64_t r = 0; r < count; ++r) {
+        uint8_t *id = dst + r * stride;
+        int own = 0;
+        for (uint32_t g = 0; g < p->group_count && !own; ++g) own = !memcmp(p->handles + (size_t)g * 32, id, 32);
+        if (own) continue;
+        const uint8_t *mine = handle_translate(p, id);
+        if (mine) { memcpy(id, mine, 32); ++translated; }
+    }
+    static unsigned logged;
+    if (logged++ < 10)
+        fprintf(stderr, "[DXR] shader table at 0x%llx: %u of %llu records held another pipeline's identifier; translated\n",
+                (unsigned long long)va, translated, (unsigned long long)count);
+    return aligned;
+}
+
 static int ensure_built(BD12RtPipeline *p)
 {
     pthread_mutex_lock(&p->lock);
@@ -673,9 +820,10 @@ static int ensure_built(BD12RtPipeline *p)
             }
         }
         if (p->ok) {
+            handle_map_update(p, 1);
             const uint32_t at = __atomic_fetch_add(&g_rt_built_count, 1, __ATOMIC_RELAXED);
             if (at < 512) __atomic_store_n(&g_rt_built[at], p, __ATOMIC_RELEASE);
-            if (getenv("BEER_DXR_SBT_CHECK")) {   /* every pipeline, for the shader-table check */
+            if (getenv("BEER_DXR_SBT_CHECK") || getenv("BEER_DXR_RAYGEN_CHECK")) {   /* every pipeline, for the table checks */
                 pthread_mutex_lock(&g_sbt_lock);
                 if (g_all_count == g_all_capacity) {
                     const uint32_t capacity = g_all_capacity ? g_all_capacity * 2 : 1024;
@@ -702,6 +850,7 @@ const uint8_t *bd12_rt_pipeline_identifier(BD12RtPipeline *p, const char *name)
 
 /* Ray tracing load (the [BD12 FPS] line): DispatchRays calls and launched rays since the last take. */
 static uint64_t g_rt_dispatches, g_rt_rays;
+uint64_t g_bd12_rt_totals[2];   /* resource monitor: DispatchRays calls and rays since start (never reset) */
 void bd12_rt_stats_take(uint64_t *dispatches, uint64_t *rays)
 {
     *dispatches = __atomic_exchange_n(&g_rt_dispatches, 0, __ATOMIC_RELAXED);
@@ -791,6 +940,71 @@ int bd12_cmd_dispatch_rays(BD12CmdList *list, BD12RtPipeline *p, const uint8_t *
         }
     }
     sbt_capture(list, p, v, dims);
+    {   /* BEER_DXR_RAYGEN_CHECK=1: compare the raygen record (when its buffer is host-visible) with the bound pipeline */
+        static int check = -1;
+        static unsigned shown;
+        if (check < 0) check = getenv("BEER_DXR_RAYGEN_CHECK") != NULL;
+        if (check && shown < 12) {
+            ++shown;
+            VkDeviceSize off = 0;
+            BD12Buffer *b = v[0] ? bd12_va_resolve(device, v[0], &off) : NULL;
+            const uint8_t *rec = b && b->cpu && off + 32 <= b->size ? (const uint8_t *)b->cpu + off : NULL;
+            int match = -1;
+            for (uint32_t g = 0; rec && g < p->group_count && match < 0; ++g)
+                if (!memcmp(p->handles + (size_t)g * p->handle_size, rec, 32)) match = (int)g;
+            fprintf(stderr, "[DXR RAYGEN] dispatch %ux%ux%u: record at 0x%llx %s%s%s\n", dims[0], dims[1], dims[2],
+                    (unsigned long long)v[0], !b ? "no buffer" : !b->cpu ? "not host-visible" : !rec ? "out of range" :
+                    match >= 0 ? "matches group " : "MATCHES NO GROUP of the bound pipeline",
+                    match >= 0 ? p->group_names[match] : "", "");
+            if (rec && match < 0) {
+                char owner[200];
+                fprintf(stderr, "[DXR RAYGEN]   the record's identifier is %s\n", sbt_name(rec, p, owner, sizeof(owner)));
+            }
+            if (rec && match < 0)
+                fprintf(stderr, "[DXR RAYGEN]   record %02x%02x%02x%02x%02x%02x%02x%02x, bound group 0 %02x%02x%02x%02x%02x%02x%02x%02x\n",
+                        rec[0], rec[1], rec[2], rec[3], rec[4], rec[5], rec[6], rec[7], p->handles[0], p->handles[1],
+                        p->handles[2], p->handles[3], p->handles[4], p->handles[5], p->handles[6], p->handles[7]);
+        }
+    }
+    {   /* BEER_DXR_CB_LOG=1: elements 28-31 of the first CBV of the first dispatches, and what the heap holds at each
+         * word read as a slot index (UE5 bindless shaders take heap indices from their constant buffers) */
+        static int cb_log = -1;
+        static unsigned shown;
+        if (cb_log < 0) cb_log = getenv("BEER_DXR_CB_LOG") != NULL;
+        extern int bd12_debug_cbv_cpu(BD12CmdList *, BD12BindState *, const BD12ShaderBinding *, const uint8_t **, VkDeviceSize *);
+        for (uint32_t i = 0; cb_log && shown < 8 && i < pso->binding_count; ++i) {
+            const BD12ShaderBinding *b = &pso->bindings[i];
+            const uint8_t *cpu = NULL;
+            VkDeviceSize size = 0;
+            if (b->type != BD12_RANGE_CBV || b->bindless) continue;
+            ++shown;
+            if (!bd12_debug_cbv_cpu(list, &list->compute, b, &cpu, &size) || size < 32 * 16) {
+                fprintf(stderr, "[DXR CB] dispatch %ux%u binding %u (b%u space %u): not host-visible or short (%llu)\n",
+                        dims[0], dims[1], b->binding, b->reg, b->space, (unsigned long long)size);
+                break;
+            }
+            const BD12DescriptorHeap *heap = list->heaps[0];
+            fprintf(stderr, "[DXR CB] dispatch %ux%u %s binding %u (b%u space %u):", dims[0], dims[1],
+                    p->group_count ? p->group_names[0] : "?", b->binding, b->reg, b->space);
+            for (int e = 28; e < 32; ++e) {
+                const uint32_t *w = (const uint32_t *)(cpu + e * 16);
+                fprintf(stderr, " [%d]", e);
+                for (int c = 0; c < 4; ++c) {
+                    const uint32_t idx = w[c];
+                    const BD12Descriptor *d = heap && idx < heap->count ? &heap->descriptors[idx] : NULL;
+                    fprintf(stderr, " %u", idx);
+                    if (d) fprintf(stderr, "(k%u%s%s)", d->kind, d->image ? (d->image->desc.type == VK_IMAGE_TYPE_3D ? ",3d" : ",img") : "",
+                                   d->kind && !bd12_descriptor_alive(d) ? ",DEAD" : "");
+                }
+            }
+            fprintf(stderr, "\n");
+            break;
+        }
+    }
+    v[0] = sbt_fix_region(list, p, v[0], v[1], v[1]);
+    v[2] = sbt_fix_region(list, p, v[2], v[3], v[4]);
+    v[5] = sbt_fix_region(list, p, v[5], v[6], v[7]);
+    v[8] = sbt_fix_region(list, p, v[8], v[9], v[10]);
     VkStridedDeviceAddressRegionKHR raygen = { v[0], v[1], v[1] };
     VkStridedDeviceAddressRegionKHR miss = { v[2], v[4], v[3] };
     VkStridedDeviceAddressRegionKHR hit = { v[5], v[7], v[6] };
@@ -800,6 +1014,8 @@ int bd12_cmd_dispatch_rays(BD12CmdList *list, BD12RtPipeline *p, const uint8_t *
     device->vk_rt.CmdTraceRaysKHR(list->command_buffer, &raygen, &miss, &hit, &callable, dims[0], dims[1], dims[2]);
     __atomic_add_fetch(&g_rt_dispatches, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_rt_rays, (uint64_t)dims[0] * dims[1] * dims[2], __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_bd12_rt_totals[0], 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_bd12_rt_totals[1], (uint64_t)dims[0] * dims[1] * dims[2], __ATOMIC_RELAXED);
     bd12_canary_check("vkCmdTraceRays");
     if (capture) {
         bd12_capture_record(list, 1, capture_hash, dims[0], dims[1], dims[2]);

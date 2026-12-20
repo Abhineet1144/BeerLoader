@@ -526,6 +526,16 @@ static uint64_t __attribute__((ms_abi)) audio_client_get_period(void *self,
     int64_t *default_period, int64_t *minimum_period)
 { (void)self; if(default_period)*default_period=100000; if(minimum_period)*minimum_period=100000; return S_OK; }
 
+/* "Sound follows game speed" (audio/audio_backend.c) and the game's scaled clock (platform/beer_time.c); weak so the
+ * unit tests link without the loader. */
+int beer_audio_speed_permille(void) __attribute__((weak));
+uint64_t beer_time_monotonic_ns_for(int clock) __attribute__((weak));
+static uint64_t wasapi_speed(void)
+{
+    const int speed = beer_audio_speed_permille ? beer_audio_speed_permille() : 1000;
+    return speed >= 50 && speed <= 10000 ? (uint64_t)speed : 1000u;
+}
+
 /* Audio kept queued at the sound server beyond the client's own buffer (BEER_AUDIO_LATENCY_MS, default 40). */
 static unsigned latency_margin_ms(void)
 {
@@ -574,11 +584,14 @@ static void *wasapi_event_worker(void *opaque)
         int exact = 0;
         uint64_t heard = beer_audio_stream_bytes_heard(owner->stream, &exact);
         uint64_t advanced;
+        /* At a game speed other than 1x (sound following it) the stream is consumed that much faster: the margin
+         * stays the same length of real time and the fallback clock advances at the game's rate. */
+        const uint64_t speed = wasapi_speed();
         if (exact && owner->format.block_align) {
-            advanced = heard / owner->format.block_align + (uint64_t)latency_margin_ms() * rate / 1000u;
+            advanced = heard / owner->format.block_align + (uint64_t)latency_margin_ms() * rate / 1000u * speed / 1000u;
             if (advanced < current) advanced = current;
         } else {
-            advanced = current + (uint64_t)elapsed_ns * rate / 1000000000ull;
+            advanced = current + (uint64_t)elapsed_ns * rate / 1000000000ull * speed / 1000u;
         }
         if (advanced > submitted) advanced = submitted;
         atomic_store_explicit(&owner->clock_frames, advanced,
@@ -906,12 +919,14 @@ static uint64_t __attribute__((ms_abi)) clock_get_position(void *self,
     if (qpc) {
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
-        /* IAudioClock::GetPosition reports the correlation timestamp in the
-         * process' QueryPerformanceCounter units. Beer exposes a 1 GHz QPC,
-         * so preserve CLOCK_MONOTONIC nanoseconds rather than returning
-         * 100-nanosecond Media Foundation ticks. */
-        *qpc = (uint64_t)now.tv_sec * UINT64_C(1000000000) +
-               (uint64_t)now.tv_nsec;
+        /* IAudioClock::GetPosition reports the correlation timestamp as the
+         * performance counter converted to 100-nanosecond units (Beer's QPC
+         * is 10 MHz, so the same numbers QueryPerformanceCounter returns; the
+         * old nanosecond value was 100 times too large). It comes from the
+         * game's scaled clock, which runs at the game speed. */
+        const uint64_t ns = beer_time_monotonic_ns_for ? beer_time_monotonic_ns_for(1 /* BEER_CLOCK_QPC */)
+                                                       : (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
+        *qpc = ns / 100u;
     }
     static atomic_uint diagnostics;
     unsigned index = atomic_fetch_add_explicit(&diagnostics, 1, memory_order_relaxed);

@@ -65,6 +65,13 @@ impl_NtSetInformationProcess(u64 process, u32 info_class, const void *buffer, u3
         if (!buffer) return NT_STATUS_ACCESS_VIOLATION;
         atomic_store(&g_process_hard_error_mode, *(const u32 *)buffer);
         return NT_STATUS_SUCCESS;
+    case 15:    /* ProcessWorkingSetWatch (and 42, ...Ex): enabling page-fault recording succeeds once, then reports
+                 * STATUS_PORT_ALREADY_SET, as on Windows. Beer records no faults (a later query finds none). */
+    case 42: {
+        static _Atomic(int) watching;
+        if (atomic_exchange(&watching, 1)) return 0xC0000048u;   /* STATUS_PORT_ALREADY_SET */
+        return NT_STATUS_SUCCESS;
+    }
     case 29:    /* ProcessBreakOnTermination requires SeDebugPrivilege, which this process does not hold */
         if (length != sizeof(u32)) return NT_STATUS_INFO_LENGTH_MISMATCH;
         return NT_STATUS_PRIVILEGE_NOT_HELD;
@@ -608,6 +615,166 @@ static u64 __attribute__((ms_abi)) impl_WindowsGetStringLen(const BeerHString *s
     return string ? string->length : 0;
 }
 
+static u64 __attribute__((ms_abi)) impl_WindowsIsStringEmpty(const BeerHString *string)
+{
+    return !string || string->length == 0;
+}
+
+/* The rest of api-ms-win-core-winrt-string-l1-1-0. Results that come out empty are the NULL HSTRING, as on Windows.
+ * A preallocated buffer (WindowsPreallocateStringBuffer) is a heap string marked with flags bit 2 until it is
+ * promoted; its text is writable and must still end in NUL when promoted. */
+#define BEER_E_BOUNDS 0x8000000Bu
+static const u16 *hstring_text(const BeerHString *s, u32 *len)
+{
+    static const u16 empty[1] = { 0 };
+    *len = s ? s->length : 0;
+    return s ? s->buffer : empty;
+}
+
+static u64 __attribute__((ms_abi)) impl_WindowsPreallocateStringBuffer(u32 length, u16 **chars, BeerHString **buffer)
+{
+    static u16 empty_buffer[1];
+    if (!chars || !buffer) return 0x80004003u;
+    *chars = NULL;
+    *buffer = NULL;
+    if (!length) { empty_buffer[0] = 0; *chars = empty_buffer; return 0; }
+    BeerHString *s = malloc(sizeof(*s) + ((size_t)length + 1) * 2);
+    if (!s) return BEER_E_OUTOFMEMORY;
+    u16 *text = (u16 *)(s + 1);
+    memset(text, 0, ((size_t)length + 1) * 2);
+    s->flags = 2;
+    s->length = length;
+    s->buffer = text;
+    atomic_store(&s->references, 1);
+    *chars = text;
+    *buffer = s;
+    return 0;
+}
+
+static u64 __attribute__((ms_abi)) impl_WindowsPromoteStringBuffer(BeerHString *buffer, BeerHString **out)
+{
+    if (!out) return 0x80004003u;
+    *out = NULL;
+    if (!buffer) return 0;                              /* a zero-length preallocation */
+    if (!(buffer->flags & 2) || buffer->buffer[buffer->length] != 0) return BEER_E_INVALIDARG;
+    buffer->flags &= ~2u;
+    *out = buffer;
+    return 0;
+}
+
+static u64 __attribute__((ms_abi)) impl_WindowsDeleteStringBuffer(BeerHString *buffer)
+{
+    if (!buffer) return 0;
+    if (!(buffer->flags & 2)) return BEER_E_INVALIDARG;
+    free(buffer);
+    return 0;
+}
+
+static u64 __attribute__((ms_abi)) impl_WindowsCompareStringOrdinal(const BeerHString *a, const BeerHString *b, s32 *result)
+{
+    if (!result) return BEER_E_INVALIDARG;
+    u32 la, lb;
+    const u16 *ta = hstring_text(a, &la), *tb = hstring_text(b, &lb);
+    const u32 n = la < lb ? la : lb;
+    for (u32 i = 0; i < n; ++i)
+        if (ta[i] != tb[i]) { *result = ta[i] < tb[i] ? -1 : 1; return 0; }
+    *result = la == lb ? 0 : la < lb ? -1 : 1;
+    return 0;
+}
+
+static u64 __attribute__((ms_abi)) impl_WindowsConcatString(const BeerHString *a, const BeerHString *b, BeerHString **out)
+{
+    if (!out) return BEER_E_INVALIDARG;
+    *out = NULL;
+    u32 la, lb;
+    const u16 *ta = hstring_text(a, &la), *tb = hstring_text(b, &lb);
+    if (!la && !lb) return 0;
+    if ((u64)la + lb > 0x7fffffffu) return BEER_E_OUTOFMEMORY;
+    u16 *joined = malloc(((size_t)la + lb) * 2);
+    if (!joined) return BEER_E_OUTOFMEMORY;
+    memcpy(joined, ta, (size_t)la * 2);
+    memcpy(joined + la, tb, (size_t)lb * 2);
+    const u64 hr = hstring_new(joined, la + lb, out);
+    free(joined);
+    return hr;
+}
+
+static u64 __attribute__((ms_abi))
+impl_WindowsSubstringWithSpecifiedLength(const BeerHString *s, u32 start, u32 length, BeerHString **out)
+{
+    if (!out) return BEER_E_INVALIDARG;
+    *out = NULL;
+    u32 len;
+    const u16 *t = hstring_text(s, &len);
+    if (start > len || length > len - start) return BEER_E_BOUNDS;
+    return length ? hstring_new(t + start, length, out) : 0;
+}
+
+static u64 __attribute__((ms_abi)) impl_WindowsSubstring(const BeerHString *s, u32 start, BeerHString **out)
+{
+    u32 len;
+    hstring_text(s, &len);
+    if (!out) return BEER_E_INVALIDARG;
+    if (start > len) { *out = NULL; return BEER_E_BOUNDS; }
+    return impl_WindowsSubstringWithSpecifiedLength(s, start, len - start, out);
+}
+
+static u64 __attribute__((ms_abi)) impl_WindowsStringHasEmbeddedNull(const BeerHString *s, s32 *has)
+{
+    if (!has) return BEER_E_INVALIDARG;
+    u32 len;
+    const u16 *t = hstring_text(s, &len);
+    *has = 0;
+    for (u32 i = 0; i < len; ++i) if (!t[i]) { *has = 1; break; }
+    return 0;
+}
+
+static int hstring_in_set(u16 c, const u16 *set, u32 n) { for (u32 i = 0; i < n; ++i) if (set[i] == c) return 1; return 0; }
+
+static u64 __attribute__((ms_abi)) impl_WindowsTrimStringStart(const BeerHString *s, const BeerHString *trim, BeerHString **out)
+{
+    if (!out || !trim) return BEER_E_INVALIDARG;
+    u32 len, tn;
+    const u16 *t = hstring_text(s, &len), *set = hstring_text(trim, &tn);
+    u32 start = 0;
+    while (start < len && hstring_in_set(t[start], set, tn)) ++start;
+    return impl_WindowsSubstringWithSpecifiedLength(s, start, len - start, out);
+}
+
+static u64 __attribute__((ms_abi)) impl_WindowsTrimStringEnd(const BeerHString *s, const BeerHString *trim, BeerHString **out)
+{
+    if (!out || !trim) return BEER_E_INVALIDARG;
+    u32 len, tn;
+    const u16 *t = hstring_text(s, &len), *set = hstring_text(trim, &tn);
+    while (len && hstring_in_set(t[len - 1], set, tn)) --len;
+    return impl_WindowsSubstringWithSpecifiedLength(s, 0, len, out);
+}
+
+static u64 __attribute__((ms_abi))
+impl_WindowsReplaceString(const BeerHString *s, const BeerHString *find, const BeerHString *with, BeerHString **out)
+{
+    if (!out) return BEER_E_INVALIDARG;
+    *out = NULL;
+    u32 len, fn, wn;
+    const u16 *t = hstring_text(s, &len), *f = hstring_text(find, &fn), *w = hstring_text(with, &wn);
+    if (!fn) return BEER_E_INVALIDARG;
+    size_t cap = (size_t)len + 1, used = 0;
+    u16 *res = malloc(cap * 2);
+    if (!res) return BEER_E_OUTOFMEMORY;
+    for (u32 i = 0; i < len;) {
+        if (i + fn <= len && !memcmp(t + i, f, (size_t)fn * 2)) {
+            if (used + wn >= cap) { cap = (used + wn) * 2 + 1; u16 *g = realloc(res, cap * 2); if (!g) { free(res); return BEER_E_OUTOFMEMORY; } res = g; }
+            memcpy(res + used, w, (size_t)wn * 2); used += wn; i += fn;
+        } else {
+            if (used + 1 >= cap) { cap = cap * 2 + 1; u16 *g = realloc(res, cap * 2); if (!g) { free(res); return BEER_E_OUTOFMEMORY; } res = g; }
+            res[used++] = t[i++];
+        }
+    }
+    const u64 hr = used ? hstring_new(res, (u32)used, out) : 0;
+    free(res);
+    return hr;
+}
+
 /* ---- Windows.Gaming.UI.GameBar (IGameBarStatics), first-party. Beer has no Game Bar overlay, so it is
  * never visible and never redirects input; its change events can be registered but never fire, exactly
  * what a never-opened Game Bar reports. The statics object is a process-lifetime singleton. ---- */
@@ -685,6 +852,51 @@ static const void *const g_game_bar_statics_vtable[] = {
     (const void *)game_bar_get_false, (const void *)game_bar_get_false,
 };
 static BeerWinRtObject g_game_bar_statics = { g_game_bar_statics_vtable };
+
+/* ---- Windows.Networking.Connectivity.NetworkInformation (INetworkInformationStatics {5074f851-950d-4165-9c15-
+ * 365619481eea}): GetConnectionProfiles, GetInternetConnectionProfile, GetLanIdentifiers, GetHostNames,
+ * GetProxyConfigurationAsync, GetSortedEndpointPairs, add_/remove_NetworkStatusChanged. The status-changed event
+ * registers and never fires (Beer reports no connectivity changes). The queries are not provided yet: each says
+ * so and returns E_NOTIMPL. ---- */
+static const u8 g_iid_network_information_statics[16] = { 0x51,0xf8,0x74,0x50, 0x0d,0x95, 0x65,0x41, 0x9c,0x15,0x36,0x56,0x19,0x48,0x1e,0xea };
+static u64 __attribute__((ms_abi)) netinfo_query_interface(BeerWinRtObject *self, const u8 *iid, void **out)
+{
+    if (!out) return 0x80004003u;
+    *out = NULL;
+    if (!iid) return 0x80070057u;
+    if (memcmp(iid, g_iid_iunknown, 16) && memcmp(iid, g_iid_iinspectable, 16) &&
+        memcmp(iid, g_iid_iagile, 16) && memcmp(iid, g_iid_network_information_statics, 16))
+        return 0x80004002u;
+    *out = self;
+    return 0;
+}
+static u64 __attribute__((ms_abi)) netinfo_get_runtime_class_name(BeerWinRtObject *self, BeerHString **name)
+{
+    (void)self;
+    static const char text[] = "Windows.Networking.Connectivity.NetworkInformation";
+    u16 wide[sizeof(text)];
+    for (size_t i = 0; i < sizeof(text); i++) wide[i] = (u16)text[i];
+    if (!name) return 0x80004003u;
+    return impl_WindowsCreateString(wide, (u32)(sizeof(text) - 1), name);
+}
+#define NETINFO_UNPROVIDED(n, what) \
+    static u64 __attribute__((ms_abi)) netinfo_##n(BeerWinRtObject *self, void *out) \
+    { (void)self; if (out) *(void **)out = NULL; \
+      fprintf(stderr, "[WINRT] NetworkInformation." what " is not provided (E_NOTIMPL)\n"); return 0x80004001u; }
+NETINFO_UNPROVIDED(profiles, "GetConnectionProfiles")
+NETINFO_UNPROVIDED(internet_profile, "GetInternetConnectionProfile")
+NETINFO_UNPROVIDED(lan_ids, "GetLanIdentifiers")
+NETINFO_UNPROVIDED(host_names, "GetHostNames")
+NETINFO_UNPROVIDED(proxy_config, "GetProxyConfigurationAsync")
+NETINFO_UNPROVIDED(endpoint_pairs, "GetSortedEndpointPairs")
+static const void *const g_netinfo_statics_vtable[] = {
+    (const void *)netinfo_query_interface, (const void *)game_bar_add_ref, (const void *)game_bar_release,
+    (const void *)game_bar_get_iids, (const void *)netinfo_get_runtime_class_name, (const void *)game_bar_get_trust_level,
+    (const void *)netinfo_profiles, (const void *)netinfo_internet_profile, (const void *)netinfo_lan_ids,
+    (const void *)netinfo_host_names, (const void *)netinfo_proxy_config, (const void *)netinfo_endpoint_pairs,
+    (const void *)game_bar_add_event, (const void *)game_bar_remove_event,
+};
+static BeerWinRtObject g_netinfo_statics = { g_netinfo_statics_vtable };
 
 /* ---- Windows.Gaming.Input controller classes (Gamepad, RacingWheel, ArcadeStick, FlightStick, RawGameController),
  * first-party. Every Windows 10+ system has these classes; C++/WinRT throws (uncaught, FH6) when activation fails.
@@ -1111,6 +1323,7 @@ static BeerSpObject g_sp_objects[SP_KINDS] = {
 /* ---- WinRT activation. Beer provides only the runtime classes implemented here; any other class
  * answers REGDB_E_CLASSNOTREG with a NULL factory (the native result for an unregistered class), and
  * is logged so missing classes are visible. ---- */
+static int beer_gdk_record_winrt(const char *name, const u8 *iid, void **out, u64 *hr);
 static u64 __attribute__((ms_abi)) impl_RoGetActivationFactory(const BeerHString *class_id, const u8 *iid, void **factory)
 {
     char name[256];
@@ -1127,6 +1340,12 @@ static u64 __attribute__((ms_abi)) impl_RoGetActivationFactory(const BeerHString
     if (gi_activation_factory(name, iid, factory, &gi_result)) return gi_result;
     if (!strcmp(name, "Windows.Media.SpeechSynthesis.SpeechSynthesizer"))
         return sp_query_interface(&g_sp_objects[SP_FACTORY], iid, factory);
+    if (!strcmp(name, "Windows.Networking.Connectivity.NetworkInformation"))
+        return netinfo_query_interface(&g_netinfo_statics, iid, factory);
+    {   /* diagnostic recorder (platform/win32_gdk_trace.inc) */
+        u64 record_hr;
+        if (beer_gdk_record_winrt(name, iid, factory, &record_hr)) return record_hr;
+    }
     fprintf(stderr, "[WINRT] RoGetActivationFactory(\"%s\") -> REGDB_E_CLASSNOTREG (class not provided) iid=%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x hstring=%p len=%u\n",
             name, iid ? *(const u32 *)iid : 0, iid ? *(const u16 *)(iid + 4) : 0, iid ? *(const u16 *)(iid + 6) : 0,
             iid ? iid[8] : 0, iid ? iid[9] : 0, iid ? iid[10] : 0, iid ? iid[11] : 0, iid ? iid[12] : 0,
@@ -1136,6 +1355,31 @@ static u64 __attribute__((ms_abi)) impl_RoGetActivationFactory(const BeerHString
         fprintf(stderr, "[WINRT]   header: %016llx %016llx %016llx text=%p\n", (unsigned long long)w[0], (unsigned long long)w[1], (unsigned long long)w[2], (const void *)text);
     }
     return 0x80040154u;                         /* REGDB_E_CLASSNOTREG */
+}
+
+/* RoActivateInstance(HSTRING class_id, IInspectable **instance): the class's IActivationFactory::ActivateInstance. */
+static u64 __attribute__((ms_abi)) impl_RoActivateInstance(const BeerHString *class_id, void **instance)
+{
+    static const u8 iid_activation_factory[16] = { 0x35,0,0,0, 0,0, 0,0, 0xC0,0,0,0,0,0,0,0x46 };
+    if (!instance) return 0x80004003u;
+    *instance = NULL;
+    void *factory = NULL;
+    u64 hr = impl_RoGetActivationFactory(class_id, iid_activation_factory, &factory);
+    if (!hr && factory) {
+        typedef u64 (__attribute__((ms_abi)) *ActivateFn)(void *, void **);
+        hr = ((ActivateFn)(*(void *const **)factory)[6])(factory, instance);
+        ((u64 (__attribute__((ms_abi)) *)(void *))(*(void *const **)factory)[2])(factory);
+    }
+    if (hr) {
+        u32 length = 0;
+        const u16 *text = (const u16 *)(uintptr_t)impl_WindowsGetStringRawBuffer(class_id, &length);
+        char name[256];
+        size_t n = 0;
+        for (; n < length && n + 1 < sizeof(name); ++n) name[n] = text[n] < 0x80 ? (char)text[n] : '?';
+        name[n] = 0;
+        fprintf(stderr, "[WINRT] RoActivateInstance(\"%s\") -> 0x%llx\n", name, (unsigned long long)hr);
+    }
+    return hr;
 }
 
 /* ---- ReadConsoleA/W: Beer attaches no console to the process, so every handle is a non-console

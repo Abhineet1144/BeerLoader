@@ -204,6 +204,7 @@ int bd12_cuda_launch(void *command_list, uint64_t shader, uint32_t grid_x, uint3
         bd12_gpuprof_mark(list, 102, h);
     }
     g_cuda.launch(list->command_buffer, &launch);
+    bd12_cmd_invalidate_point(list, 1);   /* the kernel launch replaces the bound compute state */
     if (barriers) full_barrier(list);
     static _Atomic unsigned long launches;
     if (getenv("BEER_CUDA_COUNT") && !(++launches % 20000)) fprintf(stderr, "[NVAPI] cubin launches: %lu\n", launches);

@@ -20,8 +20,8 @@
 #include "library.h"
 #include "vdf.h"
 
-#define WORKERS 8
-#define MAX_SERVERS 16
+#define WORKERS 16
+#define MAX_SERVERS 32
 #define MAX_DEPOTS 64
 #define CHUNK_ATTEMPTS 6
 
@@ -531,6 +531,10 @@ typedef struct {
     int progress;                /* staging/<appid>.done, O_APPEND: one 20-byte SHA-1 per write */
     pthread_mutex_t lock;
     int server_seed;
+    /* per-server download speed (bytes/s, moving average; 0: not measured) and workers on it: slow servers are left
+     * for faster ones instead of only on failures (a slow regional cache held every worker at 300 kbps) */
+    double srv_rate[MAX_SERVERS];
+    int srv_users[MAX_SERVERS];
     int exited;                  /* workers that have finished */
     int failed;
     char error[512];
@@ -593,13 +597,42 @@ static void throttle(Download *d, uint64_t bytes)
     if (wait > 0) usleep((useconds_t)(wait > 2.0 ? 2e6 : wait * 1e6));
 }
 
+/* Records a chunk's speed on `server` and returns the server this worker should use next: the same one unless it runs
+ * at under half the best measured speed, in which case the fastest server with room (or one not measured yet) */
+static int pick_server(Download *d, int server, uint64_t bytes, double seconds, int chunks_done)
+{
+    pthread_mutex_lock(&d->lock);
+    if (seconds > 0.001) {
+        const double rate = (double)bytes / seconds;
+        d->srv_rate[server] = d->srv_rate[server] > 0 ? 0.7 * d->srv_rate[server] + 0.3 * rate : rate;
+    }
+    int next = server;
+    if (chunks_done % 4 == 0) {
+        const int room = WORKERS / 4 > 1 ? WORKERS / 4 : 1;   /* at most a quarter of the workers on one server */
+        double best = 0;
+        int best_i = -1, unmeasured = -1;
+        for (int i = 0; i < d->server_count; i++) {
+            if (i != server && d->srv_users[i] >= room) continue;
+            if (d->srv_rate[i] > best) { best = d->srv_rate[i]; best_i = i; }
+            if (d->srv_rate[i] <= 0 && unmeasured < 0 && i != server) unmeasured = i;
+        }
+        if (best_i >= 0 && best_i != server && d->srv_rate[server] < 0.5 * best) next = best_i;
+        else if (unmeasured >= 0 && d->srv_rate[server] < 0.5 * best) next = unmeasured;
+        if (next != server) { d->srv_users[server]--; d->srv_users[next]++; }
+    }
+    pthread_mutex_unlock(&d->lock);
+    return next;
+}
+
 static void *download_worker(void *arg)
 {
     Download *d = arg;
     HttpConn conn;
     pthread_mutex_lock(&d->lock);
     int server = d->server_seed++ % d->server_count;
+    d->srv_users[server]++;
     pthread_mutex_unlock(&d->lock);
+    int chunks_done = 0;
     http_init(&conn, d->servers[server].host, d->servers[server].https);
     uint8_t *buf = NULL;
     size_t cap = 0;
@@ -621,12 +654,28 @@ static void *download_worker(void *arg)
         for (int attempt = 0; !ok && attempt < CHUNK_ATTEMPTS && !interrupted(d->in, d->job); attempt++) {
             ManifestChunk chunk = { .offset = 0, .size = p->size, .compressed = p->compressed };
             memcpy(chunk.sha, p->sha, 20);
+            const double t0 = now_seconds();
             int status = chunk_download(&conn, d->depots[p->depot_index].id, &chunk, d->keys[p->depot_index],
                                         buf, err, sizeof(err));
-            if (status == 1) { ok = 1; throttle(d, p->compressed); break; }
-            /* Try the next server after a failure. */
-            http_close(&conn);
+            if (status == 1) {
+                ok = 1;
+                const int next = pick_server(d, server, p->compressed, now_seconds() - t0, ++chunks_done);
+                if (next != server) {   /* a faster server: reconnect there for the next chunk */
+                    http_close(&conn);
+                    server = next;
+                    http_init(&conn, d->servers[server].host, d->servers[server].https);
+                }
+                throttle(d, p->compressed);
+                break;
+            }
+            /* Try the next server after a failure (its speed estimate drops). */
+            pthread_mutex_lock(&d->lock);
+            d->srv_rate[server] *= 0.5;
+            d->srv_users[server]--;
             server = (server + 1) % d->server_count;
+            d->srv_users[server]++;
+            pthread_mutex_unlock(&d->lock);
+            http_close(&conn);
             http_init(&conn, d->servers[server].host, d->servers[server].https);
             if (attempt) usleep(250000u << (attempt > 4 ? 4 : attempt));
         }
@@ -950,6 +999,10 @@ static int run_job(Installer *in, Job *job)
                 struct stat st;
                 unchanged = previous && !memcmp(previous->sha, file->sha, 20) && previous->size == file->size &&
                             !stat(final, &st) && (uint64_t)st.st_size == file->size;
+                /* A file already in the install folder (a copy of the game placed there before installing, or an
+                 * interrupted install) is kept when its chunks hash to the manifest's: only what differs downloads. */
+                if (!unchanged && !previous && !stat(final, &st) && S_ISREG(st.st_mode) && (uint64_t)st.st_size == file->size)
+                    unchanged = file_matches(final, file, in, job);
             }
             if (interrupted(in, job)) goto out;
             if (unchanged) continue;

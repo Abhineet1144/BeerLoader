@@ -631,6 +631,7 @@ static void list_reset_state(BD12CmdList *c)
     memset(&c->graphics, 0, sizeof(c->graphics));
     memset(&c->gfx, 0, sizeof(c->gfx));
     c->gfx.dirty = BD12_DIRTY_ALL;
+    c->gfx.depth_bounds[1] = 1.0f;
 
     c->gfx.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     c->gfx.index_type = VK_INDEX_TYPE_UINT16;
@@ -771,14 +772,19 @@ BD12CmdList *com_list_finish(ComObj *obj)
     return l->cur;
 }
 
-#define LIST_CUR(l) bd12_canary_check(__func__); BD12CmdList *c = (l)->open ? (l)->cur : NULL; if (!c) return
-#define LIST_CUR_V(l, v) bd12_canary_check(__func__); BD12CmdList *c = (l)->open ? (l)->cur : NULL; if (!c) return (v)
+/* Every command-list method first records the queued acceleration-structure builds (bd12_as_batch_flush), except
+ * BuildRaytracingAccelerationStructure itself (LIST_CUR_BUILD), so consecutive builds become one Vulkan call. */
+#define LIST_CUR_BUILD(l) bd12_canary_check(__func__); BD12CmdList *c = (l)->open ? (l)->cur : NULL; if (!c) return
+#define LIST_CUR(l) LIST_CUR_BUILD(l); bd12_as_batch_flush(c)
+#define LIST_CUR_V(l, v) bd12_canary_check(__func__); BD12CmdList *c = (l)->open ? (l)->cur : NULL; if (!c) return (v); \
+    bd12_as_batch_flush(c)
 
 /* The commands being recorded by an open ID3D12GraphicsCommandList, for NVAPI's CUDA launches; NULL when closed. */
 BD12CmdList *com_list_open_commands(ComObj *list)
 {
     if (!list || list->kind != COM_LIST) return NULL;
     ComList *l = (ComList *)list;
+    if (l->open && l->cur) bd12_as_batch_flush(l->cur);   /* a CUDA launch is recorded next */
     return l->open ? l->cur : NULL;
 }
 
@@ -1096,6 +1102,14 @@ static void MS cl_copy_resource(ComList *l, ComResource *dst, ComResource *src)
     if (!dst->image || !src->image) return;
     uint32_t subs = src->mips * src->depth_or_layers * src->planes;
     if (src->dimension == 4) subs = src->mips * src->planes;
+    /* Depth-stencil to the same format: both planes of each mip/layer in one copy instead of one full-image copy per
+     * plane (RE8 copies its 3328x1871 depth-stencil buffer twice a frame: four copies become two). Opt-in:
+     * BEER_BD12_DS_COPY_MERGE=1. */
+    static int ds_merge = -1;
+    if (ds_merge < 0) { const char *v = getenv("BEER_BD12_DS_COPY_MERGE"); ds_merge = v && *v && strcmp(v, "0"); }
+    const int merge = ds_merge && src->planes == 2 && dst->planes == 2 && src->image->desc.format == dst->image->desc.format &&
+                      src->image->desc.samples == dst->image->desc.samples;
+    if (merge) subs /= 2;                       /* plane 0's subresources; each copy carries plane 1 with it */
     for (uint32_t s = 0; s < subs; ++s) {
         uint32_t w, h, d, tw, th, td;
         mip_extent(src, s, &w, &h, &d);
@@ -1103,8 +1117,12 @@ static void MS cl_copy_resource(ComList *l, ComResource *dst, ComResource *src)
         if (tw < w) w = tw;
         if (th < h) h = th;
         if (td < d) d = td;
-        bd12_cmd_copy_image(c, dst->image, (BD12ImagePoint){ s, 0, 0, 0 },
-                            src->image, (BD12ImagePoint){ s, 0, 0, 0 }, w, h, d);
+        if (merge)
+            bd12_cmd_copy_image_depth_stencil(c, dst->image, (BD12ImagePoint){ s, 0, 0, 0 },
+                                              src->image, (BD12ImagePoint){ s, 0, 0, 0 }, w, h, d);
+        else
+            bd12_cmd_copy_image(c, dst->image, (BD12ImagePoint){ s, 0, 0, 0 },
+                                src->image, (BD12ImagePoint){ s, 0, 0, 0 }, w, h, d);
     }
 }
 
@@ -1224,6 +1242,16 @@ static void MS cl_set_blend_factor(ComList *l, const float *rgba)
     bd12_cmd_set_blend_constants(c, rgba ? rgba : ones);
 }
 
+/* ID3D12GraphicsCommandList1::OMSetDepthBounds. */
+static void MS cl_set_depth_bounds(ComList *l, float min, float max)
+{
+    if (!bd12_depth_bounds_enabled()) return;
+    LIST_CUR(l);
+    static int logged;
+    if (!logged++) fprintf(stderr, "[BD12] OMSetDepthBounds in use (first: %g..%g)\n", (double)min, (double)max);
+    bd12_cmd_set_depth_bounds(c, min, max);
+}
+
 static void MS cl_set_stencil_ref(ComList *l, uint32_t ref)
 {
     LIST_CUR(l);
@@ -1265,6 +1293,21 @@ static void MS cl_barrier(ComList *l, uint32_t n, const uint8_t *barriers)
 {
     LIST_CUR(l);
     /* One D3D12 ResourceBarrier call: one Vulkan dependency (see bd12_cmd_barrier_batch_begin). */
+    if (bd12_trace_active()) {   /* BEER_BD12_TRACE: what each ResourceBarrier call holds */
+        char line[512];
+        int at = snprintf(line, sizeof(line), "[TRACE] barrier list=%p n=%u:", (void *)c, n);
+        for (uint32_t i = 0; i < n && i < 12 && at < (int)sizeof(line) - 48; ++i) {
+            const uint8_t *b = barriers + (size_t)i * 32;
+            const uint32_t type = rd32(b), flags = rd32(b + 4);
+            ComResource *r = rdptr(b + 8);
+            if (type == 0)
+                at += snprintf(line + at, sizeof(line) - at, " T%s(%s %x->%x)", flags & 1 ? "b" : flags & 2 ? "e" : "",
+                               r && r->buffer ? "buf" : r && r->image ? "img" : "?", rd32(b + 20), rd32(b + 24));
+            else if (type == 1) at += snprintf(line + at, sizeof(line) - at, " ALIAS");
+            else at += snprintf(line + at, sizeof(line) - at, " UAV(%s)", r && r->buffer ? "buf" : r && r->image ? "img" : "all");
+        }
+        fprintf(stderr, "%s\n", line);
+    }
     bd12_cmd_barrier_batch_begin(c);
     for (uint32_t i = 0; i < n; ++i) {
         const uint8_t *b = barriers + (size_t)i * 32;
@@ -1313,6 +1356,9 @@ static void MS cl_barrier(ComList *l, uint32_t n, const uint8_t *barriers)
                 pthread_mutex_unlock(&c->device->view_lock);
             }
         } else if (type == 2) {
+            static int skip_uav = -1;   /* BEER_BD12_BARRIER_TEST=3 (diagnostic): UAV barriers dropped */
+            if (skip_uav < 0) { const char *v = getenv("BEER_BD12_BARRIER_TEST"); skip_uav = v && *v == '3'; }
+            if (skip_uav) continue;
             ComResource *r = rdptr(b + 8);
             if (r && r->buffer) bd12_cmd_uav_barrier_buffer(c, r->buffer);
             else if (r && r->image) bd12_cmd_uav_barrier_image(c, r->image);
@@ -1624,6 +1670,12 @@ static void MS cl_begin_query(ComList *l, ComObj *heap, uint32_t type,
     ComQueryHeap *h = (ComQueryHeap *)heap;
     { static unsigned seen; if (seen++ < 3) fprintf(stderr, "[BD12] BeginQuery type=%u heap-type=%u index=%u\n", type, h ? h->heap_type : 99u, index); }
     if (!h || !h->pool || index >= h->count || type > 1) return;
+    if (h->heap_type == 0 && bd12_query_in_pass_enabled()) {
+        uint8_t *used = h->written + h->count;   /* begun since its last reset */
+        const int fresh = !used[index];
+        used[index] = 1;
+        if (fresh && bd12_cmd_begin_query_in_pass(c, h->pool, index)) return;
+    }
     bd12_cmd_begin_query(c, h->pool, index);
 }
 
@@ -1677,6 +1729,24 @@ static void MS cl_resolve_query(ComList *l, ComObj *heap, uint32_t type,
             bd12_cmd_clear_uav_buffer(c, dst->buffer, offset + (uint64_t)i * 8,
                                       (uint64_t)run * 8, 0);
         i += run;
+    }
+    if (h->heap_type == 0 && bd12_query_in_pass_enabled()) {
+        /* Reset the slots this resolve read, so their next BeginQuery can stay inside a pass. The copy above waits
+         * for the results; the barrier orders the reset after it. */
+        uint8_t *used = h->written + h->count;
+        int barrier = 0;
+        for (uint32_t k = 0; k < count;) {
+            if (!used[start + k]) { ++k; continue; }
+            uint32_t run = 1;
+            while (k + run < count && used[start + k + run]) ++run;
+            if (!barrier) { bd12_cmd_global_barrier(c); barrier = 1; }
+            bd12_cmd_reset_queries(c, h->pool, start + k, run);
+            memset(used + start + k, 0, run);
+            /* A reset slot has no result: a second resolve before its next EndQuery zero-fills it instead of
+             * copying with WAIT_BIT from a query that never becomes available (a GPU hang). */
+            memset(h->written + start + k, 0, run);
+            k += run;
+        }
     }
 }
 
@@ -1776,7 +1846,7 @@ static void MS cl_execute_indirect(ComList *l, ComSignature *sig,
     if (sig->arg_types[0] <= 1 && c->gfx.pipeline)
         bd12_capture_indirect(c, c->gfx.pipeline->shader_hash, sig->arg_types[0],
                               args->buffer, arg_off, cb, count_off, max_count, stride);
-    if (sig->arg_types[0] <= 1)
+    if (sig->arg_types[0] <= 2)
         indirect_log(l, c, sig->arg_types[0], max_count, cb, count_off, args->buffer, arg_off);
     switch (sig->arg_types[0]) {
     case 0:
@@ -1814,7 +1884,8 @@ typedef struct { uint64_t dest; uint32_t type; } RtPostbuild;
 static void MS cl_rt_build(ComList *l, const void *desc, uint32_t post_count,
                            const RtPostbuild *post)
 {
-    LIST_CUR(l);
+    LIST_CUR_BUILD(l);
+    if (post_count) bd12_as_batch_flush(c);   /* postbuild info follows the builds it describes */
     bd12_cmd_build_as(c, desc);
     const uint64_t dest_va = *(const uint64_t *)desc;
     for (uint32_t i = 0; i < post_count; ++i)
@@ -1899,7 +1970,7 @@ void *com_list_vtable_[81] = {
     [51] = cl_noop, [52] = cl_begin_query, [53] = cl_end_query, [54] = cl_resolve_query,
     [55] = cl_noop, [56] = cl_marker, [57] = cl_marker, [58] = cl_end_event,
     [59] = cl_execute_indirect,
-    /* List1 */ [60] = cl_noop, [61] = cl_noop, [62] = cl_noop, [63] = cl_noop,
+    /* List1 */ [60] = cl_noop, [61] = cl_noop, [62] = cl_set_depth_bounds, [63] = cl_noop,
     [64] = cl_resolve_region, [65] = cl_noop,
     /* List2, List3 */ [66] = cl_noop, [67] = cl_noop,
     /* List4 */ [68] = cl_noop, [69] = cl_noop, [70] = cl_noop, [71] = cl_noop,

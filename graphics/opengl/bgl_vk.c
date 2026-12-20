@@ -255,6 +255,18 @@ static void stamp(BglContext *ctx, uint8_t kind)
     BglSlot *slot = &ctx->slots[ctx->ring];
     if (g_bgl_stats_on <= 0 || !slot->queries || slot->query_count >= 2048 || !ctx->cmd) return;
     slot->query_kind[slot->query_count] = kind;
+    if (kind == 1 && slot->pass_count < 512) {   /* a pass begins: remember its target; draws fill in the rest */
+        const BglTarget *t = &ctx->target;
+        slot->query_pass[slot->query_count] = (uint16_t)slot->pass_count;
+        slot->pass_meta[slot->pass_count].width = t->width;
+        slot->pass_meta[slot->pass_count].height = t->height;
+        slot->pass_meta[slot->pass_count].format = t->color_count ? (uint32_t)t->color_format[0] : (uint32_t)t->depth_format;
+        slot->pass_meta[slot->pass_count].program = 0;
+        slot->pass_meta[slot->pass_count].draws = 0;
+        ++slot->pass_count;
+    } else if (kind == 1) {
+        slot->query_pass[slot->query_count] = 0xffff;
+    }
     g_bgl.device->vk.CmdWriteTimestamp2(ctx->cmd->command_buffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, slot->queries,
                                         slot->query_count++);
 }
@@ -270,14 +282,28 @@ static void stamps_collect(BglSlot *slot)
                                              sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
         return;
     uint64_t start = 0, end = 0, pass = 0, open = 0;
+    uint32_t open_meta = 0xffff;
+    const double tick = g_bgl.timestamp_period > 0 ? g_bgl.timestamp_period : 1.0;
     for (uint32_t i = 0; i < n; ++i) {
         switch (slot->query_kind[i]) {
         case 0: start = t[i]; break;
-        case 1: open = t[i]; break;
-        case 2: if (open && t[i] > open) pass += t[i] - open; open = 0; break;
+        case 1: open = t[i]; open_meta = slot->query_pass[i]; break;
+        case 2:
+            if (open && t[i] > open) {
+                pass += t[i] - open;
+                if (open_meta < slot->pass_count) {
+                    const typeof(slot->pass_meta[0]) *m = &slot->pass_meta[open_meta];
+                    bgl_stats_pass_time(m->width, m->height, m->format, m->program, m->draws,
+                                        (uint64_t)((t[i] - open) * tick));
+                }
+            }
+            open = 0;
+            open_meta = 0xffff;
+            break;
         case 3: end = t[i]; break;
         }
     }
+    slot->pass_count = 0;
     if (!start || end <= start) return;
     const double period = g_bgl.timestamp_period > 0 ? g_bgl.timestamp_period : 1.0;
     g_bgl_stats.gpu_lists++;
@@ -333,6 +359,7 @@ BD12CmdList *bgl_cmd(BglContext *ctx)
             g_bgl.device->vk.CreateQueryPool(g_bgl.device->device, &info, NULL, &slot->queries);
         }
         slot->query_count = 0;
+        slot->pass_count = 0;
         if (slot->queries) {
             g_bgl.device->vk.CmdResetQueryPool(ctx->cmd->command_buffer, slot->queries, 0, 2048);
             ctx->ring = index;
@@ -394,6 +421,7 @@ void bgl_context_release_vk(BglContext *ctx)
 /* ---- Barriers and images ---- */
 
 int g_bgl_dbg_nobarrier;   /* measurement only: <BEER_GL_DUMP_DIR>/nobarrier skips full barriers (expect glitches) */
+int g_bgl_barrier_why;     /* stats: 0 other, 1 render pass, 2 transfer, 3 mip level, 4 dispatch, 5 untracked path */
 static uint64_t g_epoch = 1;
 
 static void new_epoch(BglContext *ctx)
@@ -438,6 +466,7 @@ void bgl_wrote(BglContext *ctx, BglRes *res) { bgl_wrote_range(ctx, res, 0, 0); 
 void bgl_sync(BglContext *ctx)
 {
     if (ctx->hazard) bgl_barrier(ctx);
+    else g_bgl_barrier_why = 0;
 }
 
 void bgl_transfer(BglContext *ctx, BglRes *src, BglRes *dst, VkDeviceSize dst_offset, VkDeviceSize dst_size)
@@ -446,6 +475,7 @@ void bgl_transfer(BglContext *ctx, BglRes *src, BglRes *dst, VkDeviceSize dst_of
     bgl_end_rendering(ctx);
     bgl_check(ctx, src);
     bgl_check_range(ctx, dst, dst_offset, dst_size);
+    g_bgl_barrier_why = 2;
     bgl_sync(ctx);
     bgl_wrote_range(ctx, dst, dst_offset, dst_size);
     g_bgl_stats.transfers++;
@@ -453,6 +483,8 @@ void bgl_transfer(BglContext *ctx, BglRes *src, BglRes *dst, VkDeviceSize dst_of
 
 void bgl_barrier(BglContext *ctx)
 {
+    g_bgl_stats.barrier_why[g_bgl_barrier_why < 6 ? g_bgl_barrier_why : 0]++;
+    g_bgl_barrier_why = 0;
     new_epoch(ctx);
     ctx->hazard = 0;
     if (g_bgl_dbg_nobarrier) { ctx->barrier_pending = 0; return; }
@@ -475,6 +507,7 @@ void bgl_transfer_begin(BglContext *ctx)
 {
     if (!bgl_cmd(ctx)) return;
     bgl_end_rendering(ctx);
+    g_bgl_barrier_why = 5;
     if (ctx->barrier_pending) bgl_barrier(ctx);
     ctx->barrier_pending = 1;   /* the transfer's writes */
     ctx->hazard = 1;            /* untracked writes: the next tracked operation barriers */
@@ -598,6 +631,7 @@ int bgl_begin_rendering(BglContext *ctx)
      * this interval. */
     for (uint32_t i = 0; i < target->color_count; ++i) bgl_check(ctx, target->color_res[i]);
     bgl_check(ctx, target->depth_res);
+    g_bgl_barrier_why = 1;
     bgl_sync(ctx);
     for (uint32_t i = 0; i < target->color_count; ++i) bgl_wrote(ctx, target->color_res[i]);
     bgl_wrote(ctx, target->depth_res);
@@ -724,4 +758,13 @@ int bgl_gl_clip_depth(void)
         fprintf(stderr, "[GL] clip depth: %s\n", state ? "GL range (VK_EXT_depth_clip_control)" : "vertex shader rewrite");
     }
     return state;
+}
+
+void bgl_stats_pass_draw(BglContext *ctx, uint32_t program, uint32_t draws)
+{
+    BglSlot *slot = &ctx->slots[ctx->ring];
+    if (g_bgl_stats_on <= 0 || !ctx->rendering || !slot->pass_count) return;
+    typeof(slot->pass_meta[0]) *m = &slot->pass_meta[slot->pass_count - 1];
+    if (!m->program) m->program = program;
+    m->draws += draws;
 }

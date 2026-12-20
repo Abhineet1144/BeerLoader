@@ -1292,6 +1292,46 @@ static void handle_game_request(const char *op, const char *id, const char *line
      * tickets are only minted for apps this account owns. */
     if (!app_owned(appid)) { game_error(event, id, "this account does not own the app"); return; }
 
+    if (!strcmp(op, "app_dlc")) {
+        /* What ISteamApps reports from the app's PICS record: every DLC in extended/listofdlc (owned or not,
+         * with its store name) and the languages common/supported_languages marks as supported. Copy
+         * protection folds these answers into its licence, so they must be the real ones. */
+        VdfNode *root = library_app_info(g.cm, appid);
+        if (!root) { game_error(event, id, "Steam did not return this app's information"); return; }
+        char dlc[16384] = "", languages[1024] = "";
+        size_t dlen = 0, llen = 0;
+        const char *list = vdf_string(root, "appinfo/extended/listofdlc", "");
+        unsigned looked_up = 0;
+        for (const char *p = list; *p;) {
+            char *end;
+            unsigned long dlc_id = strtoul(p, &end, 10);
+            if (end == p) { ++p; continue; }
+            p = end;
+            char name[256] = "";
+            if (looked_up++ < 64) {     /* names for the first 64; a huge DLC list would take minutes */
+                VdfNode *info = library_app_info(g.cm, (uint32_t)dlc_id);
+                snprintf(name, sizeof(name), "%s", info ? vdf_string(info, "appinfo/common/name", "") : "");
+                vdf_free(info);
+            }
+            for (char *c = name; *c; ++c) if (*c == ';') *c = ',';
+            if (dlen + strlen(name) + 16 < sizeof(dlc))
+                dlen += (size_t)snprintf(dlc + dlen, sizeof(dlc) - dlen, "%s%lu:%s", dlen ? ";" : "", dlc_id, name);
+        }
+        VdfNode *langs = vdf_path(root, "appinfo/common/supported_languages");
+        for (VdfNode *l = langs ? langs->child : NULL; l; l = l->next) {
+            if (l->child && strcmp(vdf_string(l, "supported", "true"), "true")) continue;
+            if (llen + strlen(l->key) + 2 < sizeof(languages))
+                llen += (size_t)snprintf(languages + llen, sizeof(languages) - llen, "%s%s", llen ? "," : "", l->key);
+        }
+        vdf_free(root);
+        char dlcj[sizeof(dlc) * 2], langj[sizeof(languages) * 2];
+        json_escape(dlcj, sizeof(dlcj), dlc);
+        json_escape(langj, sizeof(langj), languages);
+        emit("{\"event\":\"app_dlc\",\"id\":\"%s\",\"ok\":true,\"appid\":%u,\"dlc\":\"%s\",\"languages\":\"%s\"}",
+             idj, appid, dlcj, langj);
+        return;
+    }
+
     if (!strcmp(op, "auth_ticket")) { issue_ticket(id, appid, 0, NULL); return; }
     if (!strcmp(op, "web_api_ticket")) {
         char identity[128] = "";
@@ -1675,7 +1715,7 @@ static void handle_request(char *line)
         emit_state(id);
     } else if (!strcmp(op, "library")) {
         emit_library(id);
-    } else if (!strcmp(op, "game_session") || !strcmp(op, "app_ticket") || !strcmp(op, "encrypted_ticket") ||
+    } else if (!strcmp(op, "game_session") || !strcmp(op, "app_dlc") || !strcmp(op, "app_ticket") || !strcmp(op, "encrypted_ticket") ||
                !strcmp(op, "auth_ticket") || !strcmp(op, "web_api_ticket") || !strcmp(op, "cancel_auth_ticket")) {
         handle_game_request(op, id, line);
     } else if (!strcmp(op, "mms_request") || !strcmp(op, "mms_send") || !strcmp(op, "games_played")) {

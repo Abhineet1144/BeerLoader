@@ -3,6 +3,8 @@
 #include <assert.h>
 #include <stdio.h>
 
+static uint32_t borderless_check_style(void) { return BEER_WS_POPUP; }
+
 int main(void)
 {
     const uint32_t overlapped = UINT32_C(0x00cf0000);
@@ -18,6 +20,13 @@ int main(void)
                                               1936, 1118, 1920, 1080));
     assert(!beer_window_request_is_fullscreen(fixed_caption, 100, 100,
                                                1280, 720, 1920, 1080));
+    /* RDR2: monitor-sized client with its frame placed off the top-left corner. */
+    assert(beer_window_request_is_fullscreen(UINT32_C(0x00cb0000), -8, -19,
+                                              2576, 1478, 2560, 1440));
+    assert(!beer_window_request_is_fullscreen(UINT32_C(0x00cb0000), -40, -19,
+                                               2576, 1478, 2560, 1440));
+    assert(!beer_window_request_is_fullscreen(borderless_check_style(), -8, -8,
+                                               1920, 1080, 1920, 1080));
 
     const uint32_t borderless = BEER_WS_POPUP;
     assert(!beer_window_style_is_resizable(borderless));

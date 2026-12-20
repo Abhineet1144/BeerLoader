@@ -18,6 +18,10 @@ const char *beer_steam_session_persona(void);
 /* Whether the account owns appid (the app itself, DLC, or anything else in its library). */
 int beer_steam_session_owns(uint32_t appid);
 
+/* The app's DLC list ("id:name;id:name", every DLC Steam lists, owned or not) and its supported languages
+ * ("english,french,...") from Steam's app info. Returns 1 when the provider answered. */
+int beer_steam_session_app_dlc(uint32_t appid, char *dlc, size_t dlc_cap, char *languages, size_t languages_cap);
+
 /* Steam-signed app ownership ticket. Returns its length, 0 on failure. */
 size_t beer_steam_session_app_ticket(uint32_t appid, uint8_t *out, size_t cap);
 /* Serialized EncryptedAppTicket from Steam for the given user data. Returns its length, 0 on failure. */

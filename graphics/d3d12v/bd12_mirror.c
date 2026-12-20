@@ -35,7 +35,24 @@ typedef struct BD12HeapMirror {
     pthread_mutex_t lock;
     const BD12DescriptorHeap *sampler_heap;   /* sampler heap currently mirrored into binding 5 */
     uint32_t sampler_gen;
+    /* Lazy updates: heap slots written since the set was last brought up to date (one bit each), flushed by
+     * bd12_mirror_prepare before a draw/dispatch that reads the mirror. */
+    uint64_t *dirty;
+    uint32_t dirty_words;
+    int any_dirty;
 } BD12HeapMirror;
+
+/* The mirror is read only by the pipelines that bind it (DXR state objects, per-draw bindless pipelines); with
+ * descriptor buffers everything else reads the heap itself. Updating the set on every descriptor write cost PBZ
+ * ~2.5 ms of RHI-thread time per frame (~5,100 single-slot vkUpdateDescriptorSets under two locks), so writes only
+ * mark their slots and the next bd12_mirror_prepare writes them in runs. Opt-in: BEER_BD12_MIRROR_LAZY=1. */
+uint64_t g_bd12_mirror_prof[3];   /* BEER_BD12_PROF: ns, calls, slots spent keeping the mirror in step with the heap */
+static int mirror_lazy(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("BEER_BD12_MIRROR_LAZY"); on = v && *v && strcmp(v, "0"); }   /* opt-in */
+    return on;
+}
 
 /* Binding 4 mirrors constant buffers; binding 5 holds the bound sampler heap (at most 2048 entries). Binding 6, with
  * ray tracing and update-after-bind acceleration-structure descriptors, holds TLAS SRVs: DXR libraries read a TLAS
@@ -148,6 +165,7 @@ void bd12_mirror_heap_release(BD12DescriptorHeap *heap)
         }
         free(mirror->pins);
     }
+    free(mirror->dirty);
     free(mirror->as_slots);
     free(mirror->as_written);
     heap->device->vk.DestroyDescriptorPool(heap->device->device, mirror->pool, NULL);
@@ -370,7 +388,29 @@ static void write_range(BD12DescriptorHeap *heap, uint32_t first, uint32_t count
 /* A descriptor write or copy reached heap slots [first, first+count) (bd12_heap_written / bd12_heap_copied). */
 void bd12_mirror_write(BD12DescriptorHeap *heap, uint32_t first, uint32_t count)
 {
-    if (heap->mirror) write_range(heap, first, count);
+    BD12HeapMirror *mirror = heap->mirror;
+    if (!mirror) return;
+    if (mirror->dirty) {
+        const uint64_t limit = (uint64_t)mirror->dirty_words * 64;
+        uint64_t i = first, end = (uint64_t)first + count;
+        if (end > limit) end = limit;
+        while (i < end) {
+            const uint64_t word = i >> 6, bit = i & 63;
+            const uint64_t n = end - i < 64 - bit ? end - i : 64 - bit;
+            const uint64_t mask = (n == 64 ? ~0ull : ((1ull << n) - 1)) << bit;
+            __atomic_or_fetch(&mirror->dirty[word], mask, __ATOMIC_RELAXED);
+            i += n;
+        }
+        __atomic_store_n(&mirror->any_dirty, 1, __ATOMIC_RELEASE);
+        return;
+    }
+    const uint64_t t0 = bd12_prof_now();
+    write_range(heap, first, count);
+    if (t0) {
+        __atomic_add_fetch(&g_bd12_mirror_prof[0], bd12_prof_now() - t0, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&g_bd12_mirror_prof[1], 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&g_bd12_mirror_prof[2], count, __ATOMIC_RELAXED);
+    }
 }
 
 static BD12HeapMirror *mirror_ensure(BD12DescriptorHeap *heap)
@@ -409,8 +449,12 @@ static BD12HeapMirror *mirror_ensure(BD12DescriptorHeap *heap)
     /* The first bindless draw usually creates the mirror, after the title has filled much of the heap. Those
      * descriptors are copied in once. Slots routinely keep handles of destroyed resources, which would crash
      * the driver; write_range skips every descriptor whose image or buffer is no longer alive (bd12_live). */
-    heap->mirror = mirror;
     const uint32_t slots = heap->count < BD12_MIRROR_COUNT ? heap->count : BD12_MIRROR_COUNT;
+    if (mirror_lazy()) {
+        mirror->dirty_words = (slots + 63) / 64;
+        mirror->dirty = calloc(mirror->dirty_words ? mirror->dirty_words : 1, sizeof(uint64_t));
+    }
+    heap->mirror = mirror;   /* from here writes mark their slots; anything written before is in the full copy below */
     write_range(heap, 0, slots);
     fprintf(stderr, "[BD12] descriptor heap mirror created (%u slots)\n", slots);
     return mirror;
@@ -437,11 +481,40 @@ void bd12_mirror_enable(BD12DescriptorHeap *heap)
     if (heap && heap->type == 0) mirror_ensure(heap);
 }
 
+/* Writes the slots marked since the last flush, in runs. Slots marked while this runs are picked up by the next. */
+static void mirror_flush(BD12DescriptorHeap *heap)
+{
+    BD12HeapMirror *mirror = heap->mirror;
+    if (!mirror->dirty || !__atomic_exchange_n(&mirror->any_dirty, 0, __ATOMIC_ACQ_REL)) return;
+    const uint64_t t0 = bd12_prof_now();
+    uint64_t slots = 0;
+    uint32_t run_start = 0, run_len = 0;
+    for (uint32_t w = 0; w < mirror->dirty_words; ++w) {
+        if (!__atomic_load_n(&mirror->dirty[w], __ATOMIC_RELAXED)) continue;
+        uint64_t bits = __atomic_exchange_n(&mirror->dirty[w], 0, __ATOMIC_ACQ_REL);
+        while (bits) {
+            const uint32_t slot = w * 64u + (uint32_t)__builtin_ctzll(bits);
+            bits &= bits - 1;
+            if (run_len && slot == run_start + run_len) { ++run_len; continue; }
+            if (run_len) { write_range(heap, run_start, run_len); slots += run_len; }
+            run_start = slot;
+            run_len = 1;
+        }
+    }
+    if (run_len) { write_range(heap, run_start, run_len); slots += run_len; }
+    if (t0) {
+        __atomic_add_fetch(&g_bd12_mirror_prof[0], bd12_prof_now() - t0, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&g_bd12_mirror_prof[1], 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&g_bd12_mirror_prof[2], slots, __ATOMIC_RELAXED);
+    }
+}
+
 int bd12_mirror_prepare(BD12CmdList *list)
 {
     BD12DescriptorHeap *heap = list->heaps[0];
     if (!heap) return 0;
     if (!mirror_ensure(heap)) return 0;
+    mirror_flush(heap);   /* before the pending images below: writing a slot can queue its image */
     pthread_mutex_lock(&g_lock);
     BD12Image **pending = g_pending;
     size_t count = g_pending_count;

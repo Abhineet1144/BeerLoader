@@ -407,9 +407,17 @@ static void *beer_queue_timer_thread(void *arg)
     void *teb = alloc_teb_for_thread();
     syscall(SYS_arch_prctl, ARCH_SET_GS, (u64)teb);
     typedef void __attribute__((ms_abi)) (*TimerFn)(u64, u8);
+    /* Existing u32 millisecond-to-microsecond multiplication may overflow;
+     * intentionally unchanged by the diagnostic-only instrumentation. */
     usleep(timer->due * 1000u);
     while (!atomic_load(&timer->cancelled)) {
+        beer_timer_schedule_trace(&g_last_error, BEER_TIMER_QUEUE_CALLBACK_START,
+                                  (uintptr_t)timer, (uint64_t)timer->due * 10000u,
+                                  timer->period, timer->callback != 0);
         ((TimerFn)timer->callback)(timer->parameter, 1);
+        beer_timer_schedule_trace(&g_last_error, BEER_TIMER_QUEUE_CALLBACK_END,
+                                  (uintptr_t)timer, (uint64_t)timer->due * 10000u,
+                                  timer->period, timer->callback != 0);
         if (!timer->period || (timer->flags & 0x8u /* WT_EXECUTEONLYONCE */)) break;
         usleep(timer->period * 1000u);
     }
@@ -425,6 +433,10 @@ static u64 __attribute__((ms_abi)) impl_CreateTimerQueueTimer(u64 *out, u64 queu
     if (!timer) { g_last_error = 14; return 0; }
     timer->callback = callback; timer->parameter = parameter; timer->due = due; timer->period = period; timer->flags = flags;
     atomic_store(&timer->running, 1);
+    beer_timer_schedule_trace(&g_last_error, BEER_TIMER_QUEUE_CREATE,
+                              (uintptr_t)timer, (uint64_t)due * 10000u, period, callback != 0);
+    beer_timer_schedule_trace(&g_last_error, BEER_TIMER_QUEUE_ARM,
+                              (uintptr_t)timer, (uint64_t)due * 10000u, period, callback != 0);
     pthread_t thread;
     if (pthread_create(&thread, NULL, beer_queue_timer_thread, timer) != 0) { free(timer); g_last_error = 8; return 0; }
     pthread_detach(thread);
@@ -438,6 +450,12 @@ static u64 __attribute__((ms_abi)) impl_DeleteTimerQueueTimer(u64 queue, u64 tim
     BeerQueueTimer *timer = (BeerQueueTimer *)(uintptr_t)timer_handle;
     if (!timer) { g_last_error = 87; return 0; }
     atomic_store(&timer->cancelled, 1);        /* the (leaked) record stays valid for a thread still inside the callback */
+    beer_timer_schedule_trace(&g_last_error, BEER_TIMER_QUEUE_DISARM,
+                              (uintptr_t)timer, (uint64_t)timer->due * 10000u,
+                              timer->period, timer->callback != 0);
+    beer_timer_schedule_trace(&g_last_error, BEER_TIMER_QUEUE_CLOSE,
+                              (uintptr_t)timer, (uint64_t)timer->due * 10000u,
+                              timer->period, timer->callback != 0);
     g_last_error = 0;
     return 1;
 }

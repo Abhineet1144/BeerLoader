@@ -2,6 +2,7 @@
 #include "bd12.h"
 
 
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,6 +55,13 @@ void bd12_format_block(VkFormat f, VkImageAspectFlags aspect,
         case VK_FORMAT_R16_UNORM: case VK_FORMAT_R16_SNORM:
         case VK_FORMAT_R16_UINT: case VK_FORMAT_R16_SINT:
         case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_D16_UNORM:
+        /* DXGI B5G6R5 / B5G5R5A1 / B4G4R4A4. Without these a copy's bufferRowLength came out half the row
+         * (pitch / 4): RDR2's B5G5R5A1 uploads in DX12 mode hung the GPU (NVIDIA Xid 39). */
+        case VK_FORMAT_R5G6B5_UNORM_PACK16: case VK_FORMAT_B5G6R5_UNORM_PACK16:
+        case VK_FORMAT_R5G5B5A1_UNORM_PACK16: case VK_FORMAT_B5G5R5A1_UNORM_PACK16:
+        case VK_FORMAT_A1R5G5B5_UNORM_PACK16:
+        case VK_FORMAT_R4G4B4A4_UNORM_PACK16: case VK_FORMAT_B4G4R4A4_UNORM_PACK16:
+        case VK_FORMAT_A4R4G4B4_UNORM_PACK16: case VK_FORMAT_A4B4G4R4_UNORM_PACK16:
             bytes = 2; break;
         case VK_FORMAT_R16G16B16A16_UNORM: case VK_FORMAT_R16G16B16A16_SNORM:
         case VK_FORMAT_R16G16B16A16_UINT: case VK_FORMAT_R16G16B16A16_SINT:
@@ -132,6 +140,72 @@ static VkImageUsageFlags image_usage_for(const BD12ImageDesc *desc)
     return usage;
 }
 
+/* BEER_BD12_IMAGE_FORMATS=1 (opt-in experiment): image creation closer to vkd3d-proton, so the driver can keep
+ * framebuffer/depth compression. Depth-stencil images get no MUTABLE_FORMAT (their views always use the image's own
+ * format, see bd12_image_view), and colour images keep MUTABLE_FORMAT but name the formats views may use
+ * (VkImageFormatListCreateInfo: the DXGI family of the format). Every Beer image used to be MUTABLE_FORMAT with no
+ * list, which NVIDIA must treat as "any size-compatible format". Views in a format outside the list are logged. */
+static int image_formats_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("BEER_BD12_IMAGE_FORMATS"); on = v && *v && strcmp(v, "0"); }
+    return on;
+}
+#define FAMILY_MAX 6
+static const VkFormat k_families[][FAMILY_MAX] = {
+    { VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8G8B8A8_SNORM, VK_FORMAT_R8G8B8A8_UINT, VK_FORMAT_R8G8B8A8_SINT },
+    { VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB },
+    { VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_A2B10G10R10_UINT_PACK32 },
+    { VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_UNORM, VK_FORMAT_R16G16B16A16_SNORM, VK_FORMAT_R16G16B16A16_UINT, VK_FORMAT_R16G16B16A16_SINT },
+    { VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R32G32B32A32_UINT, VK_FORMAT_R32G32B32A32_SINT },
+    { VK_FORMAT_R32G32B32_SFLOAT, VK_FORMAT_R32G32B32_UINT, VK_FORMAT_R32G32B32_SINT },
+    { VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R32G32_UINT, VK_FORMAT_R32G32_SINT },
+    { VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R16G16_UNORM, VK_FORMAT_R16G16_SNORM, VK_FORMAT_R16G16_UINT, VK_FORMAT_R16G16_SINT },
+    { VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32_UINT, VK_FORMAT_R32_SINT },
+    { VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8G8_SNORM, VK_FORMAT_R8G8_UINT, VK_FORMAT_R8G8_SINT },
+    { VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16_UNORM, VK_FORMAT_R16_SNORM, VK_FORMAT_R16_UINT, VK_FORMAT_R16_SINT },
+    { VK_FORMAT_R8_UNORM, VK_FORMAT_R8_SNORM, VK_FORMAT_R8_UINT, VK_FORMAT_R8_SINT },
+    { VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_FORMAT_BC1_RGBA_SRGB_BLOCK },
+    { VK_FORMAT_BC2_UNORM_BLOCK, VK_FORMAT_BC2_SRGB_BLOCK },
+    { VK_FORMAT_BC3_UNORM_BLOCK, VK_FORMAT_BC3_SRGB_BLOCK },
+    { VK_FORMAT_BC4_UNORM_BLOCK, VK_FORMAT_BC4_SNORM_BLOCK },
+    { VK_FORMAT_BC5_UNORM_BLOCK, VK_FORMAT_BC5_SNORM_BLOCK },
+    { VK_FORMAT_BC6H_UFLOAT_BLOCK, VK_FORMAT_BC6H_SFLOAT_BLOCK },
+    { VK_FORMAT_BC7_UNORM_BLOCK, VK_FORMAT_BC7_SRGB_BLOCK },
+};
+#define FAMILY_COUNT (sizeof(k_families) / sizeof(k_families[0]))
+static VkImageFormatListCreateInfo g_family_lists[FAMILY_COUNT];
+static pthread_once_t g_family_once = PTHREAD_ONCE_INIT;
+static void family_init(void)
+{
+    for (size_t f = 0; f < FAMILY_COUNT; ++f) {
+        uint32_t n = 0;
+        while (n < FAMILY_MAX && k_families[f][n]) ++n;
+        g_family_lists[f] = (VkImageFormatListCreateInfo){ .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+                                                           .viewFormatCount = n, .pViewFormats = k_families[f] };
+    }
+}
+/* The family list of `format`, NULL when it has none (MUTABLE_FORMAT then stays unrestricted). */
+static const VkImageFormatListCreateInfo *family_list(VkFormat format)
+{
+    pthread_once(&g_family_once, family_init);
+    for (size_t f = 0; f < FAMILY_COUNT; ++f)
+        for (uint32_t i = 0; i < FAMILY_MAX && k_families[f][i]; ++i)
+            if (k_families[f][i] == format) return &g_family_lists[f];
+    return NULL;
+}
+static void family_check_view(VkFormat image_format, VkFormat view_format)
+{
+    if (!image_formats_on() || image_format == view_format) return;
+    const VkImageFormatListCreateInfo *list = family_list(image_format);
+    if (!list) return;
+    for (uint32_t i = 0; i < list->viewFormatCount; ++i) if (list->pViewFormats[i] == view_format) return;
+    static int logged;
+    if (logged++ < 32)
+        fprintf(stderr, "[BD12] image view format %d outside the format list of its image (format %d)\n",
+                (int)view_format, (int)image_format);
+}
+
 static VkImageCreateInfo image_create_info(const BD12ImageDesc *desc,
                                            VkImageUsageFlags usage)
 {
@@ -140,7 +214,15 @@ static VkImageCreateInfo image_create_info(const BD12ImageDesc *desc,
      * framebuffer compression; casts of typed formats then have no valid view. */
     static int no_mutable = -1;
     if (no_mutable < 0) no_mutable = getenv("BEER_BD12_NO_MUTABLE") != NULL;
-    const int mutable_format = !(no_mutable && !desc->typeless && format_aspect(desc->format) == VK_IMAGE_ASPECT_COLOR_BIT);
+    int mutable_format = !(no_mutable && !desc->typeless && format_aspect(desc->format) == VK_IMAGE_ASPECT_COLOR_BIT);
+    const VkImageFormatListCreateInfo *list = NULL;
+    if (image_formats_on()) {
+        if (format_aspect(desc->format) != VK_IMAGE_ASPECT_COLOR_BIT) mutable_format = 0;
+        else if (mutable_format && (list = family_list(desc->format)) && list->viewFormatCount < 2) {
+            mutable_format = 0;
+            list = NULL;
+        }
+    }
     VkImageCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .flags = (mutable_format ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0) |
@@ -160,6 +242,7 @@ static VkImageCreateInfo image_create_info(const BD12ImageDesc *desc,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED
     };
+    if (mutable_format && list) info.pNext = list;
     return info;
 }
 
@@ -177,6 +260,18 @@ int bd12_image_requirements(BD12Device *device, const BD12ImageDesc *desc,
     *size = requirements.size;
     *alignment = requirements.alignment;
     return 1;
+}
+
+/* Resource monitor (bd12.h): counted once it exists, removed in bd12_image_destroy. */
+static void mon_add_image(BD12Image *image, VkDeviceSize bytes, int category)
+{
+    image->mon_bytes = bytes;
+    image->mon_cat = (uint8_t)category;
+    __atomic_add_fetch(&g_bd12_mon_bytes[category], bytes, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_bd12_mon_count[category], 1, __ATOMIC_RELAXED);
+    if (image->sparse) return;
+    if (image->owns_heap) __atomic_add_fetch(&g_bd12_mon_owned_bytes, image->heap->size, __ATOMIC_RELAXED);
+    else __atomic_add_fetch(&g_bd12_mon_placed_bytes, bytes, __ATOMIC_RELAXED);
 }
 
 static BD12Image *image_create(BD12Device *device, BD12Heap *heap,
@@ -282,6 +377,9 @@ static BD12Image *image_create(BD12Device *device, BD12Heap *heap,
     BD12_CPROF_ADD(BD12_C_IMG_BIND, ct0);
     image->serial = bd12_live_serial();
     bd12_live_add(image);
+    mon_add_image(image, requirements.size, t_bd12_mon_tag >= 0 ? t_bd12_mon_tag :
+                  desc->allow_depth_stencil ? BD12_MON_DEPTH : desc->allow_render_target ? BD12_MON_RENDER_TARGET :
+                  desc->allow_uav ? BD12_MON_STORAGE_IMAGE : BD12_MON_TEXTURE);
     return image;
 
 fail:
@@ -455,6 +553,7 @@ BD12Image *bd12_image_create_sparse(BD12Device *device, const BD12ImageDesc *des
     image->sparse_tail_lod = standard_mips;
     image->serial = bd12_live_serial();
     bd12_live_add(image);
+    mon_add_image(image, requirements.size, BD12_MON_STREAMED_TEXTURE);
     return image;
 fail:
     if (image->owns_heap) bd12_heap_destroy(image->heap);
@@ -467,6 +566,10 @@ void bd12_image_destroy(BD12Image *image)
 {
     if (!image) return;
     BD12Device *device = image->device;
+    __atomic_sub_fetch(&g_bd12_mon_bytes[image->mon_cat], image->mon_bytes, __ATOMIC_RELAXED);
+    __atomic_sub_fetch(&g_bd12_mon_count[image->mon_cat], 1, __ATOMIC_RELAXED);
+    if (image->owns_heap && !image->sparse) __atomic_sub_fetch(&g_bd12_mon_owned_bytes, image->heap->size, __ATOMIC_RELAXED);
+    else if (!image->sparse) __atomic_sub_fetch(&g_bd12_mon_placed_bytes, image->mon_bytes, __ATOMIC_RELAXED);
     bd12_live_remove(image);
     bd12_mirror_forget_image(image);
     bd12_db_forget_image(image);
@@ -537,6 +640,7 @@ VkImageView bd12_image_view_swizzled(BD12Image *image, VkImageViewType type,
         }
     }
     if (!found) {
+        family_check_view(image->desc.format, format);
         VkImageViewCreateInfo info = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
             .image = image->image,
@@ -775,9 +879,29 @@ void bd12_cmd_copy_image_to_buffer(BD12CmdList *list, BD12Buffer *dst,
         dst->buffer, 1, &region);
 }
 
+static void copy_image_impl(BD12CmdList *list, BD12Image *dst, BD12ImagePoint at,
+                            BD12Image *src, BD12ImagePoint from, uint32_t width,
+                            uint32_t height, uint32_t depth, int both_aspects);
+
 void bd12_cmd_copy_image(BD12CmdList *list, BD12Image *dst, BD12ImagePoint at,
                          BD12Image *src, BD12ImagePoint from, uint32_t width,
                          uint32_t height, uint32_t depth)
+{
+    copy_image_impl(list, dst, at, src, from, width, height, depth, 0);
+}
+
+/* Depth and stencil of one mip/layer in a single vkCmdCopyImage (`at`/`from` name the depth plane's subresource).
+ * A whole-resource copy of a depth-stencil image otherwise costs two full-image copies, one per plane. */
+void bd12_cmd_copy_image_depth_stencil(BD12CmdList *list, BD12Image *dst, BD12ImagePoint at,
+                                       BD12Image *src, BD12ImagePoint from, uint32_t width,
+                                       uint32_t height, uint32_t depth)
+{
+    copy_image_impl(list, dst, at, src, from, width, height, depth, 1);
+}
+
+static void copy_image_impl(BD12CmdList *list, BD12Image *dst, BD12ImagePoint at,
+                            BD12Image *src, BD12ImagePoint from, uint32_t width,
+                            uint32_t height, uint32_t depth, int both_aspects)
 {
     bd12_cmd_end_rendering(list);
     bd12_image_ensure_initialized(list, dst);
@@ -790,6 +914,33 @@ void bd12_cmd_copy_image(BD12CmdList *list, BD12Image *dst, BD12ImagePoint at,
                 at.subresource, at.x, at.y, at.z,
                 src->desc.width, src->desc.height, (int)src->desc.format, src->desc.samples,
                 from.subresource, from.x, from.y, from.z, width, height, depth);
+    {   /* BEER_BD12_COPY_SUMMARY=1 (diagnostic): each distinct image copy is printed when first seen and again at its
+         * 1000th use, so the copies a game repeats every frame stand out. */
+        static int on = -1;
+        if (on < 0) on = getenv("BEER_BD12_COPY_SUMMARY") != NULL;
+        if (on) {
+            static struct { uint64_t key; uint64_t n; } seen[128];
+            static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+            uint64_t key = 1469598103934665603ull;
+            const uint64_t parts[] = { dst->desc.width, dst->desc.height, (uint64_t)dst->desc.format, dst->desc.samples,
+                                       src->desc.width, src->desc.height, (uint64_t)src->desc.format, at.subresource,
+                                       from.subresource, width, height, d, (uint64_t)(uintptr_t)dst, (uint64_t)(uintptr_t)src };
+            for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); ++i) key = (key ^ parts[i]) * 1099511628211ull;
+            pthread_mutex_lock(&lock);
+            uint64_t n = 0;
+            for (int i = 0; i < 128; ++i) {
+                if (seen[i].key == key || !seen[i].n) { seen[i].key = key; n = ++seen[i].n; break; }
+            }
+            pthread_mutex_unlock(&lock);
+            if (n == 1 || n == 1000)
+                fprintf(stderr, "[COPYSUM] use %llu: dst %p %ux%u vk%d mips=%u layers=%u rt/ds/uav=%d%d%d sub=%u <- src %p %ux%u vk%d "
+                        "samples=%u rt/ds/uav=%d%d%d sub=%u size=%ux%ux%u\n", (unsigned long long)n, (void *)dst, dst->desc.width,
+                        dst->desc.height, (int)dst->desc.format, dst->desc.mip_levels, dst->desc.depth_or_layers,
+                        dst->desc.allow_render_target, dst->desc.allow_depth_stencil, dst->desc.allow_uav, at.subresource, (void *)src, src->desc.width, src->desc.height,
+                        (int)src->desc.format, src->desc.samples, src->desc.allow_render_target, src->desc.allow_depth_stencil,
+                        src->desc.allow_uav, from.subresource, width, height, d);
+        }
+    }
     bd12_cmd_record_flight_op(list, BD12_FLIGHT_COPY_IMAGE, 0,
         (uint64_t)width * height * d, width, height, d);
     {   /* Block-compressed boxes come in whole blocks (D3D12 footprints); Vulkan ends a compressed copy at the mip
@@ -818,6 +969,9 @@ void bd12_cmd_copy_image(BD12CmdList *list, BD12Image *dst, BD12ImagePoint at,
         .dstOffset = { at.x, at.y, at.z },
         .extent = { width, height, d }
     };
+    if (both_aspects)
+        region.srcSubresource.aspectMask = region.dstSubresource.aspectMask =
+            VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
     list->device->vk.CmdCopyImage(list->command_buffer, src->image,
                                   VK_IMAGE_LAYOUT_GENERAL,
                                   dst->image,

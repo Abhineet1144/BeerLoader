@@ -41,6 +41,14 @@ enum { PA_STREAM_PLAYBACK = 1, PA_SAMPLE_S16LE = 3 };
 
 /* Game-audio tap for recording/streaming (platform/beer_capture.c). Weak: the audio unit tests link without it. */
 void beer_capture_audio(const void *stream, const int16_t *pcm, size_t frames, unsigned rate, unsigned channels) __attribute__((weak));
+/* Playback speed in permille (1000 = real time). The loader returns the game speed while "Sound follows game speed"
+ * is on (platform/beer_control.c); weak so the audio unit tests link without it. */
+int beer_audio_speed_permille(void) __attribute__((weak));
+static uint32_t audio_speed(void)
+{
+    const int speed = beer_audio_speed_permille ? beer_audio_speed_permille() : 1000;
+    return speed >= 50 && speed <= 10000 ? (uint32_t)speed : 1000u;
+}
 
 typedef struct AudioPacket {
     void *data;
@@ -80,7 +88,49 @@ struct BeerAudioStream {
     pthread_t watchdog;
     int running;
     int failed;
+    /* Speed resampler (audio thread only): read position in 16.16 input frames, where frame 0 is the last frame of
+     * the previous packet, and that frame. */
+    uint64_t resample_phase;
+    int16_t resample_prev[8];
+    int resample_reset;   /* set by reset: start the next packet without the old frame */
 };
+
+/* Linear-interpolation resampler for S16 PCM: consumes input `speed`/1000 times faster than the output plays, so the
+ * guest's play position (counted in input bytes) moves at the game speed. Pitch follows the speed. Returns a malloc'd
+ * buffer and its size, or NULL when nothing was produced. Fixed point: the loader is built without SSE. */
+static void *audio_resample(BeerAudioStream *s, const int16_t *in, size_t in_frames, uint32_t speed, size_t *out_bytes)
+{
+    const unsigned ch = s->channels;
+    *out_bytes = 0;
+    if (!in_frames || ch > 8) return NULL;
+    if (s->resample_reset) {
+        for (unsigned c = 0; c < ch; ++c) s->resample_prev[c] = in[c];
+        s->resample_phase = 0;
+        s->resample_reset = 0;
+    }
+    const uint64_t step = (uint64_t)speed * 65536u / 1000u;
+    const uint64_t end = (uint64_t)in_frames << 16;   /* virtual input = prev frame + in_frames frames */
+    const size_t capacity = (size_t)(end / step) + 2;
+    int16_t *out = malloc(capacity * ch * sizeof(int16_t));
+    if (!out) return NULL;
+    size_t produced = 0;
+    uint64_t phase = s->resample_phase;
+    while (phase < end && produced < capacity) {
+        const size_t i = (size_t)(phase >> 16);
+        const int32_t f = (int32_t)(phase & 0xffff);
+        const int16_t *a = i == 0 ? s->resample_prev : in + (i - 1) * ch;
+        const int16_t *b = in + i * ch;
+        for (unsigned c = 0; c < ch; ++c)
+            out[produced * ch + c] = (int16_t)(a[c] + (((int32_t)b[c] - a[c]) * f >> 16));
+        ++produced;
+        phase += step;
+    }
+    s->resample_phase = phase - end;
+    for (unsigned c = 0; c < ch; ++c) s->resample_prev[c] = in[(in_frames - 1) * ch + c];
+    if (!produced) { free(out); return NULL; }
+    *out_bytes = produced * ch * sizeof(int16_t);
+    return out;
+}
 
 static int pulse_load(void)
 {
@@ -190,20 +240,38 @@ static void *audio_thread_main(void *opaque)
         int write_ok = !s->failed;
         atomic_store(&s->write_started_ms, audio_now_ms());
         const size_t piece = s->piece_bytes ? s->piece_bytes : 4096;
-        for (size_t done = 0; write_ok && done < packet->size; ) {
-            size_t n = packet->size - done < piece ? packet->size - done : piece;
+        const void *output = packet->data;
+        size_t output_size = packet->size;
+        void *resampled = NULL;
+        {
+            const uint32_t speed = audio_speed();
+            const size_t frame_bytes = s->channels * sizeof(int16_t);
+            if (speed != 1000u && frame_bytes && packet->size >= frame_bytes) {
+                resampled = audio_resample(s, packet->data, packet->size / frame_bytes, speed, &output_size);
+                output = resampled;   /* NULL with output_size 0: this packet was entirely skipped over */
+            } else if (frame_bytes && packet->size >= frame_bytes && s->channels <= 8) {
+                /* Real time: keep the resampler's last frame current so switching speed later does not click. */
+                const int16_t *last = (const int16_t *)packet->data + (packet->size / frame_bytes - 1) * s->channels;
+                for (unsigned c = 0; c < s->channels; ++c) s->resample_prev[c] = last[c];
+                s->resample_phase = 0;
+                s->resample_reset = 0;
+            }
+        }
+        for (size_t done = 0; write_ok && done < output_size; ) {
+            size_t n = output_size - done < piece ? output_size - done : piece;
             const uint64_t t_before = audio_now_ms();
-            if (g_pulse.simple_write(s->stream, (const uint8_t *)packet->data + done, n, &error) != 0) write_ok = 0;
+            if (g_pulse.simple_write(s->stream, (const uint8_t *)output + done, n, &error) != 0) write_ok = 0;
             /* Tapped after the write returns: the sound server then holds only its short target buffer, so the
              * recording lines up with what is heard. */
             else if (beer_capture_audio)
-                beer_capture_audio(s, (const int16_t *)((const uint8_t *)packet->data + done), n / (s->channels * sizeof(int16_t)),
+                beer_capture_audio(s, (const int16_t *)((const uint8_t *)output + done), n / (s->channels * sizeof(int16_t)),
                                    s->rate, s->channels);
             if (getenv("BEER_AUDIO_DIAGNOSTICS") && audio_now_ms() - t_before > 100)
                 fprintf(stderr, "[AUDIO] %s slow write: %zu bytes took %llu ms (queued %zu)\n", s->name, n, (unsigned long long)(audio_now_ms() - t_before), s->queued_bytes);
             done += n;
             atomic_store(&s->write_started_ms, audio_now_ms());
         }
+        free(resampled);
         atomic_store(&s->write_started_ms, 0);
         if (!s->failed && write_ok) {
             atomic_fetch_add_explicit(&s->bytes_played, packet->size, memory_order_relaxed);
@@ -250,6 +318,7 @@ BeerAudioStream *beer_audio_stream_open(unsigned rate, unsigned channels, const 
     pthread_mutex_init(&s->mutex, NULL);
     pthread_cond_init(&s->condition, NULL);
     s->running = 1;
+    s->resample_reset = 1;
     s->bytes_per_second = bytes_per_second;
     s->rate = rate;
     s->channels = channels;
@@ -311,6 +380,7 @@ void beer_audio_stream_reset(BeerAudioStream *s)
     AudioPacket *packet = s->head;
     s->head = s->tail = NULL;
     s->queued_bytes = 0;
+    s->resample_reset = 1;
     pthread_cond_broadcast(&s->condition);
     pthread_mutex_unlock(&s->mutex);
     while (packet) {
@@ -336,7 +406,7 @@ uint64_t beer_audio_stream_bytes_heard(BeerAudioStream *s, int *exact)
     int error = 0;
     const uint64_t latency_us = g_pulse.simple_latency(s->stream, &error);
     if (latency_us == (uint64_t)-1) return handed;
-    uint64_t pending = latency_us * s->bytes_per_second / 1000000u;
+    uint64_t pending = latency_us * s->bytes_per_second / 1000000u * audio_speed() / 1000u;
     const uint32_t frame = 4;   /* keep the result frame-aligned for 16-bit stereo and mono pairs */
     pending -= pending % frame;
     if (exact) *exact = 1;

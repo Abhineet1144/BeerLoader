@@ -312,6 +312,43 @@ nvapi_DISP_GetDisplayIdByDisplayName(const char *display_name, u32 *display_id)
     return NVAPI_OK;
 }
 
+/* RDR2 asks which display is the GDI primary and which GPU drives it (and calls the first every frame in the menus);
+ * both were missing, which left it with no GPU for its display. One display, on the one GPU. */
+static int __attribute__((ms_abi)) nvapi_DISP_GetGDIPrimaryDisplayId(u32 *display_id)
+{
+    if (!g_nvapi_initialized) return NVAPI_API_NOT_INITIALIZED;
+    if (!display_id) return NVAPI_INVALID_ARGUMENT;
+    *display_id = 1;
+    return NVAPI_OK;
+}
+
+static int __attribute__((ms_abi)) nvapi_GetPhysicalGPUsFromDisplay(u64 display, u64 *handles, u32 *count)
+{
+    if (!g_nvapi_initialized) return NVAPI_API_NOT_INITIALIZED;
+    if (!handles || !count) return NVAPI_INVALID_ARGUMENT;
+    if (display != 0x4E564431u) return NVAPI_INVALID_HANDLE;
+    handles[0] = NVAPI_GPU_HANDLE;
+    *count = 1;
+    return NVAPI_OK;
+}
+
+static int __attribute__((ms_abi)) nvapi_GPU_GetBusType(u64 handle, u32 *type)
+{
+    if (handle != NVAPI_GPU_HANDLE) return NVAPI_INVALID_HANDLE;
+    if (!type) return NVAPI_INVALID_ARGUMENT;
+    *type = 3;                               /* NVAPI_GPU_BUS_TYPE_PCI_EXPRESS */
+    return NVAPI_OK;
+}
+
+static int __attribute__((ms_abi)) nvapi_GPU_GetBoardInfo(u64 handle, u32 *info)
+{
+    if (handle != NVAPI_GPU_HANDLE) return NVAPI_INVALID_HANDLE;
+    if (!info) return NVAPI_INVALID_ARGUMENT;
+    if (info[0] != (20u | (1u << 16))) return NVAPI_INCOMPATIBLE_STRUCT_VERSION;   /* NV_BOARD_INFO_VER1 */
+    memset(info + 1, 0, 16);                 /* BoardNum: no serial */
+    return NVAPI_OK;
+}
+
 /* A single physical adapter also forms one logical GPU.  Streamline uses this
  * documented relationship to associate NVAPI capabilities with its DXGI
  * adapter; returning NO_IMPLEMENTATION discards otherwise valid GPU data. */
@@ -737,6 +774,10 @@ static void *__attribute__((ms_abi)) impl_nvapi_QueryInterface(u32 id)
         { 0x842B066Eu, nvapi_GPU_GetLogicalGpuInfo },
         { 0x027E98AEu, nvapi_D3D12_CreateCommittedResource },
         { 0xD8265D24u, nvapi_GPU_GetArchInfo },
+        { 0x1E9D8A31u, nvapi_DISP_GetGDIPrimaryDisplayId },
+        { 0x34EF9506u, nvapi_GetPhysicalGPUsFromDisplay },
+        { 0x1BB18724u, nvapi_GPU_GetBusType },
+        { 0x22D54523u, nvapi_GPU_GetBoardInfo },
         /* D3D12 CUDA interop, only with the NVX Vulkan extensions (NGX checks for these before using DLSS). */
         { 0x2A2C79E8u, nvapi_D3D12_CreateCubinComputeShader },
         { 0x1DC7261Fu, nvapi_D3D12_CreateCubinComputeShaderWithName },

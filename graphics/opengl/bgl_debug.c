@@ -483,13 +483,15 @@ static void stats_frame(void)
     fprintf(stderr, "[GLSTATS] %.1f fps (%.2f ms, worst %.1f) | GL thread CPU %.2f ms/frame, draw calls %.2f ms | "
                     "per frame: draws %.0f dispatches %.0f desc-sets %.0f render-passes %.0f barriers %.0f transfers %.0f "
                     "submits %.1f (fence %.1f) upload %.0f KiB | pipelines created %llu (%.1f ms) | GPU waits %.1f/frame "
-                    "%.2f ms, ring waits %.1f/frame %.2f ms | VRAM: %llu buffers promoted (%.1f MiB), %llu moved back | GPU per frame: busy %.2f ms, in render passes %.2f ms\n",
+                    "%.2f ms, ring waits %.1f/frame %.2f ms | VRAM: %llu buffers promoted (%.1f MiB), %llu moved back | GPU per frame: busy %.2f ms, in render passes %.2f ms | barriers: pass %.1f transfer %.1f mip %.1f dispatch %.1f untracked %.1f other %.1f\n",
             f / seconds, seconds * 1000.0 / f, worst_ms, (cpu_ns - cpu_start) / 1e6 / f, s->draw_ns / 1e6 / f,
             s->draws / f, s->dispatches / f, s->descriptor_sets / f, s->render_passes / f, s->barriers / f, s->transfers / f,
             s->submits / f, s->fence_submits / f, s->upload_bytes / 1024.0 / f, (unsigned long long)s->pipelines_created,
             s->pipeline_ns / 1e6, s->waits / f, s->wait_ns / 1e6 / f, s->ring_waits / f, s->ring_wait_ns / 1e6 / f,
             (unsigned long long)s->vram_promotions, s->vram_bytes / 1048576.0, (unsigned long long)s->vram_demotions,
-            s->gpu_span_ns / 1e6 / f, s->gpu_pass_ns / 1e6 / f);
+            s->gpu_span_ns / 1e6 / f, s->gpu_pass_ns / 1e6 / f, s->barrier_why[1] / f, s->barrier_why[2] / f,
+            s->barrier_why[3] / f, s->barrier_why[4] / f, s->barrier_why[5] / f, s->barrier_why[0] / f);
+    bgl_stats_pass_report(f);
     start = now;
     cpu_start = cpu_ns;
     frames = 0;
@@ -500,4 +502,42 @@ static void stats_frame(void)
     g_bgl_stats.vram_promotions = promotions;
     g_bgl_stats.vram_bytes = bytes;
     g_bgl_stats.vram_demotions = demotions;
+}
+
+/* Per-pass GPU time, keyed by target size/format, first program and draw count (BEER_GL_STATS). */
+static struct { uint32_t width, height, format, program, draws; uint64_t ns, count; } g_pass_table[256];
+static uint32_t g_pass_entries;
+
+void bgl_stats_pass_time(uint32_t width, uint32_t height, uint32_t format, uint32_t program, uint32_t draws, uint64_t ns)
+{
+    uint32_t i = 0;
+    for (; i < g_pass_entries; ++i)
+        if (g_pass_table[i].width == width && g_pass_table[i].height == height && g_pass_table[i].format == format &&
+            g_pass_table[i].program == program)
+            break;
+    if (i == g_pass_entries) {
+        if (g_pass_entries == 256) return;
+        memset(&g_pass_table[i], 0, sizeof(g_pass_table[i]));
+        g_pass_table[i].width = width; g_pass_table[i].height = height; g_pass_table[i].format = format;
+        g_pass_table[i].program = program;
+        ++g_pass_entries;
+    }
+    g_pass_table[i].ns += ns;
+    g_pass_table[i].draws += draws;
+    g_pass_table[i].count++;
+}
+
+void bgl_stats_pass_report(double frames)
+{
+    if (!g_pass_entries || frames <= 0) return;
+    for (int shown = 0; shown < 12; ++shown) {   /* the most expensive passes */
+        uint32_t best = 0;
+        for (uint32_t i = 1; i < g_pass_entries; ++i) if (g_pass_table[i].ns > g_pass_table[best].ns) best = i;
+        if (!g_pass_table[best].ns) break;
+        fprintf(stderr, "[GLPASS] %6.3f ms/frame  %4.1f passes  %5.0f draws  target %ux%u fmt %u  program %u\n",
+                g_pass_table[best].ns / 1e6 / frames, g_pass_table[best].count / frames, g_pass_table[best].draws / frames,
+                g_pass_table[best].width, g_pass_table[best].height, g_pass_table[best].format, g_pass_table[best].program);
+        g_pass_table[best].ns = 0;
+    }
+    g_pass_entries = 0;
 }

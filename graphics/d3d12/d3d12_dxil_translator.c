@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include "dxil_spirv_c.h"
+#include "bsc/bsc.h"
 
 /* dxil-spirv calls abort() on some internal failures (the CFG structurizer: "Fatal, detected infinite loop"), which
  * ended the whole game. Around a conversion the translating thread arms t_abort_jump; the chained SIGABRT handler
@@ -23,11 +24,22 @@ static __thread sigjmp_buf *t_abort_jump;
 static struct sigaction g_previous_abort;
 static BeerD3D12DxilCaps g_caps;
 
+/* BEER_DXIL_MIN16_NATIVE=1 (opt-in while it is tested): min-precision types (min16float, min16int) become real 16-bit
+ * types, as vkd3d-proton translates them on devices with native 16-bit arithmetic; otherwise they are widened to 32
+ * bits. Halves register use of such code (RE8's heavy compute passes are mostly min16float). */
+static int min16_native(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("BEER_DXIL_MIN16_NATIVE"); on = v && *v == '1' && g_caps.native_16bit; }
+    return on;
+}
+
 void beer_d3d12_dxil_set_caps(const BeerD3D12DxilCaps *caps)
 {
     if (caps) g_caps = *caps;
-    fprintf(stderr, "[DXIL] caps: scalar block layout %d, raw access chains %d, vendor 0x%04x\n",
-            g_caps.scalar_block_layout, g_caps.raw_access_chains, g_caps.vendor_id);
+    fprintf(stderr, "[DXIL] caps: scalar block layout %d, raw access chains %d, vendor 0x%04x, native 16-bit %d%s\n",
+            g_caps.scalar_block_layout, g_caps.raw_access_chains, g_caps.vendor_id, g_caps.native_16bit,
+            min16_native() ? " (min precision as 16-bit: BEER_DXIL_MIN16_NATIVE)" : "");
 }
 
 uint64_t beer_d3d12_dxil_caps_key(void)
@@ -35,7 +47,9 @@ uint64_t beer_d3d12_dxil_caps_key(void)
     /* The structurizer choice changes the SPIR-V too: part of the translation-cache key. */
     static int legacy = -1;
     if (legacy < 0) { const char *v = getenv("BEER_DXIL_LEGACY_STRUCTURIZER"); legacy = v && *v && strcmp(v, "0"); }
-    return ((uint64_t)g_caps.vendor_id << 32) | ((uint64_t)!!legacy << 3) | ((uint64_t)!!g_caps.barycentrics << 2) |
+    static int uav_wg = -1;   /* BEER_DXIL_UAV_SCOPE=workgroup (dxil_converter.cpp): different SPIR-V */
+    if (uav_wg < 0) { const char *v = getenv("BEER_DXIL_UAV_SCOPE"); uav_wg = v && !strcmp(v, "workgroup"); }
+    return ((uint64_t)g_caps.vendor_id << 32) | ((uint64_t)min16_native() << 5) | ((uint64_t)uav_wg << 4) | ((uint64_t)!!legacy << 3) | ((uint64_t)!!g_caps.barycentrics << 2) |
            ((uint64_t)!!g_caps.raw_access_chains << 1) | (uint64_t)!!g_caps.scalar_block_layout;
 }
 
@@ -64,6 +78,10 @@ static void add_device_options(dxil_spv_converter converter,
                 { DXIL_SPV_OPTION_CONSERVATIVE_SSBO_VECTORIZATION }, DXIL_SPV_TRUE };
             add(converter, &conservative.base);
         }
+    }
+    if (min16_native()) {
+        const dxil_spv_option_min_precision_native_16bit m16 = { { DXIL_SPV_OPTION_MIN_PRECISION_NATIVE_16BIT }, DXIL_SPV_TRUE };
+        add(converter, &m16.base);
     }
     if (g_caps.barycentrics) {
         const dxil_spv_option_barycentric_khr bary = { { DXIL_SPV_OPTION_BARYCENTRIC_KHR }, DXIL_SPV_TRUE };
@@ -567,6 +585,14 @@ static dxil_spv_bool rs_resource(Collect *c, const dxil_spv_d3d_binding *d, int 
          * structure at exactly that address (bd12_raytracing.c), so the shader converts the pushed address
          * (OpConvertUToAccelerationStructureKHR). A TLAS in a descriptor table still takes the per-draw path. */
         const BeerD3D12RootRange *range;
+        /* ResourceDescriptorHeap[i] TLAS (SM 6.6; all of PBZ's Lumen hardware ray tracing compute shaders): the
+         * mutable heap holds its AS descriptor, read like any other heap access. Without this the shader left the
+         * root-signature path for per-draw descriptors and the heap mirror. accel_in_heap 2 = opt-in
+         * BEER_BD12_RS_HEAP_TLAS=1 (bd12_rootpush.c). */
+        if (is_heap_access(d) && !uav && c->rl->heap_model == BEER_HEAP_MODEL_MUTABLE && c->rl->accel_in_heap >= 2) {
+            rs_heap(c, out, 0, c->rl->zero_word, 0, DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_IDENTITY);
+            return DXIL_SPV_TRUE;
+        }
         const BeerD3D12RootParam *p = rs_find(c, BEER_D3D12_SHADER_DESCRIPTOR_SRV, d, &range);
         if (p && p->type == BEER_ROOT_TABLE && !uav && c->rl->heap_model == BEER_HEAP_MODEL_MUTABLE &&
             c->rl->accel_in_heap) {   /* a TLAS SRV in a table: the mutable heap holds its AS descriptor */
@@ -683,6 +709,16 @@ static dxil_spv_bool sampler_cb(void *user, const dxil_spv_d3d_binding *d,
         const BeerD3D12RootRange *range;
         const BeerD3D12RootParam *p = rs_find(c, BEER_D3D12_SHADER_DESCRIPTOR_SAMPLER, d, &range);
         if (!p || p->type != BEER_ROOT_TABLE) { c->failed = 1; return DXIL_SPV_FALSE; }
+        {   /* its table is a set of its own, placed at the table's start: a fixed binding (no computed index) */
+            const int ordinal = d->range_size == 1 ? beer_root_sampler_table_ordinal(c->rl, (uint32_t)(p - c->rl->params)) : -1;
+            const uint32_t slot = range->offset + (d->register_index - range->base_register);
+            if (ordinal >= 0 && slot < BEER_SAMPLER_TABLE_SLOTS) {
+                memset(out, 0, sizeof(*out));
+                out->set = c->rl->sampler_table_set + (uint32_t)ordinal;
+                out->binding = slot;
+                return DXIL_SPV_TRUE;
+            }
+        }
         rs_heap(c, out, HEAP_CLASS_SAMPLER, p->push_index, range->offset + (d->register_index - range->base_register),
                 DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_IDENTITY);
         return DXIL_SPV_TRUE;
@@ -769,6 +805,10 @@ static dxil_spv_bool cbv_cb(void *user, const dxil_spv_d3d_binding *d,
         if (p->type == BEER_ROOT_CONSTANTS) {
             out->push_constant = DXIL_SPV_TRUE;
             out->vulkan.push_constant.offset_in_words = p->push_index;
+        } else if (p->type == BEER_ROOT_CBV && c->rl->cbv_push_set) {
+            out->vulkan.uniform_binding.set = c->rl->cbv_push_set;
+            out->vulkan.uniform_binding.binding = p->push_index;
+            out->vulkan.uniform_binding.descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_UBO;
         } else if (p->type == BEER_ROOT_CBV) {
             out->vulkan.uniform_binding.root_constant_index = p->push_index;
             out->vulkan.uniform_binding.descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_BUFFER_DEVICE_ADDRESS;
@@ -1079,11 +1119,150 @@ done:
 
 #define RT_PUSH_WORDS 16u
 
+/* ---- BSC (BEER_SHADER_TRANSLATOR=beer) for DXR libraries ----
+ * BSC asks for each resource's binding; the answer comes from the same Collect callbacks dxil-spirv's remappers use, so
+ * a pipeline whose libraries went through different translators still agrees on one layout. Raw / structured buffers
+ * are storage buffers (the heap mirror's binding 7; set-0 ones marked ssbo), as in dxil-spirv's second attempt. */
+static int bsc_lib_resolve(void *user, const BscLibQuery *q, BscLibBind *out)
+{
+    Collect *c = user;
+    dxil_spv_d3d_binding d;
+    memset(&d, 0, sizeof(d));
+    d.kind = (dxil_spv_resource_kind)q->kind;
+    d.register_space = q->space;
+    d.register_index = q->reg;
+    d.range_size = q->range;
+    d.alignment = q->kind == DXIL_SPV_RESOURCE_KIND_RAW_BUFFER ? 16 : 0;
+    dxil_spv_vulkan_binding vb;
+    memset(&vb, 0, sizeof(vb));
+    dxil_spv_bool ok = DXIL_SPV_FALSE;
+    switch (q->cls) {
+    case 0: { dxil_spv_srv_vulkan_binding o; ok = srv_cb(c, &d, &o); vb = o.buffer_binding; break; }
+    case 1: {
+        dxil_spv_uav_d3d_binding u;
+        memset(&u, 0, sizeof(u));
+        u.d3d_binding = d;
+        dxil_spv_uav_vulkan_binding o;
+        ok = uav_cb(c, &u, &o);
+        vb = o.buffer_binding;
+        break;
+    }
+    case 2: {
+        dxil_spv_cbv_vulkan_binding o;
+        ok = cbv_cb(c, &d, &o);
+        if (ok && o.push_constant) return 0;
+        vb = o.vulkan.uniform_binding;
+        break;
+    }
+    case 3: ok = sampler_cb(c, &d, &vb); break;
+    default: return 0;
+    }
+    if (!ok || c->failed || vb.descriptor_type == DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_BUFFER_DEVICE_ADDRESS) return 0;
+    memset(out, 0, sizeof(*out));
+    out->set = vb.set;
+    out->binding = vb.binding;
+    out->ssbo = vb.descriptor_type == DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_SSBO;
+    if (vb.bindless.use_heap) {
+        out->mode = BSC_LB_HEAP;
+        out->push_word = q->local_table ? UINT32_MAX : vb.root_constant_index;
+        out->offset = vb.bindless.heap_root_offset;
+        return 1;
+    }
+    out->mode = BSC_LB_SET;
+    out->count = 1;
+    for (uint32_t i = 0; i < c->shader->descriptor_count; ++i)
+        if (!c->shader->descriptors[i].bindless && c->shader->descriptors[i].binding == vb.binding)
+            out->count = c->shader->descriptors[i].count ? c->shader->descriptors[i].count : 1;
+    return 1;
+}
+
+static uint32_t rt_stage_of_kind(uint32_t kind)   /* DXIL shader kind -> dxil_spv_shader_stage */
+{
+    switch (kind) {
+    case 7: return DXIL_SPV_STAGE_RAY_GENERATION;
+    case 8: return DXIL_SPV_STAGE_INTERSECTION;
+    case 9: return DXIL_SPV_STAGE_ANY_HIT;
+    case 10: return DXIL_SPV_STAGE_CLOSEST_HIT;
+    case 11: return DXIL_SPV_STAGE_MISS;
+    case 12: return DXIL_SPV_STAGE_CALLABLE;
+    default: return DXIL_SPV_STAGE_UNKNOWN;
+    }
+}
+
+/* BEER_BSC_LIB=0 keeps DXR libraries on dxil-spirv while BSC translates everything else */
+static int bsc_lib_enabled(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("BEER_BSC_LIB"); on = !(v && !strcmp(v, "0")); }
+    return on;
+}
+
+int beer_d3d12_bsc_translate_library(const uint8_t *container, size_t size, BeerD3D12TranslatedShader *shared,
+                                     BeerD3D12RtShader *out, uint32_t max, uint32_t *count,
+                                     BeerD3D12LocalSigLookup local_sig, void *local_user, char *error, size_t error_size)
+{
+    *count = 0;
+    if (error_size) error[0] = 0;
+    static __thread char tnames[256][128];   /* (thread-local: libraries are translated on several threads) */
+    uint32_t kinds[256];
+    const uint32_t n = bsc_library_exports(container, size, tnames, kinds, 256);
+    if (!n || n > 256) { snprintf(error, error_size, n ? "%u entry points" : "not a DXIL library", n); return 0; }
+    Collect collect = { shared, 0, 0, 0, 0, RT_PUSH_WORDS, 1, 1, NULL, NULL, 0, 0 };
+    collect.heap_ssbo = mirror_has_ssbo();
+    if (!collect.heap_ssbo) { snprintf(error, error_size, "heap mirror without storage buffers"); return 0; }
+    for (uint32_t i = 0; i < shared->descriptor_count; ++i)
+        if (!shared->descriptors[i].bindless) ++collect.next;
+        else ++collect.bindless;
+    const uint32_t start_descriptors = shared->descriptor_count;
+    int ok = 1;
+    for (uint32_t i = 0; i < n && *count < max; ++i) {
+        collect.local = local_sig ? local_sig(local_user, tnames[i], &collect.local_count) : NULL;
+        if (!collect.local) collect.local_count = 0;
+        collect.local_heap = 0;
+        const BscLibContext ctx = { bsc_lib_resolve, &collect, RT_PUSH_WORDS, collect.local, collect.local_count, 7 };
+        uint8_t *spirv = NULL;
+        size_t spirv_size = 0;
+        char why[256];
+        if (!bsc_translate_library_entry(container, size, tnames[i], &ctx, &spirv, &spirv_size, why, sizeof(why)) ||
+            collect.failed) {
+            free(spirv);
+            snprintf(error, error_size, "%s: %s", tnames[i], collect.failed ? "descriptor assignment failed" : why);
+            ok = 0;
+            break;
+        }
+        BeerD3D12RtShader *shader = &out[*count];
+        memset(shader, 0, sizeof(*shader));
+        snprintf(shader->name, sizeof(shader->name), "%s", tnames[i]);
+        shader->stage = rt_stage_of_kind(kinds[i]);
+        shader->spirv = spirv;
+        shader->spirv_size = spirv_size;
+        shader->uses_heap = collect.local_heap;
+        ++*count;
+    }
+    if (!ok) {
+        for (uint32_t i = 0; i < *count; ++i) free(out[i].spirv);
+        *count = 0;
+        shared->descriptor_count = start_descriptors;   /* dxil-spirv assigns again from here */
+    }
+    return ok;
+}
+
 int beer_d3d12_dxil_translate_library(const uint8_t *container, size_t size, BeerD3D12TranslatedShader *shared,
                                       BeerD3D12RtShader *out, uint32_t max, uint32_t *count,
                                       BeerD3D12LocalSigLookup local_sig, void *local_user)
 {
     *count = 0;
+    if (bsc_mode() != BSC_MODE_OFF && bsc_lib_enabled()) {
+        char why[320];
+        const int done = beer_d3d12_bsc_translate_library(container, size, shared, out, max, count, local_sig, local_user,
+                                                          why, sizeof(why));
+        bsc_note_result(done, why);
+        if (done) {
+            for (uint32_t i = 0; i < *count; ++i) bsc_log_translated(0, out[i].spirv_size);
+            return 1;
+        }
+        if (bsc_mode() == BSC_MODE_STRICT) return 0;
+    }
     /* The lock covers loading dxil-spirv only, as for draws and dispatches: conversion state is per thread
      * (allocator context, log callback) and per pipeline (`shared`, whose pipeline lock the caller holds). Holding it for
      * the whole translation serialized UE5's parallel ray tracing PSO creation, and PBZ's boot probe measured each
@@ -1102,6 +1281,10 @@ int beer_d3d12_dxil_translate_library(const uint8_t *container, size_t size, Bee
         g.parsed_blob_get_num_entry_points(blob, &entries) != DXIL_SPV_SUCCESS) {
         fprintf(stderr, "[DXIL] failed to parse DXIL library\n");
         goto done;
+    }
+    if (getenv("BEER_DXIL_RT_SSBO")) {   /* diagnostic: raw/structured buffers as storage buffers from the start */
+        collect.ssbo = 1;
+        collect.heap_ssbo = mirror_has_ssbo();
     }
     /* Continue numbering where earlier libraries of the same pipeline stopped. */
     for (uint32_t i = 0; i < shared->descriptor_count; ++i)

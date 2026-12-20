@@ -37,7 +37,7 @@ int content_servers(Cm *cm, CdnServer *out, int capacity)
 {
     PbBuf request = {0}, response;
     pb_u64(&request, 1, cm_cell_id(cm));
-    pb_u64(&request, 2, 20);
+    pb_u64(&request, 2, 32);              /* more servers to choose from (install.c measures their speed) */
     int eresult;
     cm_call(cm, "ContentServerDirectory.GetServersForSteamPipe#1", &request, 1, CALL_TIMEOUT_MS, &response, &eresult);
     pb_free(&request);

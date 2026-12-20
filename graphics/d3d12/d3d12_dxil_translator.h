@@ -18,6 +18,7 @@ typedef struct BeerD3D12DxilCaps {
     uint32_t vendor_id;         /* PCI vendor: NVIDIA (0x10de) needs conservative SSBO vectorization, AMD (0x1002)
                                  * bounds-checks SSBO access per component */
     int barycentrics;           /* VK_KHR_fragment_shader_barycentric: SV_Barycentrics as BaryCoordKHR */
+    int native_16bit;           /* shaderFloat16 + shaderInt16 + 16-bit storage: min precision may run as real 16-bit */
 } BeerD3D12DxilCaps;
 void beer_d3d12_dxil_set_caps(const BeerD3D12DxilCaps *caps);
 /* Key of the current caps (0 when unset). */
@@ -60,5 +61,11 @@ typedef const BeerD3D12LocalParam *(*BeerD3D12LocalSigLookup)(void *user, const 
 int beer_d3d12_dxil_translate_library(const uint8_t *container, size_t size, BeerD3D12TranslatedShader *shared,
                                       BeerD3D12RtShader *out, uint32_t max, uint32_t *count,
                                       BeerD3D12LocalSigLookup local_sig, void *local_user);
+
+/* The same with BSC only (no dxil-spirv fallback): 0 with the reason in `error` when an entry point is not supported.
+ * beer_d3d12_dxil_translate_library tries it first under BEER_SHADER_TRANSLATOR=beer / beer-strict. */
+int beer_d3d12_bsc_translate_library(const uint8_t *container, size_t size, BeerD3D12TranslatedShader *shared,
+                                     BeerD3D12RtShader *out, uint32_t max, uint32_t *count,
+                                     BeerD3D12LocalSigLookup local_sig, void *local_user, char *error, size_t error_size);
 
 #endif

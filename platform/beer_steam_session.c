@@ -11,6 +11,7 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #define MAX_OWNED 8192
@@ -35,6 +36,69 @@ static struct {
     char *invites[16];           /* lobby_invite lines, oldest first */
     unsigned invite_count;
 } g = { PTHREAD_MUTEX_INITIALIZER, -1, 0, 0, 0, "", NULL, 0, 1, NULL, 0, { NULL }, 0, { NULL }, 0, { NULL }, 0 };
+
+static pthread_once_t session_trace_once = PTHREAD_ONCE_INIT;
+static int session_trace_enabled;
+
+static void session_trace_init(void)
+{
+    const char *value = getenv("BEER_STEAM_SESSION_TRACE");
+    session_trace_enabled = value && !strcmp(value, "1");
+}
+
+struct session_trace {
+    struct timespec start;
+    int enabled, timed;
+};
+
+static struct session_trace session_trace_begin(void)
+{
+    int saved_errno = errno;
+    struct session_trace trace = {0};
+    pthread_once(&session_trace_once, session_trace_init);
+    trace.enabled = session_trace_enabled;
+    if (trace.enabled) trace.timed = !clock_gettime(CLOCK_MONOTONIC, &trace.start);
+    errno = saved_errno;
+    return trace;
+}
+
+/* Return literals only: never print caller-controlled operation/field/reply text. */
+static const char *session_trace_op(const char *op)
+{
+    static const char *const allowed[] = {
+        "game_session", "games_played", "auth_ticket", "web_api_ticket",
+        "cancel_auth_ticket", "app_ticket", "app_dlc", "mms_request", "mms_send",
+        "networking_config", "networking_certificate", "p2p_send", "invite_lobby"
+    };
+    if (op) {
+        if (!strcmp(op, "encrypted_ticket")) return "encrypted_app_ticket";
+        for (size_t i = 0; i < sizeof(allowed) / sizeof(*allowed); i++)
+            if (!strcmp(op, allowed[i])) return allowed[i];
+    }
+    return "other";
+}
+
+/* Caller holds g.lock. replied is transport matching only, NOT authenticated success.
+ * active is the pre-existing local cache, before any caller processes this reply.
+ * A failed monotonic clock sample is represented by elapsed_us=0. */
+static void session_trace_end(struct session_trace trace, const char *op, int replied)
+{
+    int saved_errno = errno;
+    if (trace.enabled) {
+        struct timespec end;
+        unsigned long long elapsed_us = 0;
+        if (trace.timed && !clock_gettime(CLOCK_MONOTONIC, &end)) {
+            time_t seconds = end.tv_sec - trace.start.tv_sec;
+            long nanos = end.tv_nsec - trace.start.tv_nsec;
+            if (nanos < 0) { seconds--; nanos += 1000000000L; }
+            if (seconds >= 0)
+                elapsed_us = (unsigned long long)seconds * 1000000ULL + (unsigned long long)nanos / 1000ULL;
+        }
+        fprintf(stderr, "[STEAM-SESSION-TRACE] op=%s elapsed_us=%llu replied=%d active=%d\n",
+                session_trace_op(op), elapsed_us, !!replied, !!g.active);
+    }
+    errno = saved_errno;
+}
 
 /* Keeps a broadcast line the game must see later (matchmaking events); others are dropped. Takes the line. */
 static void keep_event_line(char *line)
@@ -132,7 +196,11 @@ static int json_value(const char *json, const char *key, char *out, size_t cap)
  * download progress, are skipped). Caller holds the lock and frees the line. */
 static char *request(const char *op, const char *fields)
 {
-    if (g.fd < 0 && (g.fd = connect_provider()) < 0) return NULL;
+    struct session_trace trace = session_trace_begin();
+    if (g.fd < 0 && (g.fd = connect_provider()) < 0) {
+        session_trace_end(trace, op, 0);
+        return NULL;
+    }
     char id[32];
     /* Provider replies are broadcast: different game processes must not reuse game1/game2. */
     snprintf(id, sizeof(id), "game%ld-%u", (long)getpid(), g.next_id++);
@@ -145,7 +213,10 @@ static char *request(const char *op, const char *fields)
     snprintf(want, sizeof(want), "\"id\":\"%s\"", id);
     for (;;) {
         char *reply = take_lines(want);
-        if (reply) return reply;
+        if (reply) {
+            session_trace_end(trace, op, 1);
+            return reply;
+        }
         char chunk[16384];
         ssize_t got = recv(g.fd, chunk, sizeof(chunk), 0);
         if (got < 0 && errno == EINTR) continue;
@@ -166,6 +237,7 @@ lost:
     free(g.pending);
     g.pending = NULL;
     g.pending_len = 0;
+    session_trace_end(trace, op, 0);
     return NULL;
 }
 
@@ -335,6 +407,22 @@ void beer_steam_session_cancel_auth_ticket(uint32_t appid, uint32_t handle)
     char *reply = g.active ? request("cancel_auth_ticket", fields) : NULL;
     pthread_mutex_unlock(&g.lock);
     free(reply);
+}
+
+int beer_steam_session_app_dlc(uint32_t appid, char *dlc, size_t dlc_cap, char *languages, size_t languages_cap)
+{
+    char fields[64];
+    snprintf(fields, sizeof(fields), "\"appid\":\"%u\"", appid);
+    pthread_mutex_lock(&g.lock);
+    char *reply = g.active ? request("app_dlc", fields) : NULL;
+    pthread_mutex_unlock(&g.lock);
+    int ok = reply_ok(reply, NULL, 0);
+    if (ok) {
+        if (!json_value(reply, "dlc", dlc, dlc_cap)) dlc[0] = 0;
+        if (!json_value(reply, "languages", languages, languages_cap)) languages[0] = 0;
+    }
+    free(reply);
+    return ok;
 }
 
 size_t beer_steam_session_app_ticket(uint32_t appid, uint8_t *out, size_t cap)

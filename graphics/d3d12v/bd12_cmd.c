@@ -46,6 +46,20 @@ static VkPipelineStageFlags2 bd12_rt_stages(void)
     return cached ? VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR : 0;
 }
 
+/* Every stage this device can run except DRAW_INDIRECT: what ALL_COMMANDS means to a barrier that leaves the
+ * indirect-argument read to bd12_cmd_indirect_sync (bd12_device.c). */
+VkPipelineStageFlags2 bd12_all_stages_no_indirect(void)
+{
+    VkPipelineStageFlags2 s = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+                              BD12_ALL_SHADER_STAGES | bd12_mesh_stages() | bd12_rt_stages() |
+                              VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                              VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+    if (beer_vulkan_ray_tracing_enabled()) s |= VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+    const BeerVulkanModern *m = beer_vulkan_modern();
+    if (m && m->vrs_tier >= 2) s |= VK_PIPELINE_STAGE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
+    return s;
+}
+
 void bd12_state_sync(uint32_t state, int is_source,
                      VkPipelineStageFlags2 *stage, VkAccessFlags2 *access)
 {
@@ -352,6 +366,7 @@ int bd12_cmd_list_begin(BD12CmdList *list)
     memset(list->resolve_cache_next, 0, sizeof(list->resolve_cache_next));
     bd12_cmd_invalidate_bindings(list);
     list->barrier_batching = 0;
+    list->pass_query_count = 0;
     list->batch_image_count = 0;
     memset(&list->batch_memory, 0, sizeof(list->batch_memory));
     memset(&list->gfx, 0, sizeof(list->gfx));
@@ -360,6 +375,7 @@ int bd12_cmd_list_begin(BD12CmdList *list)
     memset(list->op_flight, 0, sizeof(list->op_flight));
     list->op_count = 0;
     list->gfx.dirty = BD12_DIRTY_ALL;
+    list->gfx.depth_bounds[1] = 1.0f;
     list->gfx.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     list->gfx.index_type = VK_INDEX_TYPE_UINT16;
     list->recording = 1;
@@ -368,9 +384,13 @@ int bd12_cmd_list_begin(BD12CmdList *list)
 
 int bd12_cmd_list_end(BD12CmdList *list)
 {
+    bd12_as_batch_flush(list);
     bd12_cmd_end_rendering(list);
     bd12_srv_dump_list_end(list);   /* BEER_BD12_SRV_DUMP */
     bd12_gpuprof_list_end(list);
+    if (list->mon_draws) __atomic_add_fetch(&g_bd12_mon_draws, list->mon_draws, __ATOMIC_RELAXED);
+    if (list->mon_dispatches) __atomic_add_fetch(&g_bd12_mon_dispatches, list->mon_dispatches, __ATOMIC_RELAXED);
+    list->mon_draws = list->mon_dispatches = 0;
     list->recording = 0;
     return list->device->vk.EndCommandBuffer(list->command_buffer) == VK_SUCCESS;
 }
@@ -414,7 +434,7 @@ void bd12_cmd_barrier_flush(BD12CmdList *list)
 {
     const int memory = list->batch_memory.srcStageMask != 0;
     if (!memory && !list->batch_image_count) return;
-    bd12_cmd_end_rendering(list);
+    bd12_cmd_end_rendering_only(list);
     VkDependencyInfo dependency = {
         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
         .memoryBarrierCount = memory ? 1u : 0u,
@@ -433,9 +453,26 @@ void bd12_cmd_barrier_batch_begin(BD12CmdList *list)
     list->barrier_batching = 1;
 }
 
+/* BEER_BD12_BARRIER_DEFER=1 (opt-in): a ResourceBarrier call's batch is not recorded when the call returns but kept
+ * pending, so consecutive calls merge into one vkCmdPipelineBarrier2. It is recorded before the next command that
+ * does GPU work (bd12_cmd_end_rendering, begin_draw_rendering, global barriers, list end). On NVIDIA every barrier
+ * call costs ~1 us of GPU time whatever it holds (barrierbench); RDR2's D3D12 renderer makes ~2,450 calls per frame
+ * for ~2,560 image barriers, its Vulkan renderer 316 calls for the same work. A second transition of an image already
+ * in the batch still starts a new one (bd12_cmd_add_image_barrier), which keeps D3D12's in-order semantics. */
+static int barrier_defer_enabled(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("BEER_BD12_BARRIER_DEFER");
+        on = v && *v && strcmp(v, "0");
+        if (on) fprintf(stderr, "[BD12] barriers deferred to the next GPU command (consecutive ResourceBarrier calls merge)\n");
+    }
+    return on;
+}
+
 void bd12_cmd_barrier_batch_end(BD12CmdList *list)
 {
-    bd12_cmd_barrier_flush(list);
+    if (!barrier_defer_enabled()) bd12_cmd_barrier_flush(list);
     list->barrier_batching = 0;
 }
 
@@ -590,14 +627,8 @@ BD12ComputePipeline *bd12_compute_pipeline_build(
         push_bytes = bindless_words * 4;
     }
     pipeline->set_layout = set_layout;
-    VkShaderModuleCreateInfo module_info = {
-        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-        .codeSize = spirv_bytes,
-        .pCode = spirv
-    };
     VkShaderModule module;
-    const VkResult module_result = device->vk.CreateShaderModule(
-        device->device, &module_info, NULL, &module);
+    const VkResult module_result = bd12_create_shader_module(device, spirv, spirv_bytes, &module);
     if (module_result != VK_SUCCESS)
         goto fail;
     VkPushConstantRange range = {
@@ -619,7 +650,7 @@ BD12ComputePipeline *bd12_compute_pipeline_build(
          * every tile preserves D3D12 SV_GroupID. Vulkan requires this flag on
          * any pipeline used by that command; omitting it is invalid and caused
          * undefined NVIDIA execution at the first nonzero-base tile. */
-        .flags = VK_PIPELINE_CREATE_DISPATCH_BASE_BIT,
+        .flags = VK_PIPELINE_CREATE_DISPATCH_BASE_BIT | bd12_pipe_stats_flags(g_bd12_stats_hash),
         .stage = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
             .stage = VK_SHADER_STAGE_COMPUTE_BIT,
@@ -628,10 +659,15 @@ BD12ComputePipeline *bd12_compute_pipeline_build(
         },
         .layout = pipeline->layout
     };
+    const uint64_t spv_hash_start = bd12_spv_hash_now_ns();
     VkResult result = device->vk.CreateComputePipelines(
         device->device, bd12_pipeline_cache_acquire(device), 1, &info, NULL, &pipeline->pipeline);
     bd12_pipeline_cache_release();
-    if (result == VK_SUCCESS) bd12_pipeline_cache_note_new(device);
+    bd12_spv_hash_pipeline("cs", spv_hash_start);
+    if (result == VK_SUCCESS) {
+        bd12_pipeline_cache_note_new(device);
+        bd12_pipe_stats_log(device, pipeline->pipeline, g_bd12_stats_hash, "cs");
+    }
     device->vk.DestroyShaderModule(device->device, module, NULL);
     if (result != VK_SUCCESS) goto fail;
     return pipeline;
@@ -641,6 +677,87 @@ fail_module:
 fail:
     free(pipeline);
     return NULL;
+}
+
+/* Pipeline statistics (BEER_BD12_PIPE_STATS, see bd12.h) ------------------------------------------------------ */
+
+__thread uint64_t g_bd12_stats_hash;
+
+static int pipe_stats_wanted(uint64_t hash)
+{
+    static uint64_t list[64];
+    static int n = -2;   /* -2 unread, -1 all, >= 0 entries */
+    if (n == -2) {
+        const char *v = getenv("BEER_BD12_PIPE_STATS");
+        n = 0;
+        if (v && !strcmp(v, "all")) n = -1;
+        while (n >= 0 && v && *v && n < 64) {
+            char *end;
+            const uint64_t h = strtoull(v, &end, 16);
+            if (end == v) break;
+            list[n++] = h;
+            v = *end == ',' ? end + 1 : end;
+        }
+    }
+    if (!hash || !n) return 0;
+    if (n < 0) return 1;
+    /* Low 56 bits, as BEER_BD12_GPU_PROF prints them (its tags keep the kind in the top byte). */
+    for (int i = 0; i < n; ++i)
+        if (((list[i] ^ hash) & 0x00ffffffffffffffull) == 0) return 1;
+    return 0;
+}
+
+VkPipelineCreateFlags bd12_pipe_stats_flags(uint64_t hash)
+{
+    const BeerVulkanModern *m = beer_vulkan_modern();
+    return m && m->pipeline_exec_stats && pipe_stats_wanted(hash) ? VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR : 0;
+}
+
+void bd12_pipe_stats_log(BD12Device *device, VkPipeline pipeline, uint64_t hash, const char *kind)
+{
+    if (!pipeline || !bd12_pipe_stats_flags(hash)) return;
+    static PFN_vkGetPipelineExecutablePropertiesKHR get_props;
+    static PFN_vkGetPipelineExecutableStatisticsKHR get_stats;
+    if (!get_props) {
+        PFN_vkGetDeviceProcAddr gdpa = beer_vulkan_get_device_proc_addr();
+        get_props = (PFN_vkGetPipelineExecutablePropertiesKHR)gdpa(device->device, "vkGetPipelineExecutablePropertiesKHR");
+        get_stats = (PFN_vkGetPipelineExecutableStatisticsKHR)gdpa(device->device, "vkGetPipelineExecutableStatisticsKHR");
+        if (!get_props || !get_stats) return;
+    }
+    const VkPipelineInfoKHR info = { .sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR, .pipeline = pipeline };
+    VkPipelineExecutablePropertiesKHR props[8];
+    uint32_t count = 8;
+    for (uint32_t i = 0; i < 8; ++i) props[i] = (VkPipelineExecutablePropertiesKHR){
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR };
+    if (get_props(device->device, &info, &count, props) < 0) return;
+    const char *scope = getenv("BEER_DXIL_UAV_SCOPE");
+    for (uint32_t e = 0; e < count; ++e) {
+        VkPipelineExecutableStatisticKHR stats[32];
+        uint32_t n = 32;
+        for (uint32_t i = 0; i < 32; ++i) stats[i] = (VkPipelineExecutableStatisticKHR){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR };
+        const VkPipelineExecutableInfoKHR exe = { .sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR,
+                                                  .pipeline = pipeline, .executableIndex = e };
+        if (get_stats(device->device, &exe, &n, stats) < 0) continue;
+        char line[2048];
+        int at = snprintf(line, sizeof(line), "[PIPESTATS] %s %016llx uav-scope=%s exe%u \"%s\" subgroup=%u:", kind,
+                          (unsigned long long)hash, scope && *scope ? scope : "device", e, props[e].name,
+                          props[e].subgroupSize);
+        for (uint32_t i = 0; i < n && at < (int)sizeof(line) - 64; ++i) {
+            const VkPipelineExecutableStatisticKHR *st = &stats[i];
+            switch (st->format) {
+            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR:
+                at += snprintf(line + at, sizeof(line) - at, " %s=%u", st->name, st->value.b32); break;
+            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR:
+                at += snprintf(line + at, sizeof(line) - at, " %s=%lld", st->name, (long long)st->value.i64); break;
+            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR:
+                at += snprintf(line + at, sizeof(line) - at, " %s=%llu", st->name, (unsigned long long)st->value.u64); break;
+            default:
+                at += snprintf(line + at, sizeof(line) - at, " %s=%.3f", st->name, st->value.f64); break;
+            }
+        }
+        fprintf(stderr, "%s\n", line);
+    }
 }
 
 /* A root-signature compute pipeline on the device's descriptor-buffer layout (bd12_heapdb.c). */
@@ -655,20 +772,32 @@ BD12ComputePipeline *bd12_compute_pipeline_build_db(BD12Device *device, const ui
     pipeline->layout = bd12_db_pipeline_layout(db_layout);
     pipeline->root_push_bytes = root_push_bytes;
     pipeline->root_layout_hash = root_layout_hash;
-    VkShaderModuleCreateInfo module_info = {
-        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-        .codeSize = spirv_bytes,
-        .pCode = spirv
-    };
-    VkShaderModule module;
-    if (device->vk.CreateShaderModule(device->device, &module_info, NULL, &module) != VK_SUCCESS) {
+    extern uint32_t *bd12_spv_loopcount(BD12Device *, uint64_t, const uint32_t *, size_t, size_t *);   /* bd12_ckpt.c */
+    size_t patched_bytes = 0;
+    uint32_t *patched = bd12_spv_loopcount(device, g_bd12_stats_hash, spirv, spirv_bytes, &patched_bytes);
+    VkShaderModule module = VK_NULL_HANDLE;
+    VkResult module_result;
+    if (!patched) {   /* the usual case: only the bindless index clamp (bd12_translate.c) */
+        module_result = bd12_create_shader_module(device, spirv, spirv_bytes, &module);
+    } else {          /* BEER_SPV_LOOPCOUNT diagnostic */
+        VkShaderModuleCreateInfo module_info = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                                                 .codeSize = patched_bytes, .pCode = patched };
+        module_result = device->vk.CreateShaderModule(device->device, &module_info, NULL, &module);
+        if (module_result != VK_SUCCESS) {
+            fprintf(stderr, "[SPVLC] patched module rejected (%d); using the original\n", (int)module_result);
+            module_result = bd12_create_shader_module(device, spirv, spirv_bytes, &module);
+        }
+        free(patched);
+    }
+    if (module_result != VK_SUCCESS) {
         free(pipeline);
         return NULL;
     }
     VkComputePipelineCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
         /* DISPATCH_BASE: see bd12_compute_pipeline_build. */
-        .flags = VK_PIPELINE_CREATE_DISPATCH_BASE_BIT | VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT,
+        .flags = VK_PIPELINE_CREATE_DISPATCH_BASE_BIT | VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT |
+                 bd12_pipe_stats_flags(g_bd12_stats_hash),
         .stage = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
             .stage = VK_SHADER_STAGE_COMPUTE_BIT,
@@ -677,10 +806,15 @@ BD12ComputePipeline *bd12_compute_pipeline_build_db(BD12Device *device, const ui
         },
         .layout = pipeline->layout
     };
+    const uint64_t spv_hash_start = bd12_spv_hash_now_ns();
     VkResult result = device->vk.CreateComputePipelines(
         device->device, bd12_pipeline_cache_acquire(device), 1, &info, NULL, &pipeline->pipeline);
     bd12_pipeline_cache_release();
-    if (result == VK_SUCCESS) bd12_pipeline_cache_note_new(device);
+    bd12_spv_hash_pipeline("cs", spv_hash_start);
+    if (result == VK_SUCCESS) {
+        bd12_pipeline_cache_note_new(device);
+        bd12_pipe_stats_log(device, pipeline->pipeline, g_bd12_stats_hash, "cs");
+    }
     device->vk.DestroyShaderModule(device->device, module, NULL);
     if (result != VK_SUCCESS) {
         free(pipeline);
@@ -709,6 +843,7 @@ void bd12_cmd_dispatch(BD12CmdList *list, BD12ComputePipeline *pipeline,
                        const void *push, uint32_t x, uint32_t y, uint32_t z)
 {
     BD12Device *device = list->device;
+    bd12_cmd_end_rendering(list);         /* and barriers kept pending (BEER_BD12_BARRIER_DEFER) */
     bd12_cmd_invalidate_point(list, 1);   /* an internal pipeline replaces the title's compute bindings */
     bd12_cmd_push_disturbed(list);        /* and its push constants replace every bind point's */
     device->vk.CmdBindPipeline(list->command_buffer,

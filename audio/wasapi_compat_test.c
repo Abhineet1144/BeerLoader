@@ -131,8 +131,8 @@ int main(void)
     struct timespec qpc_wait = {0, 20000000};
     nanosleep(&qpc_wait, NULL);
     if (((ClockPositionFn)v[4])(clock, &position, &qpc) != S_OK ||
-        qpc <= first_qpc || qpc - first_qpc < UINT64_C(5000000) ||
-        qpc - first_qpc > UINT64_C(200000000)) return 19;
+        qpc <= first_qpc || qpc - first_qpc < UINT64_C(50000) ||   /* 100 ns units */
+        qpc - first_qpc > UINT64_C(2000000)) return 19;
     ((ReleaseFn)(*(void ***)clock)[2])(clock);
     ((ReleaseFn)(*(void ***)render)[2])(render);
     ((ReleaseFn)(*(void ***)client)[2])(client);
