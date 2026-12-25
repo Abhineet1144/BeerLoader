@@ -288,6 +288,14 @@ static uint64_t BGL_MS bgl_wglCreateContextAttribsARB(uint64_t hdc, uint64_t sha
 static int make_current(uint64_t hdc, BglContext *ctx)
 {
     BglContext *old = t_current;
+    BglSurface *surface = NULL;
+    /* Refuse before releasing the old context: a failed call leaves it current (it was marked free first, and
+     * another thread could then take a context this thread still recorded into). */
+    if (ctx) {
+        if (ctx->current && !pthread_equal(ctx->thread, pthread_self())) { set_last_error(170); return 0; }   /* ERROR_BUSY */
+        surface = surface_for_window(window_from_dc(hdc), 0);
+        if (!surface || !surface->pixel_format) { set_last_error(2000); return 0; }
+    }
     if (old && old != ctx) {
         bgl_flush(old, 0);
         old->current = 0;
@@ -297,11 +305,14 @@ static int make_current(uint64_t hdc, BglContext *ctx)
         t_current_dc = 0;
         return 1;
     }
-    if (ctx->current && !pthread_equal(ctx->thread, pthread_self())) { set_last_error(170); return 0; }   /* ERROR_BUSY */
-    BglSurface *surface = surface_for_window(window_from_dc(hdc), 0);
-    if (!surface || !surface->pixel_format) { set_last_error(2000); return 0; }
-    if (!surface_sync_size(surface)) { set_last_error(8); return 0; }
-    if (ctx->draw != surface) bgl_flush(ctx, 0);
+    /* Before the size check: a resize destroys the window's images at once, and this context's open list may still
+     * draw to them (GLFW makes the same context current again after a resize). */
+    bgl_flush(ctx, 0);
+    if (!surface_sync_size(surface)) {
+        if (old != ctx) { t_current = NULL; t_current_dc = 0; }
+        set_last_error(8);
+        return 0;
+    }
     ctx->draw = ctx->read = surface;
     ctx->hdc = hdc;
     ctx->thread = pthread_self();

@@ -237,7 +237,17 @@ static u64 __attribute__((ms_abi)) stub_DefMDIChildProcW(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_GetDoubleClickTime(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_IsMenu(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_ShowWindowAsync(void){ return 0; }
-static u64 __attribute__((ms_abi)) stub_GetWindowPlacement(void){ return 0; }
+/* WINDOWPLACEMENT { UINT length (44), flags, showCmd; POINT min, max; RECT normal }: Beer's windows are always SW_SHOWNORMAL. */
+static u64 __attribute__((ms_abi)) stub_GetWindowPlacement(u64 hwnd, u32 *placement)
+{
+    WIN_RECT rect;
+    if (!placement) { g_last_error = 87; return 0; }
+    if (!impl_GetWindowRect(hwnd, &rect)) return 0;
+    placement[0] = 44; placement[1] = 0; placement[2] = 1;
+    memset(placement + 3, 0xff, 16);
+    memcpy(placement + 7, &rect, 16);
+    return 1;
+}
 static u64 __attribute__((ms_abi)) stub_SetWindowPlacement(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_BeginDeferWindowPos(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_DeferWindowPos(void){ return 0; }
@@ -266,7 +276,6 @@ static u64 __attribute__((ms_abi)) stub_GetMenuItemCount(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_RemoveMenu(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_DeleteMenu(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_GetMenuItemRect(void){ return 0; }
-static u64 __attribute__((ms_abi)) stub_WindowFromDC(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_ScrollWindowEx(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_ShowScrollBar(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_EnableScrollBar(void){ return 0; }
@@ -488,8 +497,13 @@ static u64 __attribute__((ms_abi)) stub_SHGetSettings(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_DwmIsCompositionEnabled(u32 *enabled){ if (enabled) *enabled = 0; return 0; }
 static u64 __attribute__((ms_abi)) stub_SHCreateStreamOnFileW(u64 file, u32 mode, u64 *stream)
 { (void)file; (void)mode; if (stream) *stream = 0; return 0x80004005u; }
-static u64 __attribute__((ms_abi)) stub_CLSIDFromProgID(void){ return 0; }
-static u64 __attribute__((ms_abi)) stub_GetErrorInfo(void){ return 0; }
+/* No ProgID is registered: CO_E_CLASSSTRING with a null CLSID (S_OK with the output untouched made callers
+ * CoCreateInstance a random CLSID from their stack). */
+static u64 __attribute__((ms_abi)) stub_CLSIDFromProgID(const u16 *progid, void *clsid)
+    { (void)progid; if (clsid) memset(clsid, 0, 16); return 0x800401F3u; }
+/* No error object is ever set: S_FALSE with a null pointer (S_OK left the caller's pointer uninitialised). */
+static u64 __attribute__((ms_abi)) stub_GetErrorInfo(u32 reserved, void **info)
+    { (void)reserved; if (info) *info = NULL; return 1; }
 static u64 __attribute__((ms_abi)) stub_LdrGetProcedureAddress(void){ return 0xC0000139u; }
 static u64 __attribute__((ms_abi)) stub_ZwProtectVirtualMemory(void){ return 0xC0000022u; }
 /* RtlFormatCurrentUserKeyPath(PUNICODE_STRING out): "\\Registry\\User\\<SID>" in a heap buffer the
@@ -727,7 +741,6 @@ static u64 __attribute__((ms_abi)) stub_ImageList_DragEnter(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_ImageList_DragLeave(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_ImageList_DragMove(void){ return 0; }
 static u64 __attribute__((ms_abi)) stub_ImageList_DragShowNolock(void){ return 0; }
-static u64 __attribute__((ms_abi)) stub__TrackMouseEvent(void){ return 0; }
 
 /* Many entry points below report a fixed result and ignore some parameters by design. */
 #pragma GCC diagnostic push
@@ -755,9 +768,22 @@ static u64 __attribute__((ms_abi)) beer_SetClassLongPtrW(u64 window, s32 index, 
 /* Beer shows the host pointer for every cursor handle, as LoadCursorW does. */
 static u64 __attribute__((ms_abi)) beer_LoadCursorFromFileW(const u16 *path)
     { if (!path) { g_last_error = 2; return 0; } return impl_LoadCursorW(0, 32512 /* IDC_ARROW */); }
-/* WM_MOUSELEAVE/HOVER tracking is accepted; Beer's input path does not generate those messages. */
+/* TRACKMOUSEEVENT { cbSize, dwFlags; HWND hwndTrack; DWORD dwHoverTime }: TME_LEAVE (2) is tracked, TME_HOVER only accepted. */
 static u64 __attribute__((ms_abi)) beer_TrackMouseEvent(u32 *event)
-    { if (!event || event[0] < 24) { g_last_error = 87; return 0; } return 1; }       /* cbSize of TRACKMOUSEEVENT */
+{
+    if (!event || event[0] < 24) { g_last_error = 87; return 0; }
+    u64 hwnd, tracked = atomic_load(&g_mouse_track_hwnd);
+    memcpy(&hwnd, event + 2, 8);
+    if (event[1] & 0x40000000u) {                                           /* TME_QUERY */
+        event[1] = tracked ? 2 : 0; memcpy(event + 2, &tracked, 8);
+        return 1;
+    }
+    if (!(event[1] & 2u)) return 1;
+    if (event[1] & 0x80000000u) { atomic_compare_exchange_strong(&g_mouse_track_hwnd, &hwnd, 0); return 1; }   /* TME_CANCEL */
+    atomic_store(&g_mouse_track_used, 1);
+    atomic_store(&g_mouse_track_hwnd, hwnd);
+    return 1;
+}
 /* Layered-window alpha/colour keys have no effect on Beer's presented surface. */
 static u64 __attribute__((ms_abi)) beer_SetLayeredWindowAttributes(u64 window, u32 key, u8 alpha, u32 flags)
     { (void)key; (void)alpha; (void)flags; if (!window) { g_last_error = 1400; return 0; } return 1; }
@@ -1671,6 +1697,142 @@ static u64 __attribute__((ms_abi)) beer_CheckTokenMembership(u64 token, const u8
     *is_member = everyone || users || authenticated || administrators;
     return 1;
 }
+/* Build an empty ACL in caller-owned memory. This does not apply it to an object. */
+static u64 __attribute__((ms_abi)) beer_InitializeAcl(u8 *acl, u32 size, u32 revision)
+{
+    if (!acl || size > UINT16_MAX || (size & 3) || (revision != 2 && revision != 4)) {
+        g_last_error = 87;
+        return 0;
+    }
+    if (size < 8) {
+        g_last_error = 122;
+        return 0;
+    }
+    const u8 header[8] = { (u8)revision, 0, (u8)size, (u8)(size >> 8) };
+    memcpy(acl, header, sizeof(header));
+    return 1;
+}
+
+/* Chromium startup: group-policy change notification (never fires here) and process mitigation policies (none are
+ * enabled: the policy struct is all zero flags). */
+static u64 __attribute__((ms_abi)) beer_RegisterGPNotification(u64 event, u32 machine) { (void)event; (void)machine; return 1; }
+static u64 __attribute__((ms_abi)) beer_UnregisterGPNotification(u64 event) { (void)event; return 1; }
+static u64 __attribute__((ms_abi)) beer_GetProcessMitigationPolicy(u64 process, u32 policy, void *buffer, u64 length)
+{
+    (void)process;
+    if (!buffer || !length || policy >= 20) { g_last_error = 87; return 0; }
+    memset(buffer, 0, length);
+    return 1;
+}
+/* shlwapi!IsOS (ordinal 437), used by Chromium's OS-version helpers: a desktop NT, not a server or domain member. */
+static u64 __attribute__((ms_abi)) beer_IsOS(u32 feature)
+{
+    switch (feature) {
+    case 1: case 7: case 8: case 18: return 1;   /* OS_NT, OS_WIN2000ORGREATER (both forms), OS_XPORGREATER */
+    default: return 0;
+    }
+}
+/* shell32!IsUserAnAdmin (also ordinal 680): the guest token is a standard, unelevated user. */
+static u64 __attribute__((ms_abi)) beer_IsUserAnAdmin(void) { return 0; }
+/* SID accessors: revision 1, at most 15 sub-authorities. */
+static int beer_sid_ok(const u8 *sid) { return sid && sid[0] == 1 && sid[1] <= 15; }
+/* ConvertSidToStringSidW / ConvertStringSidToSidW: LocalAlloc'd results, as the caller LocalFree()s them. */
+static u64 __attribute__((ms_abi)) beer_ConvertSidToStringSidW(const u8 *sid, u16 **out)
+{
+    if (!beer_sid_ok(sid) || !out) { g_last_error = 87; return 0; }
+    char text[160];
+    sid_to_text(sid, text, sizeof(text));
+    const size_t length = strlen(text);
+    u16 *wide = (u16 *)(uintptr_t)impl_LocalAlloc(0, (length + 1) * sizeof(u16));
+    if (!wide) { g_last_error = 8; return 0; }
+    for (size_t i = 0; i <= length; ++i) wide[i] = (u8)text[i];
+    *out = wide;
+    return 1;
+}
+static u64 __attribute__((ms_abi)) beer_ConvertStringSidToSidW(const u16 *text, u8 **out)
+{
+    /* SDDL SID aliases ("WD" = Everyone, "BA" = Administrators, "AC" = all application packages, ...). */
+    static const struct { char alias[3]; const char *sid; } aliases[] = {
+        {"WD","S-1-1-0"}, {"CO","S-1-3-0"}, {"CG","S-1-3-1"}, {"OW","S-1-3-4"}, {"NU","S-1-5-2"}, {"IU","S-1-5-4"},
+        {"SU","S-1-5-6"}, {"AN","S-1-5-7"}, {"PS","S-1-5-10"}, {"AU","S-1-5-11"}, {"RC","S-1-5-12"}, {"SY","S-1-5-18"},
+        {"LS","S-1-5-19"}, {"NS","S-1-5-20"}, {"BA","S-1-5-32-544"}, {"BU","S-1-5-32-545"}, {"BG","S-1-5-32-546"},
+        {"PU","S-1-5-32-547"}, {"AO","S-1-5-32-548"}, {"SO","S-1-5-32-549"}, {"PO","S-1-5-32-550"}, {"BO","S-1-5-32-551"},
+        {"RE","S-1-5-32-552"}, {"RU","S-1-5-32-554"}, {"RD","S-1-5-32-555"}, {"NO","S-1-5-32-556"}, {"AC","S-1-15-2-1"},
+        {"LW","S-1-16-4096"}, {"ME","S-1-16-8192"}, {"MP","S-1-16-8448"}, {"HI","S-1-16-12288"}, {"SI","S-1-16-16384"},
+    };
+    u16 expanded[40];
+    if (text && text[0] && text[1] && !text[2])
+        for (size_t i = 0; i < sizeof(aliases) / sizeof(*aliases); ++i)
+            if (text[0] == (u16)aliases[i].alias[0] && text[1] == (u16)aliases[i].alias[1]) {
+                size_t n = 0;
+                for (; aliases[i].sid[n] && n + 1 < 40; ++n) expanded[n] = (u8)aliases[i].sid[n];
+                expanded[n] = 0;
+                text = expanded;
+                break;
+            }
+    if (!text || !out || text[0] != 'S' || text[1] != '-') { g_last_error = 1337; return 0; }   /* ERROR_INVALID_SID */
+    const u16 *p = text + 2;
+    u64 values[18];
+    unsigned count = 0;
+    while (*p && count < 18) {
+        u64 v = 0; int digits = 0;
+        while (*p >= '0' && *p <= '9') { v = v * 10 + (u64)(*p++ - '0'); ++digits; }
+        if (!digits) { g_last_error = 1337; return 0; }
+        values[count++] = v;
+        if (*p == '-') ++p; else break;
+    }
+    if (*p || count < 2 || count - 2 > 15 || values[0] != 1) { g_last_error = 1337; return 0; }
+    const unsigned subs = count - 2;
+    u8 *sid = (u8 *)(uintptr_t)impl_LocalAlloc(0x40, 8 + 4u * subs);
+    if (!sid) { g_last_error = 8; return 0; }
+    sid[0] = 1; sid[1] = (u8)subs;
+    for (int i = 0; i < 6; ++i) sid[2 + i] = (u8)(values[1] >> (8 * (5 - i)));
+    for (unsigned i = 0; i < subs; ++i) { u32 v = (u32)values[2 + i]; memcpy(sid + 8 + 4u * i, &v, 4); }
+    *out = sid;
+    return 1;
+}
+static u64 __attribute__((ms_abi)) beer_IsValidSid(const u8 *sid) { return beer_sid_ok(sid); }
+static u64 __attribute__((ms_abi)) beer_GetLengthSid(const u8 *sid) { return beer_sid_ok(sid) ? 8u + 4u * sid[1] : 0; }
+static u64 __attribute__((ms_abi)) beer_EqualSid(const u8 *a, const u8 *b)
+{
+    return beer_sid_ok(a) && beer_sid_ok(b) && a[1] == b[1] && !memcmp(a, b, 8u + 4u * a[1]);
+}
+static u64 __attribute__((ms_abi)) beer_CopySid(u32 size, u8 *dest, const u8 *src)
+{
+    if (!beer_sid_ok(src) || !dest) { g_last_error = 87; return 0; }
+    const u32 length = 8u + 4u * src[1];
+    if (size < length) { g_last_error = 122; return 0; }
+    memcpy(dest, src, length);
+    return 1;
+}
+static u8 *__attribute__((ms_abi)) beer_GetSidSubAuthorityCount(u8 *sid) { return sid ? sid + 1 : NULL; }
+static u32 *__attribute__((ms_abi)) beer_GetSidSubAuthority(u8 *sid, u32 index)
+    { return beer_sid_ok(sid) && index < sid[1] ? (u32 *)(sid + 8 + 4u * index) : NULL; }
+static u8 *__attribute__((ms_abi)) beer_GetSidIdentifierAuthority(u8 *sid) { return sid ? sid + 2 : NULL; }
+/* Chromium: native machine query (guest is x64 on an x64 host), thread priority boost, ETW legacy provider. */
+static u64 __attribute__((ms_abi)) beer_IsWow64Process2(u64 process, u16 *process_machine, u16 *native_machine)
+{
+    (void)process;
+    if (process_machine) *process_machine = 0;          /* IMAGE_FILE_MACHINE_UNKNOWN: not WOW64 */
+    if (native_machine) *native_machine = 0x8664;
+    return 1;
+}
+static u64 __attribute__((ms_abi)) beer_GetThreadPriorityBoost(u64 thread, u32 *disabled)
+{
+    (void)thread;
+    if (!disabled) { g_last_error = 87; return 0; }
+    *disabled = 0;
+    return 1;
+}
+static u32 __attribute__((ms_abi)) beer_RegisterTraceGuidsW(void *request, void *context, const void *control_guid,
+                                                              u32 count, void *guids, const void *mof_image,
+                                                              const void *mof_resource, u64 *registration)
+{
+    (void)request; (void)context; (void)control_guid; (void)count; (void)guids; (void)mof_image; (void)mof_resource;
+    if (registration) *registration = 0xE7570001u;
+    return 0;
+}
+static u32 __attribute__((ms_abi)) beer_UnregisterTraceGuids(u64 registration) { (void)registration; return 0; }
 /* Security descriptors: objects carry no DACL (all access), as Beer does not enforce object security. */
 static u64 __attribute__((ms_abi)) beer_SetEntriesInAclW(u32 count, const void *entries, const void *old_acl, u64 *new_acl)
 {
@@ -1698,6 +1860,77 @@ static u64 __attribute__((ms_abi)) beer_GetSecurityInfo(u64 handle, u32 type, u3
     }
     return 0;
 }
+/* TRUSTEE (x64, 32 bytes): pMultipleTrustee 0, MultipleTrusteeOperation 8, TrusteeForm 12 (0 = SID, 1 = name),
+ * TrusteeType 16, ptstrName 24. The A and W forms differ only in the string type. */
+static void beer_BuildTrustee(u8 *trustee, u32 form, const void *name)
+{
+    if (!trustee) return;
+    memset(trustee, 0, 32);
+    memcpy(trustee + 12, &form, 4);
+    memcpy(trustee + 24, &name, sizeof(name));
+}
+static void __attribute__((ms_abi)) beer_BuildTrusteeWithSidW(u8 *trustee, const void *sid) { beer_BuildTrustee(trustee, 0, sid); }
+static void __attribute__((ms_abi)) beer_BuildTrusteeWithNameW(u8 *trustee, const void *name) { beer_BuildTrustee(trustee, 1, name); }
+/* shell32!SHChangeNotify: there is no shell to tell about file or association changes. */
+static void __attribute__((ms_abi)) beer_SHChangeNotify(s32 event, u32 flags, const void *item1, const void *item2)
+    { (void)event; (void)flags; (void)item1; (void)item2; }
+/* shell32!SHCreateAssociationRegistration(riid, void **ppv): the default-programs service (IApplicationAssociation-
+ * Registration). Beer has no shell association database, so callers get E_NOTIMPL and a NULL interface. */
+static u64 __attribute__((ms_abi)) beer_SHCreateAssociationRegistration(const void *iid, void **out)
+{
+    (void)iid;
+    if (out) *out = NULL;
+    return 0x80004001u;                                            /* E_NOTIMPL */
+}
+/* netapi32!NetGetJoinInformation(server, &name, &type): a standalone PC in the workgroup WORKGROUP (type 2 =
+ * NetSetupWorkgroupName). Chromium delay-loads it to detect domain enrollment and crashes when the import is missing.
+ * The name buffer is malloc'd, as NetApiBufferFree expects. */
+static u64 __attribute__((ms_abi)) beer_NetApiBufferAllocate(u32 size, void **out)
+{
+    if (!out) return 87;
+    *out = calloc(1, size ? size : 1);                            /* released by impl_NetApiBufferFree (free) */
+    return *out ? 0 : 8;                                         /* ERROR_NOT_ENOUGH_MEMORY */
+}
+static u64 __attribute__((ms_abi)) beer_NetGetJoinInformation(const u16 *server, u16 **name, u32 *type)
+{
+    (void)server;
+    if (!name || !type) return 87;
+    static const u16 workgroup[] = {'W','O','R','K','G','R','O','U','P',0};
+    u16 *copy = NULL;
+    if (beer_NetApiBufferAllocate(sizeof(workgroup), (void **)&copy) != 0) return 8;
+    memcpy(copy, workgroup, sizeof(workgroup));
+    *name = copy;
+    *type = 2;
+    return 0;
+}
+/* kernel32!GetThreadDescription(thread, &description): the description is an empty LocalAlloc'd string. */
+static u64 __attribute__((ms_abi)) beer_GetThreadDescription(u64 thread, u16 **description)
+{
+    (void)thread;
+    if (!description) return 0x80070057u;                       /* E_INVALIDARG */
+    u16 *empty = (u16 *)(uintptr_t)impl_LocalAlloc(0x40, sizeof(u16));
+    if (!empty) return 0x8007000Eu;                              /* E_OUTOFMEMORY */
+    *description = empty;
+    return 0;
+}
+/* Name-based forms (Chromium's installer reads and sets ACLs of its install directories). Files must exist; like
+ * GetSecurityInfo the descriptor has a NULL DACL (all access) because Beer does not enforce object security. */
+static u64 __attribute__((ms_abi)) beer_GetNamedSecurityInfoW(const u16 *name, u32 type, u32 info, u64 *owner,
+                                                              u64 *group, u64 *dacl, u64 *sacl, u64 *descriptor)
+{
+    if (!name) return 87;
+    if (type == 1) {                                                  /* SE_FILE_OBJECT */
+        char narrow[PATH_MAX], host[PATH_MAX];
+        size_t i = 0;
+        for (; i + 1 < sizeof(narrow) && name[i]; ++i) narrow[i] = (char)(name[i] & 0x7f);
+        narrow[i] = 0;
+        if (!resolve_windows_host_path(narrow, host, sizeof(host)) || access(host, F_OK) != 0) return 2;
+    }
+    return beer_GetSecurityInfo(0, type, info, owner, group, dacl, sacl, descriptor);
+}
+static u64 __attribute__((ms_abi)) beer_SetNamedSecurityInfoW(const u16 *name, u32 type, u32 info, void *owner,
+                                                              void *group, void *dacl, void *sacl)
+    { (void)type; (void)info; (void)owner; (void)group; (void)dacl; (void)sacl; return name ? 0 : 87; }
 static u64 __attribute__((ms_abi)) beer_SetSecurityInfo(u64 handle, u32 type, u32 info, void *owner, void *group,
                                                         void *dacl, void *sacl)
     { (void)handle; (void)type; (void)info; (void)owner; (void)group; (void)dacl; (void)sacl; return 0; }

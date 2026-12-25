@@ -119,7 +119,7 @@ static inline int beer_module_is_windows_runtime_dll(const char *lower_name)
         "ole32.dll", "oleaut32.dll", "comctl32.dll", "uxtheme.dll",
         "dwmapi.dll", "msimg32.dll", "shlwapi.dll", "shfolder.dll",
         "version.dll", "setupapi.dll", "comdlg32.dll", "imm32.dll",
-        "winmm.dll", "hid.dll", "crypt32.dll", "psapi.dll", "ws2_32.dll"
+        "winmm.dll", "hid.dll", "crypt32.dll", "psapi.dll", "ws2_32.dll", "cabinet.dll"
     };
     if (!lower_name) return 0;
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i)

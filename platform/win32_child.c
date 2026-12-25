@@ -20,7 +20,8 @@
 /* The control socket carries, parent to child: 'R' (one byte, release the primary thread) and remote-operation
  * requests (op byte + BEER_CHILD_RPC_IN u64s); child to parent: 'A' (startup acknowledged), 'T' + u32 (primary
  * thread exit code), 'r' + BEER_CHILD_RPC_OUT u64s (the reply to the one outstanding request) and 'D' + u32 id +
- * u32 code (a remote thread finished). A listener thread in the parent owns every read after the acknowledgment. */
+ * u32 code (a remote thread finished). Handle transfers ('H', 'G' and the reply 'g') append a u32 length and that much text,
+ * and pass the object's descriptor (SCM_RIGHTS) with the op byte. A listener thread in the parent owns every read after the acknowledgment. */
 typedef struct {
     int used, thread_open, process_open, fd, done, forced, primary_done;
     int listening, reply_ready, rpc_busy;
@@ -28,6 +29,8 @@ typedef struct {
     pid_t pid;
     uint32_t token, count, code, forced_code, primary_code;
     uint64_t reply[BEER_CHILD_RPC_OUT];
+    char reply_text[BEER_CHILD_TEXT];
+    int reply_fd;                                              /* -1 unless a 'g' reply brought a descriptor */
 } Child;
 static Child children[128];
 static uint32_t serial;
@@ -69,6 +72,56 @@ static int send_packet(int fd, const void *data, size_t size)
     pthread_mutex_unlock(&send_lock);
     return ok;
 }
+/* op, words, u32 length, text; `passed` (or -1) travels with the first byte. */
+static int send_transfer(int fd, char op, const uint64_t *words, size_t count, const char *text, int passed)
+{
+    unsigned char packet[1 + 8 * BEER_CHILD_RPC_IN + 4 + BEER_CHILD_TEXT];
+    const uint32_t length = (uint32_t)strnlen(text, BEER_CHILD_TEXT - 1);
+    size_t size = 0;
+    packet[size++] = (unsigned char)op;
+    memcpy(packet + size, words, 8 * count); size += 8 * count;
+    memcpy(packet + size, &length, 4); size += 4;
+    memcpy(packet + size, text, length); size += length;
+    union { struct cmsghdr header; char space[CMSG_SPACE(sizeof(int))]; } control;
+    memset(&control, 0, sizeof(control));
+    struct iovec iov = { packet, size };
+    struct msghdr message = { .msg_iov = &iov, .msg_iovlen = 1 };
+    if (passed >= 0) {
+        message.msg_control = &control;
+        message.msg_controllen = sizeof(control.space);
+        struct cmsghdr *c = CMSG_FIRSTHDR(&message);
+        c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(c), &passed, sizeof(int));
+    }
+    pthread_mutex_lock(&send_lock);
+    ssize_t n;
+    do { n = sendmsg(fd, &message, MSG_NOSIGNAL); } while (n < 0 && errno == EINTR);
+    const int ok = n > 0 && send_all(fd, packet + n, size - (size_t)n);
+    pthread_mutex_unlock(&send_lock);
+    return ok;
+}
+/* The next op byte and the descriptor that came with it (-1 for none). */
+static int recv_op(int fd, unsigned char *op, int *passed)
+{
+    union { struct cmsghdr header; char space[CMSG_SPACE(sizeof(int))]; } control;
+    struct iovec iov = { op, 1 };
+    struct msghdr message = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = &control,
+                              .msg_controllen = sizeof(control.space) };
+    *passed = -1;
+    ssize_t n;
+    do { n = recvmsg(fd, &message, MSG_CMSG_CLOEXEC); } while (n < 0 && errno == EINTR);
+    if (n != 1) return 0;
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&message); c; c = CMSG_NXTHDR(&message, c))
+        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) memcpy(passed, CMSG_DATA(c), sizeof(int));
+    return 1;
+}
+static int recv_text(int fd, char text[BEER_CHILD_TEXT])
+{
+    uint32_t length;
+    if (!recv_all(fd, &length, 4) || length >= BEER_CHILD_TEXT || !recv_all(fd, text, length)) return 0;
+    text[length] = 0;
+    return 1;
+}
 void beer_child_primary_exit(uint32_t code)
 {
     if (!startup_owner || startup_fd < 0) return;
@@ -93,8 +146,10 @@ static void *listen_child(void *arg)
 {
     Child *c = arg;
     const int fd = c->fd;
+    int passed;
     unsigned char op;
-    while (recv_all(fd, &op, 1)) {
+    while (recv_op(fd, &op, &passed)) {
+        if (passed >= 0 && op != 'g') { close(passed); break; }
         if (op == 'T') {
             uint32_t code;
             if (!recv_all(fd, &code, 4)) break;
@@ -106,6 +161,18 @@ static void *listen_child(void *arg)
             if (!recv_all(fd, reply, sizeof(reply))) break;
             pthread_mutex_lock(&lock);
             memcpy(c->reply, reply, sizeof(reply));
+            c->reply_ready = 1;
+            pthread_cond_broadcast(&reply_cv);
+            pthread_mutex_unlock(&lock);
+        } else if (op == 'g') {
+            uint64_t reply[BEER_CHILD_RPC_OUT];
+            char text[BEER_CHILD_TEXT];
+            if (!recv_all(fd, reply, sizeof(reply)) || !recv_text(fd, text)) { if (passed >= 0) close(passed); break; }
+            pthread_mutex_lock(&lock);
+            memcpy(c->reply, reply, sizeof(reply));
+            memcpy(c->reply_text, text, sizeof(text));
+            if (c->reply_fd >= 0) close(c->reply_fd);              /* the answer to a request that timed out */
+            c->reply_fd = passed;
             c->reply_ready = 1;
             pthread_cond_broadcast(&reply_cv);
             pthread_mutex_unlock(&lock);
@@ -139,11 +206,12 @@ static void *reap(void *arg)
     if (!c->primary_done) { c->primary_done = 1; c->primary_code = c->code; }
     if (c->fd >= 0) close(c->fd);
     c->fd = -1;
+    if (c->reply_fd >= 0 && !c->rpc_busy) { close(c->reply_fd); c->reply_fd = -1; }
     collect(c);
     pthread_mutex_unlock(&lock);
     return NULL;
 }
-int beer_child_prepare(BeerChildLaunch *l, posix_spawn_file_actions_t *a, int minimum_fd)
+int beer_child_prepare(BeerChildLaunch *l, posix_spawn_file_actions_t *a, int minimum_fd, int destination)
 {
     int pair[2];
     *l = (BeerChildLaunch){ .parent_fd = -1, .child_fd = -1 };
@@ -155,10 +223,12 @@ int beer_child_prepare(BeerChildLaunch *l, posix_spawn_file_actions_t *a, int mi
     if (l->parent_fd < 0 || l->child_fd < 0) { beer_child_discard(l); return 0; }
     /* dup2(fd, fd) in spawn deliberately removes CLOEXEC in the child only.
      * The parent's descriptors remain CLOEXEC throughout, including failures. */
-    int rc = posix_spawn_file_actions_adddup2(a, l->child_fd, l->child_fd);
+    const int dense = destination >= BEER_CHILD_TRANSFER_BASE;
+    if (!dense) destination = l->child_fd;
+    int rc = posix_spawn_file_actions_adddup2(a, l->child_fd, destination);
     if (!rc) rc = posix_spawn_file_actions_addclose(a, l->parent_fd);
     if (rc) { beer_child_discard(l); return 0; }
-    snprintf(l->env, sizeof(l->env), BEER_CHILD_ENV "%d", l->child_fd);
+    snprintf(l->env, sizeof(l->env), BEER_CHILD_ENV "%d%s", destination, dense ? ":dense" : "");
     return 1;
 }
 void beer_child_discard(BeerChildLaunch *l)
@@ -180,11 +250,17 @@ int beer_child_capture(void)
     char *end;
     errno = 0;
     long parsed = strtol(value, &end, 10);
-    if (errno || !*value || *end || parsed < 3 || parsed > INT_MAX) return 0;
+    if (errno || end == value || parsed < BEER_CHILD_TRANSFER_BASE || parsed > INT_MAX) return 0;
+    const int dense = !strcmp(end, ":dense");
+    if (*end && !dense) return 0;
     int fd = (int)parsed, type = 0;
     socklen_t size = sizeof(type);
     if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size) || type != SOCK_STREAM) return 0;
     unsetenv("_BEER_CHILD_CONTROL");
+    if (dense) {
+        for (int inherited = BEER_CHILD_TRANSFER_BASE; inherited < fd; ++inherited)
+            if (fcntl(inherited, F_SETFD, FD_CLOEXEC)) return 0;
+    }
     if (fcntl(fd, F_SETFD, FD_CLOEXEC)) { close(fd); return 0; }
     pending_fd = fd;
     return 1;
@@ -217,8 +293,10 @@ void beer_child_remote_thread_done(uint32_t id, uint32_t code)
 static void *serve_parent(void *arg)
 {
     const int fd = (int)(intptr_t)arg;
+    int passed;
     unsigned char op;
-    while (recv_all(fd, &op, 1)) {
+    while (recv_op(fd, &op, &passed)) {
+        if (passed >= 0 && op != 'H') { close(passed); break; }
         if (op == 'R') {
             pthread_mutex_lock(&gate_lock);
             released = 1;
@@ -227,8 +305,23 @@ static void *serve_parent(void *arg)
             continue;
         }
         uint64_t in[BEER_CHILD_RPC_IN], out[BEER_CHILD_RPC_OUT];
-        if (!recv_all(fd, in, sizeof(in))) break;
+        if (!recv_all(fd, in, sizeof(in))) { if (passed >= 0) close(passed); break; }
         memset(out, 0, sizeof(out));
+        if (op == 'H' || op == 'G') {
+            char text[BEER_CHILD_TEXT], reply[BEER_CHILD_TEXT] = "";
+            int reply_fd = -1;
+            if (!recv_text(fd, text)) { if (passed >= 0) close(passed); break; }
+            if (child_hooks && child_hooks->transfer)
+                out[1] = child_hooks->transfer((char)op, in, text, passed, out, reply, &reply_fd);
+            else {
+                out[1] = 50;
+                if (passed >= 0) close(passed);
+            }
+            const int sent = send_transfer(fd, 'g', out, BEER_CHILD_RPC_OUT, reply, reply_fd);
+            if (reply_fd >= 0) close(reply_fd);
+            if (!sent) break;
+            continue;
+        }
         if (op == 'C') {
             /* CreateRemoteThread: in = start (already resolved for this process), parameter, suspended flag.
              * Before process initialization the thread is queued: like the first thread of a suspended Windows
@@ -326,17 +419,25 @@ int beer_child_pre_entry(void)
 
 /* Parent side: one request to the child's server, answered while the child lives. Returns a Win32 error. */
 int beer_child_rpc(uint64_t h, char op, const uint64_t in[BEER_CHILD_RPC_IN], uint64_t out[BEER_CHILD_RPC_OUT])
+{ return beer_child_transfer(h, op, in, NULL, -1, out, NULL, NULL); }
+int beer_child_transfer(uint64_t h, char op, const uint64_t in[BEER_CHILD_RPC_IN], const char *text, int fd,
+                        uint64_t out[BEER_CHILD_RPC_OUT], char reply[BEER_CHILD_TEXT], int *reply_fd)
 {
+    if (reply_fd) *reply_fd = -1;
     pthread_mutex_lock(&lock);
     Child *c = lookup(h, 0);
     while (c && c->rpc_busy && c->listening) pthread_cond_wait(&reply_cv, &lock);
     if (!c || c->done || !c->listening || c->fd < 0) { pthread_mutex_unlock(&lock); return 6; }
     c->rpc_busy = 1;
     c->reply_ready = 0;
-    unsigned char packet[1 + 8 * BEER_CHILD_RPC_IN];
-    packet[0] = (unsigned char)op;
-    memcpy(packet + 1, in, 8 * BEER_CHILD_RPC_IN);
-    int error = send_packet(c->fd, packet, sizeof(packet)) ? 0 : 31;
+    int error;
+    if (text) error = send_transfer(c->fd, op, in, BEER_CHILD_RPC_IN, text, fd) ? 0 : 31;
+    else {
+        unsigned char packet[1 + 8 * BEER_CHILD_RPC_IN];
+        packet[0] = (unsigned char)op;
+        memcpy(packet + 1, in, 8 * BEER_CHILD_RPC_IN);
+        error = send_packet(c->fd, packet, sizeof(packet)) ? 0 : 31;
+    }
     struct timespec deadline;
     clock_gettime(CLOCK_REALTIME, &deadline);
     deadline.tv_sec += 30;
@@ -346,11 +447,23 @@ int beer_child_rpc(uint64_t h, char op, const uint64_t in[BEER_CHILD_RPC_IN], ui
     if (!error) {
         memcpy(out, c->reply, sizeof(c->reply));
         error = (int)out[1];
+        if (reply) memcpy(reply, c->reply_text, BEER_CHILD_TEXT);
+        if (reply_fd) { *reply_fd = c->reply_fd; c->reply_fd = -1; }
     }
+    if (c->reply_fd >= 0) { close(c->reply_fd); c->reply_fd = -1; }
     c->rpc_busy = 0;
     pthread_cond_broadcast(&reply_cv);
     pthread_mutex_unlock(&lock);
     return error;
+}
+int beer_child_retain(uint64_t h)
+{
+    pthread_mutex_lock(&lock);
+    Child *c = lookup(h, 0);
+    const int ok = c && c->process_open;
+    if (ok) ++c->process_open;
+    pthread_mutex_unlock(&lock);
+    return ok;
 }
 pid_t beer_child_pid(uint64_t h)
 {
@@ -375,7 +488,7 @@ int beer_child_adopt(BeerChildLaunch *l, pid_t pid, int suspended, uint64_t *obj
     /* Never recycle a numeric handle: stale handles must not alias new children. */
     if (!c || serial == 0xffffffu) { pthread_mutex_unlock(&lock); return 0; }
     *c = (Child){ .used = 1, .thread_open = 1, .process_open = 1, .pid = pid,
-        .fd = l->parent_fd, .token = BEER_PRIMARY_BASE | ++serial, .count = 1 };
+        .fd = l->parent_fd, .token = BEER_PRIMARY_BASE | ++serial, .count = 1, .reply_fd = -1 };
     pthread_attr_t attr;
     pthread_t worker;
     if (pthread_create(&c->listener, NULL, listen_child, c)) {
@@ -482,6 +595,6 @@ void beer_child_release(uint64_t h)
 {
     pthread_mutex_lock(&lock);
     Child *c = lookup(h, 0);
-    if (c) { c->process_open = 0; collect(c); }
+    if (c && c->process_open) { --c->process_open; collect(c); }
     pthread_mutex_unlock(&lock);
 }

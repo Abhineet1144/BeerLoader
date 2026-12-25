@@ -304,6 +304,7 @@ static int local_table_class(const Collect *c, uint32_t resource_class, const dx
 }
 
 #define PUSH_WORDS_PER_STAGE 4u
+#define RT_PUSH_WORDS 16u       /* DXR libraries: one wider block for the whole pipeline */
 #define COMPUTE_PUSH_WORDS 32u
 
 static uint32_t resource_type(dxil_spv_resource_kind kind)
@@ -330,13 +331,23 @@ static uint32_t resource_type(dxil_spv_resource_kind kind)
 
 /* Returns the binding assigned to (type, space, register); allocates one the
  * first time a register is seen. */
-static uint32_t assign(Collect *c, uint32_t type, const dxil_spv_d3d_binding *d)
+/* `ssbo`: 1/0 = a raw or structured buffer bound as a storage buffer / anything else; -1 = not asked. The libraries
+ * of one ray-tracing pipeline share this descriptor list, and they can disagree on the mode (one library retried with
+ * storage buffers, or translated by BSC, next to one with texel buffers), so the same register gets one binding per
+ * mode instead of one binding declared with two descriptor types. */
+static uint32_t assign(Collect *c, uint32_t type, const dxil_spv_d3d_binding *d, int ssbo)
 {
+    {   /* BEER_DXIL_RT_PER_MODE=0 (diagnostic): the behaviour before 2026-12-24, one binding per register whatever
+         * the mode. */
+        static int per_mode = -1;
+        if (per_mode < 0) { const char *v = getenv("BEER_DXIL_RT_PER_MODE"); per_mode = !(v && *v == '0'); }
+        if (!per_mode) ssbo = -1;
+    }
     BeerD3D12TranslatedShader *s = c->shader;
     for (uint32_t i = 0; i < s->descriptor_count; ++i) {
         const BeerD3D12ShaderDescriptor *e = &s->descriptors[i];
         if (e->type == type && e->register_space == d->register_space &&
-            e->register_index == d->register_index)
+            e->register_index == d->register_index && (ssbo < 0 || e->bindless || e->ssbo == (ssbo > 0)))
             return e->binding;
     }
     if (s->descriptor_count == BEER_D3D12_MAX_SHADER_DESCRIPTORS) {
@@ -357,8 +368,41 @@ static uint32_t assign(Collect *c, uint32_t type, const dxil_spv_d3d_binding *d)
         .set = 0,
         /* Offset past the heap mirror's own bindings (0..3 of set 1) so a
          * source binding can never be confused with them during renumbering. */
-        .binding = c->stage * UINT32_C(0x10000) + 0x100u + c->next++
+        .binding = c->stage * UINT32_C(0x10000) + 0x100u + c->next++,
+        .ssbo = ssbo > 0
     };
+    {   /* BEER_BD12_RT_HANDLE_REPLAY=1, DXR libraries: the binding number belongs to the register, not to
+         * the order the pipeline's libraries were translated in, so one shader gets the same SPIR-V in every pipeline
+         * and can keep its identifier (bd12_rtpipe.c). Registers out of the packed range keep the running number,
+         * above the packed ones. */
+        static int fixed = -1;
+        if (fixed < 0) {   /* BEER_BD12_RT_STABLE_CODE=1 alone: the same code everywhere, without capture/replay */
+            const char *v = getenv("BEER_BD12_RT_HANDLE_REPLAY"), *w = getenv("BEER_BD12_RT_STABLE_CODE");
+            fixed = (v && *v == '1') || (w && *w == '1');
+        }
+        if (fixed && c->words_per_stage == RT_PUSH_WORDS && !c->rl) {
+            /* One number per (class, space, register, mode) for the whole process, first come first served: small and
+             * close together (numbers packed from the register bits were sparse, and NVIDIA then took seconds per
+             * pipeline). Past the table, the running number above it. */
+            enum { FIXED_BINDINGS = 1024 };
+            static struct { uint32_t type, space, reg, ssbo; } table[FIXED_BINDINGS];
+            static uint32_t used;
+            static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+            pthread_mutex_lock(&lock);
+            uint32_t k = 0;
+            const uint32_t mode = ssbo > 0 ? 1u : 0u;
+            for (; k < used; ++k)
+                if (table[k].type == type && table[k].space == d->register_space && table[k].reg == d->register_index &&
+                    table[k].ssbo == mode) break;
+            if (k == used && used < FIXED_BINDINGS) {
+                table[used].type = type; table[used].space = d->register_space; table[used].reg = d->register_index;
+                table[used].ssbo = mode;
+                ++used;
+            }
+            pthread_mutex_unlock(&lock);
+            e->binding = k < FIXED_BINDINGS ? 0x100u + k : e->binding + FIXED_BINDINGS;
+        }
+    }
     if (d->range_size == 1) e->count = 1;
     return e->binding;
 }
@@ -455,7 +499,35 @@ static int assign_bindless_class(Collect *c, uint32_t type, const dxil_spv_d3d_b
         return 0;
     }
     BeerD3D12ShaderDescriptor *e = &s->descriptors[s->descriptor_count++];
-    const uint32_t word = c->stage * c->words_per_stage + c->bindless++;
+    uint32_t word = c->stage * c->words_per_stage + c->bindless++;
+    {   /* BEER_BD12_RT_HANDLE_REPLAY=1, DXR libraries: the push word of a heap table is the same in every pipeline of
+         * the process (first come, first served over all of them), for the reason given in assign(). */
+        static int fixed = -1;
+        if (fixed < 0) {   /* BEER_BD12_RT_STABLE_CODE=1 alone: the same code everywhere, without capture/replay */
+            const char *v = getenv("BEER_BD12_RT_HANDLE_REPLAY"), *w = getenv("BEER_BD12_RT_STABLE_CODE");
+            fixed = (v && *v == '1') || (w && *w == '1');
+        }
+        if (fixed && c->words_per_stage == RT_PUSH_WORDS && !c->rl) {
+            static struct { uint32_t type, space, reg, heap_class; } table[RT_PUSH_WORDS];
+            static uint32_t used;
+            static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+            pthread_mutex_lock(&lock);
+            uint32_t k = 0;
+            for (; k < used; ++k)
+                if (table[k].type == type && table[k].space == d->register_space && table[k].reg == d->register_index &&
+                    table[k].heap_class == (uint32_t)heap_class) break;
+            if (k == used && used < RT_PUSH_WORDS) {
+                table[used].type = type; table[used].space = d->register_space; table[used].reg = d->register_index;
+                table[used].heap_class = (uint32_t)heap_class;
+                ++used;
+                fprintf(stderr, "[DXIL] DXR heap table %u: class %u space %u register %u (heap class %u)\n", k, type,
+                        d->register_space, d->register_index, (uint32_t)heap_class);
+            }
+            pthread_mutex_unlock(&lock);
+            if (k == RT_PUSH_WORDS) { c->failed = 1; --s->descriptor_count; return 0; }
+            word = k;
+        }
+    }
     *e = (BeerD3D12ShaderDescriptor){
         .type = type, .register_space = d->register_space,
         .register_index = d->register_index,
@@ -484,12 +556,12 @@ static int assign_bindless_class(Collect *c, uint32_t type, const dxil_spv_d3d_b
 /* A set-0 binding for (type, d). Raw and structured buffers are texel buffers, or storage buffers in ssbo mode. */
 static void fill(Collect *c, uint32_t type, dxil_spv_vulkan_binding *out, const dxil_spv_d3d_binding *d)
 {
-    const uint32_t binding = assign(c, type, d);
+    const int untyped = d->kind == DXIL_SPV_RESOURCE_KIND_RAW_BUFFER ||
+                        d->kind == DXIL_SPV_RESOURCE_KIND_STRUCTURED_BUFFER;
+    const uint32_t binding = assign(c, type, d, untyped && c->ssbo);
     memset(out, 0, sizeof(*out));
     out->set = 0;
     out->binding = binding;
-    const int untyped = d->kind == DXIL_SPV_RESOURCE_KIND_RAW_BUFFER ||
-                        d->kind == DXIL_SPV_RESOURCE_KIND_STRUCTURED_BUFFER;
     out->descriptor_type = !untyped ? DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_IDENTITY :
                            c->ssbo ? DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_SSBO :
                                      DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_TEXEL_BUFFER;
@@ -824,7 +896,7 @@ static dxil_spv_bool cbv_cb(void *user, const dxil_spv_d3d_binding *d,
     }
     out->vulkan.uniform_binding.set = 0;
     out->vulkan.uniform_binding.binding =
-        assign(c, BEER_D3D12_SHADER_DESCRIPTOR_CBV, d);
+        assign(c, BEER_D3D12_SHADER_DESCRIPTOR_CBV, d, -1);
     out->vulkan.uniform_binding.descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_UBO;
     return c->failed ? DXIL_SPV_FALSE : DXIL_SPV_TRUE;
 }
@@ -1117,7 +1189,7 @@ done:
 
 /* ---- ray tracing libraries ---- */
 
-#define RT_PUSH_WORDS 16u
+/* RT_PUSH_WORDS: defined beside PUSH_WORDS_PER_STAGE */
 
 /* ---- BSC (BEER_SHADER_TRANSLATOR=beer) for DXR libraries ----
  * BSC asks for each resource's binding; the answer comes from the same Collect callbacks dxil-spirv's remappers use, so

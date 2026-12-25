@@ -6,6 +6,7 @@
 
 #define BEER_STATUS_SUCCESS              UINT32_C(0x00000000)
 #define BEER_STATUS_INVALID_HANDLE       UINT32_C(0xc0000008)
+#define BEER_STATUS_ACCESS_DENIED         UINT32_C(0xc0000022)
 #define BEER_STATUS_INVALID_PARAMETER    UINT32_C(0xc000000d)
 #define BEER_STATUS_NO_MEMORY            UINT32_C(0xc0000017)
 #define BEER_STATUS_CONFLICTING_ADDRESSES UINT32_C(0xc0000018)
@@ -28,6 +29,22 @@ uint32_t beer_nt_section_unmap(void *base_address);
  * This does not implement SEC_RESERVE per-page commitment accounting. */
 int beer_nt_section_commit(void *address, size_t size, uint32_t protection);
 int beer_nt_section_is_image(uint64_t handle);
+/* Size and allocation attributes of a section; 0 for a handle outside the section namespace. */
+int beer_nt_section_query(uint64_t handle, uint64_t *size, uint32_t *attributes);
+/* Returns 0 for a handle outside the section namespace, otherwise 1 and an NT status. */
+int beer_nt_section_duplicate(uint64_t source, uint64_t *target, uint32_t access,
+                              uint32_t options, uint32_t *status);
+typedef struct {
+    size_t size;
+    uint32_t protection, attributes, access;
+    unsigned restricted;
+} BeerSectionTransfer;
+/* Returns 1 with an owned descriptor, 0 outside the namespace, or -1 on failure. */
+int beer_nt_section_export(uint64_t handle, int minimum_fd, int *fd, BeerSectionTransfer *transfer);
+/* Takes ownership of fd on success only. */
+int beer_nt_section_install(uint64_t handle, int fd, const BeerSectionTransfer *transfer);
+/* The same at a handle value of our own choosing: returns the handle, or 0 (fd still the caller's). */
+uint64_t beer_nt_section_adopt(int fd, const BeerSectionTransfer *transfer);
 int beer_nt_section_close(uint64_t handle);
 void beer_nt_section_reset(void);
 

@@ -303,10 +303,7 @@ static u64 __attribute__((ms_abi)) gdk_trace_init2(u64 a, u64 b, u64 c, u64 d) {
 
 static u64 gdk_trace_thunk(const char *label, u64 fn)
 {
-    if (g_nstubs >= MAX_STUBS) return 0;
-    g_snames[g_nstubs] = strdup(label);
-    emit_impl_thunk(g_nstubs, fn);
-    return (u64)(g_tramp + g_nstubs++ * THUNK_SZ);
+    return impl_thunk_new(label, fn);
 }
 
 /* GetProcAddress result for module `hmod`: the traced wrapper when it is one of xgameruntime.dll's API entry points. */

@@ -378,10 +378,69 @@ static void reg_seed_windows_java(void)
     fprintf(stderr, "[JAVA] Windows Java %s (%s) registered: %s\n", version, full_version, windows_home);
 }
 
+/* System fonts. DirectWrite (and so Chromium) builds its font collection from HKLM\...\Windows NT\CurrentVersion\Fonts
+ * and C:\Windows\Fonts. The prefix gets a Fonts folder filled (as symbolic links) from a mounted Windows installation's
+ * fonts when it has none, and every font file in it is registered under the key. */
+static int reg_font_file(const char *name)
+{
+    const char *dot = strrchr(name, '.');
+    return dot && (!strcasecmp(dot, ".ttf") || !strcasecmp(dot, ".ttc") || !strcasecmp(dot, ".otf"));
+}
+static void reg_seed_fonts(void)
+{
+    static const char key[] = "hklm\\software\\microsoft\\windows nt\\currentversion\\fonts";
+    char dir[PATH_MAX];
+    if (!g_drive_c_path[0] || snprintf(dir, sizeof(dir), "%s/Windows/Fonts", g_drive_c_path) >= (int)sizeof(dir)) return;
+    mkdir(dir, 0755);
+    int present = 0;
+    DIR *d = opendir(dir);
+    for (struct dirent *e; d && (e = readdir(d));) if (reg_font_file(e->d_name)) { present = 1; break; }
+    if (d) closedir(d);
+    if (!present) {
+        static const char *const patterns[] = { "/mnt/*/Windows/Fonts/*", "/media/*/*/Windows/Fonts/*", "/run/media/*/*/Windows/Fonts/*" };
+        for (size_t i = 0; i < sizeof(patterns) / sizeof(*patterns) && !present; ++i) {
+            glob_t found;
+            if (glob(patterns[i], 0, NULL, &found) != 0) continue;
+            for (size_t k = 0; k < found.gl_pathc; ++k) {
+                const char *base = strrchr(found.gl_pathv[k], '/') + 1;
+                char link[PATH_MAX];
+                if (!reg_font_file(base) || snprintf(link, sizeof(link), "%s/%s", dir, base) >= (int)sizeof(link)) continue;
+                if (symlink(found.gl_pathv[k], link) == 0) present = 1;
+            }
+            globfree(&found);
+        }
+    }
+    d = opendir(dir);
+    for (struct dirent *e; d && (e = readdir(d));) {
+        if (!reg_font_file(e->d_name)) continue;
+        char value[160], base[128];
+        snprintf(base, sizeof(base), "%s", e->d_name);
+        *strrchr(base, '.') = 0;
+        snprintf(value, sizeof(value), "%s (TrueType)", base);
+        reg_add_sz(key, strdup(value), e->d_name);
+    }
+    if (d) closedir(d);
+}
+
+/* Network parameter keys Chromium's DNS config service watches (a failed watch makes it give up on DNS entirely). */
+static void reg_seed_network(void)
+{
+    static char host[64];
+    if (gethostname(host, sizeof(host) - 1) != 0 || !host[0]) snprintf(host, sizeof(host), "BEER");
+    reg_add_sz("hklm\\system\\currentcontrolset\\services\\tcpip\\parameters", "hostname", host);
+    reg_add_sz("hklm\\system\\currentcontrolset\\services\\tcpip\\parameters", "domain", "");
+    reg_add_sz("hklm\\system\\currentcontrolset\\services\\tcpip\\parameters", "searchlist", "");
+    reg_add_sz("hklm\\system\\currentcontrolset\\services\\tcpip6\\parameters", "hostname", host);
+    reg_add_dword("hklm\\system\\currentcontrolset\\services\\dnscache\\parameters", "usedomainnamedevolution", 1);
+    reg_add_sz("hklm\\software\\policies\\microsoft\\windows nt\\dnsclient", "searchlist", "");
+}
+
 static void reg_seed_locked(void)
 {
     if (g_reg_value_count) return;
     reg_seed_hardware();
+    reg_seed_network();
+    reg_seed_fonts();
     reg_seed_windows_version();
     reg_seed_gaming_services();
     reg_seed_windows_java();

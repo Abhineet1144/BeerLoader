@@ -83,6 +83,7 @@ typedef struct {
     int demote_to_helper;
     int native_16bit;          /* shaderFloat16, shaderInt16 and 16-bit storage buffer access */
     int buffer_int64_atomics;  /* shaderInt64 + shaderBufferInt64Atomics */
+    int rt_handle_replay;      /* rayTracingPipelineShaderGroupHandleCaptureReplay enabled (BEER_BD12_RT_HANDLE_REPLAY=1) */
     int as_update_after_bind;  /* descriptorBindingAccelerationStructureUpdateAfterBind (heap-mirror TLAS array) */
     uint32_t as_update_after_bind_max;   /* maxDescriptorSetUpdateAfterBindAccelerationStructures */
     uint32_t uab_storage_buffers_max;    /* min of the set and per-stage update-after-bind storage-buffer limits */

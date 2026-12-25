@@ -2584,6 +2584,7 @@ __thread uint64_t g_bd12_tprof_ns[BD12_PROF_COUNT];
 __thread uint64_t g_bd12_tprof_calls[BD12_PROF_COUNT];
 
 uint64_t g_bd12_cmd_counts[4];
+uint64_t g_bd12_rt_set_counts[3];   /* bd12_cmd_set_render_targets with a pass open: same / same views / other */
 
 static uint64_t self_read_bytes(void)
 {
@@ -2904,6 +2905,13 @@ void bd12_prof_report(void)
         fprintf(stderr, " queue-ops(exec=%llu signal=%llu signal-after-exec=%llu wait=%llu present=%llu)",
                 (unsigned long long)c[0], (unsigned long long)c[1], (unsigned long long)c[2], (unsigned long long)c[3],
                 (unsigned long long)c[4]);
+    }
+    {
+        uint64_t c[3];
+        for (int i = 0; i < 3; ++i) c[i] = __atomic_exchange_n(&g_bd12_rt_set_counts[i], 0, __ATOMIC_RELAXED);
+        if (c[0] + c[1] + c[2])
+            fprintf(stderr, " rt-set-in-pass(same=%llu same-views=%llu other=%llu)", (unsigned long long)c[0],
+                    (unsigned long long)c[1], (unsigned long long)c[2]);
     }
     { extern void bd12_full_sites_report(void); bd12_full_sites_report(); }
     bd12_cprof_print(1);

@@ -13,9 +13,12 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
-#define BEER_NT_SECTION_CAPACITY 256
-#define BEER_NT_VIEW_CAPACITY 512
+/* A browser process holds a section for every shared buffer, texture upload and Mojo pipe. */
+#define BEER_NT_SECTION_CAPACITY 16384
+#define BEER_NT_VIEW_CAPACITY 16384
 #define BEER_NT_SECTION_HANDLE_BASE UINT64_C(0xb3000000)
+#define BEER_NT_SECTION_HANDLE(slot) (BEER_NT_SECTION_HANDLE_BASE + (uint64_t)(slot) * 4u)   /* like NT: multiples of 4 */
+#define BEER_NT_SECTION_HANDLE_END BEER_NT_SECTION_HANDLE(BEER_NT_SECTION_CAPACITY)
 #define BEER_PAGE_NOACCESS          UINT32_C(0x01)
 #define BEER_PAGE_READONLY          UINT32_C(0x02)
 #define BEER_PAGE_READWRITE         UINT32_C(0x04)
@@ -55,7 +58,14 @@ typedef struct {
     size_t size;
     uint32_t protection;
     uint32_t attributes;
+    uint32_t granted_access;
+    int restricted;
 } BeerNtSection;
+
+enum {
+    SECTION_MAP_WRITE = 0x02, SECTION_MAP_READ = 0x04,
+    SECTION_MAP_EXECUTE = 0x08, SECTION_MAP_EXECUTE_EXPLICIT = 0x20,
+};
 
 typedef struct {
     int used;
@@ -99,15 +109,105 @@ static int create_backing_fd(void)
     return fd;
 }
 
+/* NT handles are 32-bit values; code that widens one through a signed 32-bit type passes 0xFFFFFFFF_xxxxxxxx. */
+static uint64_t normalize_handle(uint64_t handle)
+{
+    return (handle >> 32) == UINT64_C(0xffffffff) ? (handle & UINT64_C(0xffffffff)) : handle;
+}
+
 static int section_index(uint64_t handle)
 {
+    handle = normalize_handle(handle);
     if (handle <= BEER_NT_SECTION_HANDLE_BASE ||
-        handle >= BEER_NT_SECTION_HANDLE_BASE + BEER_NT_SECTION_CAPACITY)
+        handle >= BEER_NT_SECTION_HANDLE_END)
         return -1;
-    int index = (int)(handle - BEER_NT_SECTION_HANDLE_BASE);
+    if (handle & 3u) return -1;
+    int index = (int)((handle - BEER_NT_SECTION_HANDLE_BASE) / 4u);
     return g_sections[index].used ? index : -1;
 }
 
+int beer_nt_section_duplicate(uint64_t source, uint64_t *target, uint32_t access,
+                              uint32_t options, uint32_t *status)
+{
+    source = normalize_handle(source);
+    if (source <= BEER_NT_SECTION_HANDLE_BASE ||
+        source >= BEER_NT_SECTION_HANDLE_END) return 0;
+    pthread_mutex_lock(&g_section_mutex);
+    int index = section_index(source);
+    *status = BEER_STATUS_INVALID_HANDLE;
+    if (index >= 0) {
+        BeerNtSection copy = g_sections[index];
+        *status = BEER_STATUS_NO_MEMORY;
+        if (!(options & 2u) && copy.restricted && (access & ~copy.granted_access)) {
+            *status = BEER_STATUS_ACCESS_DENIED;
+        } else {
+            for (int slot = 1; slot < BEER_NT_SECTION_CAPACITY; ++slot) {
+                if (g_sections[slot].used) continue;
+                int fd = fcntl(copy.fd, F_DUPFD_CLOEXEC, 0);
+                if (fd < 0) break;
+                copy.fd = fd;
+                if (!(options & 2u)) {
+                    copy.restricted = 1;
+                    copy.granted_access = access;
+                }
+                g_sections[slot] = copy;
+                *target = BEER_NT_SECTION_HANDLE(slot);
+                *status = BEER_STATUS_SUCCESS;
+                break;
+            }
+        }
+        if (options & 1u) {
+            close(g_sections[index].fd);
+            memset(&g_sections[index], 0, sizeof(g_sections[index]));
+        }
+    }
+    pthread_mutex_unlock(&g_section_mutex);
+    return 1;
+}
+
+
+int beer_nt_section_export(uint64_t handle, int minimum_fd, int *fd, BeerSectionTransfer *transfer)
+{
+    handle = normalize_handle(handle);
+    if (handle <= BEER_NT_SECTION_HANDLE_BASE ||
+        handle >= BEER_NT_SECTION_HANDLE_END) return 0;
+    *fd = -1;
+    pthread_mutex_lock(&g_section_mutex);
+    int index = section_index(handle);
+    if (index >= 0) {
+        const BeerNtSection *s = &g_sections[index];
+        *fd = fcntl(s->fd, F_DUPFD_CLOEXEC, minimum_fd);
+        *transfer = (BeerSectionTransfer){s->size, s->protection, s->attributes,
+                                          s->granted_access, (unsigned)s->restricted};
+    }
+    pthread_mutex_unlock(&g_section_mutex);
+    return *fd >= 0 ? 1 : -1;
+}
+
+int beer_nt_section_install(uint64_t handle, int fd, const BeerSectionTransfer *transfer)
+{
+    if (handle <= BEER_NT_SECTION_HANDLE_BASE ||
+        handle >= BEER_NT_SECTION_HANDLE_END ||
+        (handle & 3u) || !transfer->size || protection_to_posix(transfer->protection) < 0 ||
+        transfer->restricted > 1 || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) return 0;
+    pthread_mutex_lock(&g_section_mutex);
+    BeerNtSection *s = &g_sections[(handle - BEER_NT_SECTION_HANDLE_BASE) / 4u];
+    int available = !s->used;
+    if (available)
+        *s = (BeerNtSection){.used = 1, .fd = fd, .size = transfer->size,
+            .protection = transfer->protection, .attributes = transfer->attributes,
+            .granted_access = transfer->access, .restricted = (int)transfer->restricted};
+    pthread_mutex_unlock(&g_section_mutex);
+    return available;
+}
+
+uint64_t beer_nt_section_adopt(int fd, const BeerSectionTransfer *transfer)
+{
+    for (uint64_t slot = 1; slot < BEER_NT_SECTION_CAPACITY; ++slot)
+        if (!g_sections[slot].used && beer_nt_section_install(BEER_NT_SECTION_HANDLE(slot), fd, transfer))
+            return BEER_NT_SECTION_HANDLE(slot);                /* install re-checks the slot under the lock */
+    return 0;
+}
 
 #define BEER_STATUS_INVALID_IMAGE_FORMAT UINT32_C(0xc000007b)
 #define BEER_SEC_IMAGE UINT32_C(0x01000000)
@@ -216,7 +316,7 @@ uint32_t beer_nt_section_create(uint64_t *handle, int file_fd,
             .used = 1, .fd = fd, .size = size,
             .protection = protection, .attributes = allocation_attributes
         };
-        *handle = BEER_NT_SECTION_HANDLE_BASE + (uint64_t)index;
+        *handle = BEER_NT_SECTION_HANDLE(index);
     }
     pthread_mutex_unlock(&g_section_mutex);
     if (index < 0) {
@@ -251,26 +351,41 @@ uint32_t beer_nt_section_map(uint64_t handle, void **base_address,
         return BEER_STATUS_INVALID_HANDLE;
     }
     BeerNtSection section = g_sections[index];
+    const int copy = (protection & 0xffu) == BEER_PAGE_WRITECOPY ||
+                     (protection & 0xffu) == BEER_PAGE_EXECUTE_WRITECOPY;
+    if (section.restricted) {
+        uint32_t access = section.granted_access;
+        int maximum = protection_to_posix(section.protection);
+        int allowed = access & (SECTION_MAP_READ | SECTION_MAP_WRITE) ? PROT_READ : 0;
+        if (copy ? (access & SECTION_MAP_READ) : (access & SECTION_MAP_WRITE)) allowed |= PROT_WRITE;
+        if (access & (SECTION_MAP_EXECUTE | SECTION_MAP_EXECUTE_EXPLICIT)) allowed |= PROT_EXEC;
+        if (copy && (maximum & PROT_READ)) maximum |= PROT_WRITE;
+        if ((prot & ~(allowed & maximum)) ||
+            ((section.attributes & BEER_SEC_IMAGE) && !(access & SECTION_MAP_READ))) {
+            pthread_mutex_unlock(&g_section_mutex);
+            return BEER_STATUS_ACCESS_DENIED;
+        }
+    }
     if ((uint64_t)offset_value >= section.size) {
         pthread_mutex_unlock(&g_section_mutex);
         return BEER_STATUS_INVALID_PARAMETER;
     }
     size_t available = section.size - (size_t)offset_value;
     if (section.attributes & BEER_SEC_IMAGE) {
-        pthread_mutex_unlock(&g_section_mutex);
         int image_slot = -1;
-        pthread_mutex_lock(&g_section_mutex);
         for (int candidate = 0; candidate < BEER_NT_VIEW_CAPACITY; ++candidate)
             if (!g_views[candidate].used) { image_slot = candidate; break; }
-        pthread_mutex_unlock(&g_section_mutex);
-        if (image_slot < 0) return BEER_STATUS_NO_MEMORY;
+        if (image_slot < 0) {
+            pthread_mutex_unlock(&g_section_mutex);
+            return BEER_STATUS_NO_MEMORY;
+        }
         void *image = NULL;
         size_t image_length = 0;
         uint32_t image_status = map_image_view(section.fd, base_address, &image_length, &image);
-        if (image_status != BEER_STATUS_SUCCESS) return image_status;
-        pthread_mutex_lock(&g_section_mutex);
-        g_views[image_slot] = (BeerNtView){.used = 1, .base = image, .size = image_length};
+        if (!image_status)
+            g_views[image_slot] = (BeerNtView){.used = 1, .base = image, .size = image_length};
         pthread_mutex_unlock(&g_section_mutex);
+        if (image_status) return image_status;
         *base_address = image;
         *view_size = image_length;
         return BEER_STATUS_SUCCESS;
@@ -284,10 +399,12 @@ uint32_t beer_nt_section_map(uint64_t handle, void **base_address,
     for (int candidate = 0; candidate < BEER_NT_VIEW_CAPACITY; ++candidate) {
         if (!g_views[candidate].used) { view_index = candidate; break; }
     }
-    pthread_mutex_unlock(&g_section_mutex);
-    if (view_index < 0) return BEER_STATUS_NO_MEMORY;
+    if (view_index < 0) {
+        pthread_mutex_unlock(&g_section_mutex);
+        return BEER_STATUS_NO_MEMORY;
+    }
 
-    int flags = MAP_SHARED;
+    int flags = copy ? MAP_PRIVATE : MAP_SHARED;
     void *requested = *base_address;
 #ifdef MAP_FIXED_NOREPLACE
     if (requested) flags |= MAP_FIXED_NOREPLACE;
@@ -297,28 +414,43 @@ uint32_t beer_nt_section_map(uint64_t handle, void **base_address,
     int fd_mode = fcntl(section.fd, F_GETFL);
     int section_prot = protection_to_posix(section.protection);
     int map_prot = prot;
-    if (section_prot > 0 && fd_mode >= 0 && (fd_mode & O_ACCMODE) == O_RDWR)
+    if (!section.restricted && section_prot > 0 && fd_mode >= 0 && (fd_mode & O_ACCMODE) == O_RDWR)
         map_prot |= section_prot & (PROT_READ | PROT_WRITE);
-    void *mapped = requested ? mmap(requested, length, map_prot, flags, section.fd, (off_t)offset_value)
-                             : beer_mmap_granular(length, map_prot, flags, section.fd, (long)offset_value);
+    int map_fd = section.fd;
+    if (section.restricted && !copy && !(prot & PROT_WRITE) && (fd_mode & O_ACCMODE) == O_RDWR) {
+        char fd_path[64];
+        snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", section.fd);
+        map_fd = open(fd_path, O_RDONLY | O_CLOEXEC);
+        if (map_fd < 0) {
+            pthread_mutex_unlock(&g_section_mutex);
+            return BEER_STATUS_ACCESS_DENIED;
+        }
+    }
+    void *mapped = requested ? mmap(requested, length, map_prot, flags, map_fd, (off_t)offset_value)
+                             : beer_mmap_granular(length, map_prot, flags, map_fd, (long)offset_value);
+    int map_errno = errno;
+    if (map_fd != section.fd) close(map_fd);
     if (getenv("BEER_FILE_DIAGNOSTICS"))
         fprintf(stderr, "[SECTION] map handle=0x%llx prot=0x%x section_prot=0x%x fd_mode=0x%x -> %p len=0x%zx\n",
                 (unsigned long long)handle, protection, section.protection, fd_mode, mapped, length);
     if (mapped != MAP_FAILED && map_prot != prot && mprotect(mapped, length, prot) != 0) {
+        map_errno = errno;
         munmap(mapped, length);
         mapped = MAP_FAILED;
     }
-    if (mapped == MAP_FAILED)
-        return requested && (errno == EEXIST || errno == EINVAL)
+    if (mapped == MAP_FAILED) {
+        pthread_mutex_unlock(&g_section_mutex);
+        return requested && (map_errno == EEXIST || map_errno == EINVAL)
             ? BEER_STATUS_CONFLICTING_ADDRESSES : BEER_STATUS_NO_MEMORY;
+    }
 #ifndef MAP_FIXED_NOREPLACE
     if (requested && mapped != requested) {
         munmap(mapped, length);
+        pthread_mutex_unlock(&g_section_mutex);
         return BEER_STATUS_CONFLICTING_ADDRESSES;
     }
 #endif
 
-    pthread_mutex_lock(&g_section_mutex);
     g_views[view_index] = (BeerNtView){.used = 1, .base = mapped, .size = length,
                                     .commit_protection = prot};
     pthread_mutex_unlock(&g_section_mutex);
@@ -390,6 +522,18 @@ int beer_nt_section_is_image(uint64_t handle)
                 (g_sections[index].attributes & UINT32_C(0x01000000)) != 0;
     pthread_mutex_unlock(&g_section_mutex);
     return image;
+}
+
+int beer_nt_section_query(uint64_t handle, uint64_t *size, uint32_t *attributes)
+{
+    pthread_mutex_lock(&g_section_mutex);
+    int index = section_index(handle);
+    if (index >= 0) {
+        if (size) *size = g_sections[index].size;
+        if (attributes) *attributes = g_sections[index].attributes;
+    }
+    pthread_mutex_unlock(&g_section_mutex);
+    return index >= 0;
 }
 
 int beer_nt_section_close(uint64_t handle)

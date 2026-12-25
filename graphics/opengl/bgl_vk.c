@@ -3,6 +3,7 @@
  * kept in VK_IMAGE_LAYOUT_GENERAL (see bgl_internal.h). */
 #include "bgl_internal.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -390,7 +391,14 @@ uint64_t bgl_flush(BglContext *ctx, int wait)
         const BD12FenceOp signal = { g_bgl.retire, serial };
         const VkResult result = bd12_queue_submit(g_bgl.queue, &cmd, 1, NULL, 0, &signal, 1);
         pthread_mutex_unlock(&g_bgl.lock);
-        if (result != VK_SUCCESS) fprintf(stderr, "[GL] queue submit failed: %d\n", (int)result);
+        if (result != VK_SUCCESS) {
+            /* A lost device fails every later submit too (one run logged 26,000 lines): the first few, then a count. */
+            static _Atomic uint32_t failures;
+            const uint32_t n = atomic_fetch_add(&failures, 1) + 1;
+            if (n <= 4 || !(n & (n - 1)))
+                fprintf(stderr, "[GL] queue submit failed: %d%s (failure %u)\n", (int)result,
+                        result == VK_ERROR_DEVICE_LOST ? " (device lost: the GPU reset, nothing more is drawn)" : "", n);
+        }
         for (uint32_t i = 0; i < slot->ref_count; ++i) slot->refs[i]->stamp = 0;
         ctx->list_serial[ctx->ring] = serial;
         ctx->ring = (ctx->ring + 1) % BGL_RING;

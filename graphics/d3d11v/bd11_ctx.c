@@ -271,10 +271,12 @@ static BD12GraphicsPipeline *get_pso(B11Context *ctx)
     for (uint32_t i = 0; i < s->rtv_count; ++i) rt_formats[i] = s->rtv[i] ? ((B11View *)s->rtv[i])->format : 0;
     const uint32_t ds_format = s->dsv ? ((B11View *)s->dsv)->format : 0;
     uint32_t samples = 1;
-    if (s->rtv_count && s->rtv[0]) {
-        B11Obj *r = ((B11View *)s->rtv[0])->resource;
-        if (r && r->kind == B11_TEXTURE) samples = ((B11Texture *)r)->desc.samples;
-    }
+    /* The first bound attachment gives the sample count. A depth- or stencil-only pass has just the DSV; building its
+     * pipeline single-sampled drew at the wrong scale into a multisampled target (Skia's stencil-then-cover paths). */
+    const B11View *sampled = (const B11View *)s->dsv;
+    for (uint32_t i = s->rtv_count; i-- > 0;) if (s->rtv[i]) sampled = (const B11View *)s->rtv[i];
+    if (sampled && sampled->resource && sampled->resource->kind == B11_TEXTURE)
+        samples = ((B11Texture *)sampled->resource)->desc.samples;
     const B11State *blend = (const B11State *)s->blend, *depth = (const B11State *)s->depth,
                    *raster = (const B11State *)s->raster;
     const B11Layout *layout = (const B11Layout *)s->layout;
@@ -952,6 +954,32 @@ static void do_copy(B11Context *ctx, B11Obj *dst_o, uint32_t dst_sub, uint32_t d
     }
 }
 
+/* ResolveSubresource: a multisampled subresource averaged into a single-sampled one (Skia draws the browser's icons
+ * and other paths multisampled and resolves them). A source with one sample is a plain copy. */
+static void do_resolve(B11Context *ctx, B11Obj *dst_o, uint32_t dst_sub, B11Obj *src_o, uint32_t src_sub)
+{
+    if (!dst_o || !src_o || dst_o->kind != B11_TEXTURE || src_o->kind != B11_TEXTURE) return;
+    B11Texture *d = (B11Texture *)dst_o, *s = (B11Texture *)src_o;
+    if (s->desc.samples <= 1) { do_copy(ctx, dst_o, dst_sub, 0, 0, 0, src_o, src_sub, NULL, 0); return; }
+    if (!d->image || !s->image || d->desc.samples > 1 || dst_sub >= d->desc.mips * d->desc.array_size ||
+        src_sub >= s->desc.mips * s->desc.array_size) return;
+    uint32_t dw, dh, dd, sw, sh, sd;
+    texture_extent(d, dst_sub % d->desc.mips, &dw, &dh, &dd);
+    texture_extent(s, src_sub % s->desc.mips, &sw, &sh, &sd);
+    if (d->image->desc.format != s->image->desc.format || dw != sw || dh != sh) {      /* Vulkan needs both the same */
+        static int warned;
+        if (!warned++) fprintf(stderr, "[BD11] ResolveSubresource skipped: format %u %ux%u -> format %u %ux%u\n",
+                               s->desc.format, sw, sh, d->desc.format, dw, dh);
+        return;
+    }
+    if (g_b11_trace_frame >= 0 && (long)ctx->obj.dev->frame == g_b11_trace_frame)
+        fprintf(stderr, "[BD11 RESOLVE] dst=%p %ux%u sub=%u <- src=%p %ux%u x%u sub=%u fmt=%u\n", (void *)d, d->desc.width, d->desc.height,
+                dst_sub, (void *)s, s->desc.width, s->desc.height, s->desc.samples, src_sub, s->desc.format);
+    b11_texture_use(ctx, s, BD12_STATE_RESOLVE_SOURCE);
+    b11_texture_use(ctx, d, BD12_STATE_RESOLVE_DEST);
+    bd12_cmd_resolve_image(b11_cmd(ctx->obj.dev), d->image, dst_sub, s->image, src_sub);
+}
+
 static void do_update(B11Context *ctx, const B11Op *op)
 {
     B11Device *dev = ctx->obj.dev;
@@ -1364,6 +1392,7 @@ static void execute(B11Context *ctx, const B11Op *op)
     case B11_OP_CLEAR_UAV_FLOAT: do_clear_uav(ctx, op, 1); break;
     case B11_OP_CLEAR_DSV: g_b11_stats[ST_CLEAR_DSV]++; do_clear_dsv(ctx, op); break;
     case B11_OP_COPY_RESOURCE: do_copy(ctx, op->obj[0], 0, 0, 0, 0, op->obj[1], 0, NULL, 1); break;
+    case B11_OP_RESOLVE: do_resolve(ctx, op->obj[0], op->a, op->obj[1], op->b); break;
     case B11_OP_COPY_REGION:
         do_copy(ctx, op->obj[0], op->a, op->b, op->c, op->d, op->obj[1], op->e, op->f ? (const uint32_t *)op->data : NULL, !op->f);
         break;
@@ -1814,9 +1843,9 @@ static float B11_MS ctx_get_min_lod(B11Context *c, B11Obj *res) { CTX_GUARD(c); 
 static void B11_MS ctx_resolve(B11Context *c, B11Obj *dst, uint32_t dsub, B11Obj *src, uint32_t ssub, uint32_t fmt)
 {
     CTX_GUARD(c);
-    (void)c; (void)dst; (void)dsub; (void)src; (void)ssub; (void)fmt;
-    static int warned;
-    if (!warned++) fprintf(stderr, "[BD11] ResolveSubresource not implemented yet\n");
+    (void)fmt;                                       /* both textures' own format; typeless ones resolve as created */
+    if (!dst || !src) return;
+    B11Op op = op_new(B11_OP_RESOLVE); op.obj[0] = dst; op.obj[1] = src; op.a = dsub; op.b = ssub; ctx_emit(c, &op);
 }
 
 /* Map / Unmap ------------------------------------------------------------------------------ */

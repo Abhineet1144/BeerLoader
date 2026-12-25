@@ -15,7 +15,7 @@
         }                                                                    \
     } while (0)
 
-uint64_t g_beer_vm_live_bytes; /* normally defined by the loader */
+extern uint64_t g_beer_vm_live_bytes; /* platform/win32_virtual_memory.c */
 typedef struct { uint64_t va, stride; } VaStride;
 typedef struct {
     uint32_t type, flags;
@@ -108,8 +108,16 @@ int main(int argc, char **argv)
     bd12_cmd_copy_buffer(list, vertex, 0, upload, 0, 36);
     bd12_cmd_copy_buffer(list, instances, 0, upload, 256, 64);
     bd12_cmd_transition_buffer(list, out, BD12_STATE_COMMON, BD12_STATE_UNORDERED_ACCESS);
+    /* Builds are ordered only by the application's barriers (D3D12 semantics), so issue the ones a game does.
+     * Builds are also queued (bd12_as_batch_*) and recorded by the next command-list method; the COM layer does
+     * that flush (LIST_CUR in bd12_com_list.c), this test calls the core directly and so flushes itself. */
+    bd12_cmd_uav_barrier_all(list);            /* vertex and instance copies before the builds */
     bd12_cmd_build_as(list, &blas_build);
+    bd12_as_batch_flush(list);
+    bd12_cmd_uav_barrier_all(list);            /* BLAS (and the shared scratch) before the TLAS build */
     bd12_cmd_build_as(list, &tlas_build);
+    bd12_as_batch_flush(list);
+    bd12_cmd_uav_barrier_all(list);            /* TLAS before the ray query */
     bd12_cmd_dispatch(list, pipeline, &push, 1, 1, 1);
     bd12_cmd_transition_buffer(list, out, BD12_STATE_UNORDERED_ACCESS, BD12_STATE_COPY_SOURCE);
     bd12_cmd_copy_buffer(list, readback, 0, out, 0, 16);

@@ -540,3 +540,26 @@ harness `/mnt/hdd2/beer-tools/dxr`, `build.sh` then `dxr <lib.dxil> <dump dir> [
   getenv at the first cache access, while the game's SetEnvironmentVariable goes to the host environment (likely cause, not proven). Now read
   once at load (constructor) and logged (`[SHADER-CACHE] build key`). Not yet confirmed in game (needs a cold and a
   warm launch).
+
+### 2026-12-23 PBZ: BSC split (graphics / ray tracing), cache key confirmed
+
+Bamboo spot, SAMPLER_SETS + RS_HEAP_TLAS + MQ_LANES=0,0, vkcount layer on in all three runs (same session, GPU link
+gen4 x16, user standing still):
+
+| Run | fps (vkcount) | fps (user) |
+|---|---|---|
+| dxil-spirv | 42-43.5 | 45 |
+| BSC graphics, RT libraries on dxil-spirv (`BEER_BSC_LIB=0`) | 45.5-46 | 48 |
+| BSC everything | 45-46 (two 1 s samples at 32) | 46 |
+
+- Per frame, all runs: ~3,100 dispatches (600 direct + 2,500 indirect), ~3,100 compute pipeline binds, ~1,190 barrier
+  calls, ~270 passes.
+- The cache-key fix holds: key 9e151cbf761d70d2 on 12-18 (two launches) and on 12-23 (two launches); a warm launch
+  translated 5 graphics shaders against ~10,400 cold, and the 6-7 s stutter bursts were gone.
+- The 33 fps of the 12-18 warm launches did not come back. Those launches translated 8,415 RT entry points at boot
+  (the game ran its full RT replay); today's and the first 12-18 launch translated ~550. Whether the full replay
+  leaves the game in a slower state with BSC libraries is open; not reproduced.
+- RT libraries are translated on every launch (not in the translation disk cache).
+- Correction (12-23 sweep): the more likely cause of the 12-18 key change is `load_api()` called without `g_lock`
+  inside `disk_cache_build_key` (a thread racing the first dlopen hashes "-" for vkd3d-shader). Not fixed by the
+  option snapshot; still open. See docs/code-sweep-2026-12-23.md.

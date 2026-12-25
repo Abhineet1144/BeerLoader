@@ -48,34 +48,76 @@ static int resource_entry(FILE *f, uint64_t root, uint32_t root_size, uint32_t d
     return 0;
 }
 
+/* One VS_VERSIONINFO node: wLength, wValueLength, wType, UTF-16 key, padding, value, padding, children. Returns the
+ * node's length (wLength); the caller pads to a DWORD boundary between siblings. */
+static size_t version_node(uint8_t *out, const char *key, const void *value, uint16_t value_field, size_t value_bytes,
+                           uint16_t type, const uint8_t *children, size_t children_bytes)
+{
+    size_t at = 6;
+    for (const char *k = key;; ++k) {
+        uint16_t c = (uint8_t)*k;
+        memcpy(out + at, &c, 2); at += 2;
+        if (!*k) break;
+    }
+    at = (at + 3u) & ~(size_t)3u;
+    if (value_bytes) { memcpy(out + at, value, value_bytes); at += value_bytes; }
+    if (children_bytes) { at = (at + 3u) & ~(size_t)3u; memcpy(out + at, children, children_bytes); at += children_bytes; }
+    const uint16_t length = (uint16_t)at;
+    memcpy(out, &length, 2);
+    memcpy(out + 2, &value_field, 2);
+    memcpy(out + 4, &type, 2);
+    return at;
+}
+
+static size_t version_string(uint8_t *out, const char *name, const char *text)
+{
+    uint16_t wide[64];
+    size_t n = 0;
+    for (; text[n] && n < 63; ++n) wide[n] = (uint8_t)text[n];
+    wide[n++] = 0;
+    return version_node(out, name, wide, (uint16_t)n, n * 2, 1, NULL, 0);
+}
+
 int beer_system_version_resource(uint8_t **data, uint32_t *size)
 {
-    static const uint16_t key[] = {
-        'V','S','_','V','E','R','S','I','O','N','_','I','N','F','O',0
-    };
-    enum { fixed_size = 13 * 4 };
-    const size_t header_and_key = 6 + sizeof(key);
-    const size_t value_offset = (header_and_key + 3u) & ~(size_t)3u;
-    const size_t total = value_offset + fixed_size;
-    if (!data || !size || total > UINT16_MAX) return 0;
-
-    uint8_t *block = calloc(1, total);
+    if (!data || !size) return 0;
+    uint8_t *block = calloc(1, 4096);
     if (!block) return 0;
-    const uint16_t length = (uint16_t)total, value_length = fixed_size, type = 0;
-    memcpy(block, &length, 2);
-    memcpy(block + 2, &value_length, 2);
-    memcpy(block + 4, &type, 2);
-    memcpy(block + 6, key, sizeof(key));
 
-    /* VS_FIXEDFILEINFO for the Windows 10 build Beer advertises through its
-     * PEB/version APIs. Keep this metadata coherent with those process fields. */
+    /* VS_FIXEDFILEINFO for the Windows 10 build Beer advertises through its PEB/version APIs. Keep this metadata
+     * coherent with those process fields. */
     const uint32_t fixed[13] = {
         0xFEEF04BDu, 0x00010000u,
         0x000A0000u, 0x4A650000u, /* FileVersion 10.0.19045.0 */
         0x000A0000u, 0x4A650000u, /* ProductVersion 10.0.19045.0 */
         0x0000003Fu, 0, 0x00040004u, 0x00000002u, 0, 0, 0
     };
-    memcpy(block + value_offset, fixed, sizeof(fixed));
+    uint8_t strings[1024] = {0}, table[1100] = {0}, info[1200] = {0}, var[64] = {0}, varinfo[160] = {0};
+    size_t at = 0, n;
+    static const char *const names[][2] = {
+        {"CompanyName", "Microsoft Corporation"}, {"FileVersion", "10.0.19045.0"},
+        {"InternalName", "Windows"}, {"OriginalFilename", "Windows"},
+        {"ProductName", "Microsoft Windows Operating System"}, {"ProductVersion", "10.0.19045.0"},
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(*names); ++i) {
+        n = version_string(strings + at, names[i][0], names[i][1]);
+        at = (at + n + 3u) & ~(size_t)3u;
+    }
+    n = version_node(table, "040904b0", NULL, 0, 0, 1, strings, at);                  /* StringTable */
+    at = (n + 3u) & ~(size_t)3u;
+    n = version_node(info, "StringFileInfo", NULL, 0, 0, 1, table, at);
+    const size_t string_info = n;
+    const uint8_t translation[4] = { 0x09, 0x04, 0xb0, 0x04 };                        /* 0x0409, 1200 */
+    n = version_node(var, "Translation", translation, 4, 4, 0, NULL, 0);
+    at = (n + 3u) & ~(size_t)3u;
+    n = version_node(varinfo, "VarFileInfo", NULL, 0, 0, 1, var, at);
+    const size_t var_info = n;
+
+    uint8_t kids[1500] = {0};
+    size_t k = 0;
+    memcpy(kids + k, info, string_info); k = (k + string_info + 3u) & ~(size_t)3u;
+    memcpy(kids + k, varinfo, var_info); k += var_info;
+    const size_t total = version_node(block, "VS_VERSION_INFO", fixed, sizeof(fixed), sizeof(fixed), 0, kids, k);
     *data = block;
     *size = (uint32_t)total;
     return 1;

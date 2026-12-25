@@ -588,11 +588,8 @@ static u64 __attribute__((ms_abi)) beer_NtSetInformationFile(u64 h, void *iosb, 
 
 static u64 beer_bind_failing_stub(const char *name)
 {
-    if (g_nstubs >= MAX_STUBS) return 0;
-    g_snames[g_nstubs] = strdup(name);
-    emit_impl_thunk(g_nstubs, (u64)win_export_stub_zero);
-    u64 address = (u64)(g_tramp + g_nstubs * THUNK_SZ);
-    g_nstubs++;
+    const u64 address = impl_thunk_new(name, (u64)win_export_stub_zero);
+    if (!address) return 0;
     return address;
 }
 

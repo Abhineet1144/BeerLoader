@@ -10,7 +10,7 @@ points in `loader.c` (`impl_XInputGetState/SetState/GetCapabilities`), remote so
 - **Unix control socket** (`$XDG_RUNTIME_DIR/beer/<pid>.sock`, mode 0600): the pad commands work here like any other.
 - **TCP, for a phone**: start the game with `BEER_PAD_PORT=<port>` (and optionally `BEER_PAD_TOKEN=<secret>`; otherwise a
   random token is printed as `[PAD] ... token xxxx` in the log). Listens on all interfaces. The first message must be
-  `{"cmd":"auth","token":"..."}`; after that only `pad*`, `ping` and `hello` are accepted. The client must send something
+  `{"cmd":"auth","token":"..."}`; after that only `pad*`, `video`, `ping` and `hello` are accepted. The client must send something
   (state or `{"cmd":"ping"}`) at least every 10 s or it is dropped and its buttons release.
 
 Up to 6 remote clients at once. A closed connection releases its inputs and frees its player.
@@ -29,12 +29,32 @@ Loader settings has General / Steam / Input tabs. Input turns the listener on (l
 | `{"cmd":"pad","player":2,...}` | the first pad command may choose player 1..4 (default: first free). Replies carry `"player"` |
 | `{"cmd":"pad_button","name":"a","down":true}` | one button: `a b x y lb rb ls rs back start up down left right` |
 | `{"cmd":"pad_info"}` / `{"cmd":"pad_release"}` | this client's player and rumble / give the controller up |
+| `{"cmd":"pad_token","token":"..."}` | a new pairing code for the running game (local socket only; the manager's "New code") |
 | `{"cmd":"pad_status"}` | all four players (local socket only; the manager uses it) |
 
 Rumble requested by the game is pushed unprompted: `{"event":"rumble","player":1..4,"left":0..65535,"right":0..65535}` (only to clients on that player).
 
 Button mask: DPAD up/down/left/right 0x1/0x2/0x4/0x8, Start 0x10, Back 0x20, LS 0x40, RS 0x80, LB 0x100, RB 0x200,
 A 0x1000, B 0x2000, X 0x4000, Y 0x8000.
+
+## Picture
+
+"Show the game" (the controller screen's settings, off by default) puts the game's picture behind the buttons. It is a second TCP
+connection to the same port: `auth`, then `{"cmd":"video","height":720,"fps":60,"bitrate":15000}` (kbit/s). After the reply the
+connection carries only the picture. Computer to phone, big endian: `u32 size, u32 number, u16 delay in 0.1 ms, u8 type`, then
+the data. Types: 0 `u16 width, u16 height` + H.264 parameter sets, 1 key frame, 2 other frame (Annex B), 3 a text for the user
+(empty: it no longer applies). Phone to computer, five bytes each: `r` / `s` + `u32 number` (received / decoded and given to the
+screen) and `k` + 0 at least every 10 s. One viewer; a newer one replaces it. Not encrypted. No sound.
+
+`platform/beer_live.c` takes frames from the post pass that recordings use (`beer_capture.c`; a recording has priority and the
+picture pauses), scales and reads them back on the GPU, and encodes them with an ffmpeg child: `h264_nvenc`, `h264_vaapi` or `libx264`
+(`BEER_LIVE_ENCODER` forces one). `vulkan_post.c` watches a `VkEvent` per buffer, so a frame leaves when the GPU is done and not at
+the next present. With four frames not yet received, new ones are skipped *before* encoding: no backlog, and no damaged picture.
+Phone: `RemoteVideo.java` (the low-latency decoder when the phone has one). The delay shown ends when the frame is handed to the
+phone's screen and includes the message back; the screen's own refresh is not in it.
+
+Measured 2026-12-26 (RTX 4070 Ti SUPER, Adreno 840 phone, Wi-Fi, Sekiro title screen): 720p60 about 17 ms, 1080p60 22-33 ms, of which
+encoding is 3 and 6 ms. libx264 works through the loader (also as the fallback); vaapi has not been run on a card that has it.
 
 ## Gamepads plugged into this computer
 

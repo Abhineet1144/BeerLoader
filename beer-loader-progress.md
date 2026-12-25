@@ -1,5 +1,116 @@
 # Beer Loader — Active Development Context
 
+## Ulaa runs (2026-12-22, night) - browsing, menus and input work
+
+Supersedes "State and open problem" in the section below. Run with `--no-sandbox` (`--in-process-gpu` is no longer needed).
+Checked on a private headless gamescope display: New Tab page, typing an address, link clicks, wheel, new/closed tabs, DuckDuckGo search,
+main menu, submenu and page context menu.
+
+- No picture: the child window `Chrome_RenderWidgetHostHWND` took the native surface. It is now surfaceless.
+- Tabs crashed ("Aw, Snap"): `GetNamedPipeInfo` was a stub returning FALSE, so Mojo rejected every pipe. It and the pipe process-id calls are real now.
+- Icons missing or a quarter size: BD11 `ResolveSubresource` was missing, and depth/stencil-only MSAA passes got a single-sampled pipeline.
+- Wheel did nothing: `SPI_GETWHEELSCROLLLINES` (0x68) was handled as SPI_GETFLATMENU and returned 0. It is 3 now; flat menu is 0x1022.
+- Menus were drawn over the browser window: a popup owned by the native window with its own swap chain now presents to its own surface
+  (`beer_popup_present`; readback per frame, BD11 only). Glass margins of -1 keep its alpha. `BEER_POPUP_SWAPCHAINS=0` turns it off.
+- `BEER_SHARE_DLLS=1` (opt-in): images of 4 MB and more are shared between processes from a sealed memfd.
+- `BEER_PIPE_EVENTS=1`: timestamped pipe failures, closes, terminations and failed DuplicateHandle calls.
+
+- Separate GPU process: it crashed (null read at chrome.dll+0x6d082ee) because the browser's HWND meant nothing there: `IsWindow` failed and
+  ANGLE made no native window. `platform/win32_shared_windows.inc` shares windows across a process tree (table in a memfd, `_BEER_WINDOWS`);
+  children number HWNDs from their own block. The GPU process presents straight into the browser's X11 window; menus and further windows go to
+  the owner as memfd frames. `BEER_SHARED_WINDOWS=0` turns it off.
+- Black window on the second start: with a saved profile Ulaa shows its profile picker first, opens the browser as a second window and closes
+  the picker, so nothing owned the native surface. `beer_promote_window` gives it to the remaining window that has a swap chain. Test with
+  `ULAA_KEEP=1 private.sh ...` and a click on the profile (424,529); fresh-profile runs never show it.
+- Crash after about a minute: the component updater CHECKs TEB.ReservedForOle (0x1758) -> flags +0x14 == 0x140 (MTA). CoInitializeEx and
+  RoInitialize now fill it. Reproduce in seconds with `--component-updater=initial-delay=5,fast-update`.
+- Wrong hovers and missed clicks: a window-manager resize sent WM_SIZE only, Chromium lays out from WM_WINDOWPOSCHANGED, so the page was scaled
+  into the window. Sent now for windows another process draws. Also: WM_MOUSELEAVE (TrackMouseEvent), MK_* buttons in WM_MOUSEMOVE (drag
+  selection), moves are merged only within one window and not across a click, GetWindowPlacement was a FALSE stub.
+- `beer_virtual_unwind` stops at an unreadable stack pointer instead of faulting (seen once, t64).
+- Typing worked only with Ctrl held, Backspace dead: after Alt+Tab `GetKeyState(VK_MENU)` stayed down (its table is fed by dequeued messages and
+  Alt's release goes to the other window), so keys were Alt+key; Ctrl+Alt is AltGr, which types. WM_KILLFOCUS now clears that table and the first
+  key after a focus change takes Shift/Ctrl/Alt from the X event state (`beer_sync_modifiers`). Test step: `alttab` in private.sh (t69old/t69new).
+- Second window: gets WM_SETFOCUS and is the active/foreground/focus window while it has X focus (only windows with their own swap chain).
+- X11 map/unmap events of a secondary surface were taken for the native window's: closing a second window told the first it was hidden and it
+  stopped drawing. Affected any program with dialogs or a second window.
+- Diagnostics: `BEER_BD11_FRAMELOG=1` also prints every present with time, size and result.
+
+Open:
+- Maximize does nothing: `ShowWindow(SW_MAXIMIZE)` is a plain show.
+- A second window has two title bars (Beer's and Chromium's). Its frames and menus are read back and drawn by the CPU, so it is slower than the first.
+- The Chromium sandbox is off; `CreateWindowStationW` stays fail-closed (section further below).
+- BD11 `GenerateMips` is not implemented. DWrite/ucrtbase still have to be supplied through `BEER_DLL_PATH`.
+- The BD11 resolve/sample-count, wheel, popup, shared-window and focus changes are on by default and have not been tried in a game.
+
+## Ulaa install and browser run (2026-12-22, later) — window opens, GPU init is the blocker
+
+Scope: install Ulaa 2.54.2 (Chromium 159) by running its MSI payload under Beer into the ext4 prefix, then run it from there.
+The NTFS install could not be used (WOF-compressed Locales/*.pak are unreadable through ntfs-3g; ntfs3 refuses the dirty volume, never forced).
+Runs used `--no-sandbox`; with it Chromium did not stop at `CreateWindowStationW` (see the section below).
+
+### Installer (done)
+- New `platform/win32_cabinet.inc`: cabinet.dll FDI (FDICreate/IsCabinet/Copy/Destroy), MSZIP via zlib with the 32 KB dictionary carried over folders; stored folders copied; LZX/Quantum return an FDI error. FDINOTIFICATION uses natural 8-byte alignment on x64 (`BEER_FDI_PACK4=1` selects packed).
+- `LoadLibraryEx` with LOAD_LIBRARY_AS_DATAFILE/IMAGE_RESOURCE (0x2/0x20) now maps the file for resources only and never runs it. Before, `mini_installer.exe` was run as a DLL: ~70 recursive processes, 12+ GB. `BEER_LOADLIBRARY_DATAFILE_AS_MODULE` restores the old path.
+- `SetFileInformationByHandle`: disposition (4/21) is delete-on-close (files and, via rmdir fallback, directories); EndOfFile (6) truncates. Without the truncate every installed file was page padded.
+- GetTokenInformation: TokenUser/Groups/Owner/PrimaryGroup/IntegrityLevel/Type; SID helpers (IsValidSid, EqualSid, ConvertSidToStringSid, ConvertStringSidToSid incl. SDDL aliases WD/BA/AC/ME...); GetNamedSecurityInfoW, BuildTrusteeWithSidW, IsUserAnAdmin (ordinal 680), shlwapi IsOS (437), SHChangeNotify, SHCreateAssociationRegistration.
+- Result: installer exits 0, all file sizes equal the Windows install (chrome.dll 320,548,208). Shortcut creation (IShellLink) fails non-fatally.
+
+### Browser start-up fixes (done)
+- SxS manifest DLL resolution (`<exe dir>/<version>/<version>.manifest` `<file name=.../>`), plain exes importing only UCRT api-sets load a real ucrtbase.
+- Missing exports added in `platform/win32_chromium_compat.inc` (+ table + `win32_module_exports.h`, edited by hand): userenv, dwmapi, DPAPI wrappers (NOT encrypted), oleaut32 type libs and SafeArray/BSTR ordinals (17,18,21,22,77,150,314), user32 pointer/touch/DPI/keyboard-layout/power-setting/IsWindowArranged/NotifyWinEvent, imm32, oleacc, RegNotifyChangeKeyValue, NtQuerySection, RegisterApplicationRestart, GetSystemMetricsForDpi.
+- Window classes: RegisterClass returned atom 1 for every class, so `CreateWindowEx(MAKEINTATOM)` fell back to the last registered class proc (racy across threads, NCCREATE returned 0, "Failed to create a message-only window"). Atoms are now 0xC000+slot and resolve to the class; `window_title_from_wide` ignores integer values.
+- `ConnectNamedPipe` returns FALSE/ERROR_PIPE_CONNECTED when a client already connected (Mojo checks it).
+- NT section handles passed sign-extended (0xFFFFFFFFB30000xx) are normalized.
+- `UpdateProcThreadAttribute` accepts hardening attributes (mitigation policy 0x20007, child-process policy, Win32k filter, ...) as no-ops; PARENT_PROCESS etc. still return 50. Without it every GPU/utility/renderer launch failed (error_code=63).
+- Registry seeding: DNS/tcpip parameter keys (DNS config watch), `HKLM\...\CurrentVersion\Fonts` plus a `C:\Windows\Fonts` in the prefix symlinked from `/mnt/*/Windows/Fonts` (also /media, /run/media). Version resource of kernel32/kernelbase now has StringFileInfo and VarFileInfo\Translation.
+- Real `DWrite.dll` + `ucrtbase.dll` are required: put copies from a Windows System32 in a directory given as `BEER_DLL_PATH` (default `~/.local/share/beer/runtime`). Guest-DLL imports of dwrite.dll now prefer a loaded real module over Beer's "no factory" stub. Without the fonts key DirectWrite had an empty collection and Chromium recursed in default-font creation until the stack overflowed.
+- Test change: `tests/native_loader_contract_test.c` now expects 0x20000 rejected and 0x20007 accepted. `make test-native-loader`, `test-child-startup` and the filesystem policy test pass.
+
+### State and open problem
+- Browser creates the decorated main window (Chrome_WidgetWin_1), loads profile/policy/sign-in, spawns network/storage/renderer children, then exits after ~45 s.
+- Cause: `ui\gl\gl_display.cc:628 Initialization of all (1) EGL display types failed` -> `gl_factory_win.cc:63 NOTREACHED`, SharedImageStub creation fails, "GPU process isn't usable". ANGLE is inside chrome.dll; the API trace shows no attempt to open vk_swiftshader.dll, vulkan-1.dll or d3d11. Same result with `--disable-gpu`, `--use-angle=swiftshader` (+`--enable-unsafe-swiftshader`), `--use-angle=vulkan`, `--in-process-gpu`. `--single-process` crashes early in helper threads (fault at 0x40010110).
+- Next: find which ANGLE display type is requested and why eglInitialize fails before loading anything (try d3d11, `--enable-features`/ANGLE feature overrides, API trace of the GPU thread); then check Beer's vkbridge for ANGLE-Vulkan.
+- Memory: a full run is ~6+ GB; run under `systemd-run --user --scope -p MemoryMax=7G -p MemorySwapMax=0 timeout N ./loader ...`, use `--renderer-process-limit=1 --in-process-gpu`. Uncapped runs earlier took down the desktop session.
+- Housekeeping: `win32_module_exports.h` was edited manually (regenerating with `tools/gen_module_exports.py` may drop lines); Beer should locate DWrite/ucrtbase from the Windows partition itself; nothing is committed.
+
+## Ulaa browser startup (2026-12-22) — window-station isolation missing
+
+- Ulaa launches its Crashpad child with six inherited guest objects and reaches the main browser DLL. No browser-specific code or sandbox-disabling flags were used.
+- The browser then calls `CreateWindowStationW` to initialize its sandbox. Beer now resolves both ANSI and Unicode exports and returns `ERROR_NOT_SUPPORTED` without creating a handle. The browser stops at `chrome.dll+0x146609f` after that error, rather than calling through a null delay import. No window opened.
+- Native and WoW32 `CreateProcessA/W` no longer silently ignore alternate `STARTUPINFO.lpDesktop` assignments. The implicit desktop and explicit `Default` / `WinSta0\Default` remain supported.
+- Continuing with protections intact requires a window-station and desktop backend that actually isolates GUI objects, enforces access, and attaches children to the requested desktop before they run. Allocating a synthetic handle alone does not provide those guarantees.
+- Verified with `make -j5 loader test-input`, `git diff --check`, and a fresh-profile launch. Live diagnostics: `/tmp/beer-desktop-final.FsoL4H/live.log`.
+- Host feasibility: `python3 tools/probe_private_display.py` passed twice on the active Wayland session. A disposable bubblewrap client could query a private Xwayland listener with the correct cookie, but not with a wrong cookie. Host-side pathname and abstract Unix-socket canaries accepted connections outside the namespace and were unreachable inside. The probe needs Xwayland, xauth, xdpyinfo, bubblewrap, and working user/network namespaces; it does not modify the loader or run the browser.
+- Runtime descriptor boundary: child launches with an explicit Win64 handle list now place selected backing fds and the loader control socket in a dense range above stdio, then close all higher fds as the last spawn action. The child restores close-on-exec before running host helpers. Classic launches keep their existing behavior. Strict launches require glibc 2.34+ at build time for the close-from action and fail without it.
+- A real exec regression showed that an unrelated non-CLOEXEC file and Unix socket are absent in the child but remain open in the parent. The child could still use its selected read-only section and send an acknowledgment via the control socket. `make -j5 loader test-input test-child-startup` passed. The fresh Ulaa run installed all six Crashpad handles and still stopped at `CreateWindowStationW` (log: `/tmp/beer-fd-final.YIJO6S/live.log`).
+- Display integration is still open. The probe only tests transport and authentication, not rendering, Windows object ACLs, token restrictions, or alternate desktop assignment. The restricted launcher also needs a filesystem allowlist and must block connections to the host session sockets, not just prevent inheriting their fds. Keep `CreateWindowStationW` fail-closed until those guarantees are backed by runtime enforcement.
+
+## FH6 Windows launch comparison and GDK A/B (2026-12-21) — exit unresolved
+
+- Validated the Windows comparison archive. With Steam running, the direct EXE (`explorer.exe` parent)
+  reportedly reached gameplay, was last seen at 186.1s and was absent by 239.7s. Exact exit time,
+  code and mechanism were not captured. The existing non-Steam shortcut (`steam.exe` parent) retained
+  the same process through 625.1s; this is not proof of continuous gameplay or online success.
+- Same executable hash and executable-only command line. All eight compared module records match
+  across the Windows routes, including both WINMM images. The snapshots were not stage-matched.
+  Working directory, target environment and Steam/GDK/HTTP API outcomes were not captured. Parentage
+  is an observed launch-route difference, not proof of causation.
+- Beer’s installed Microsoft GDK runtime was 10.0.26100.9656; both Windows routes used 10.0.26100.9696.
+  Verified the newer runtime’s exact SHA-256 on the mounted Windows System32 volume (`b35913ae…CF2`).
+  Ran the current loader twice against the matching EXE, changing only the GDK DLL search override.
+  Kept official Beer Steam mode/client visibility, native Xbox settings and the Manager’s default prefix.
+  Both runs loaded the intended DLL via `SEARCH_SYSTEM32` and logged successful process attach.
+- Installed runtime: 199.190s; Windows-matching runtime: 154.850s. Both requested
+  `NtTerminateProcess(self, 0)` on thread 50. All eight/seven observed provider requests got transport
+  replies (33–222/40–230µs); these are not auth success. Detailed HTTP tracing was off. One run per
+  variant does not establish a timing effect, but the exact runtime update alone did not fix the exit.
+  Logs and input hashes: `/mnt/hdd2/beer-trace/fh6-gdk-dec21.jqBndk9X/`. Temporary override removed;
+  installed DLL unchanged. No loader, ownership, authentication or shutdown behavior changed.
+- Next comparison: capture exact Windows direct exit status/time and match the real working directory
+  and observable startup settings between routes before testing another compatibility hypothesis.
+  Do not infer a Windows self-exit or treat a fabricated parent/shortcut identity as a valid test.
+
 ## FH6 native process-query ABI repair (2026-12-12) — exit unresolved
 
 - User requested reverse engineering of incorrectly supplied runtime values. Audited actual Windows API
@@ -8154,3 +8265,26 @@ file `e` appeared in PBZ's platform/steam during these runs (likely the same pat
 - Diagnostics: `BEER_VEH_LOG=1` (every vectored dispatch, registers of guest AVs, NULL-call frames),
   `BEER_MSGBOX_DUMP_IMAGE=<dir>`, `BEER_FAULT_NODEFER=1`, `BEER_VKERR_ALL=1` (noisy: void commands log garbage),
   `[UNHANDLED]` lines now show the faulting code bytes, `BEER_SYSCALL_HOST_STATS` logs host calls re-run natively.
+
+### 2026-12-24: Chained Together Steam start-up, Sekiro callback stack, RE8 1.3x image quality
+- **Chained Together (UE 5.3, unsteam): SteamAPI_Init failed in every run** on `STEAMAPPLIST_INTERFACE_VERSION001`
+  (not served, `[STEAM] unsupported interface`), so every later interface accessor logged `[S_API FAIL] ... before
+  SteamAPI_Init succeeded`. One run (12-23 02:36) then died 92 s in with an access violation reading 0 at img+0x374ce5e
+  (GameThread; an interface accessor's object dereferenced). `impl_SteamInternal_CreateInterface` now serves
+  `steamapplist` through the offline object. Result: no `S_API FAIL` lines, menu shows Leaderboard/Workshop, 150 s clean.
+- **Sekiro: jump to 0x555500000000 on the main thread (12-23 02:34)**, in the window procedure's WM_TIMER handling,
+  3.5 min in. The dump has window-procedure frames inside the host-call stack region that `call_guest_callback6`'s
+  frames were using. Bug found by reading: `beer_prepare_direct_guest_resume` set `g_host_call_stack_top` back to its
+  real value on every guest unwind that resumes on the guest stack, also when the resume is inside a callback that
+  `call_guest_callback6` runs on the guest stack. The callback's host frames are still live then, and the next API call
+  from the callback ran over them. Fixed: a per-thread list of live callbacks (guest stack start + lowered top); a resume
+  inside one keeps that callback's top. The "already on the host-call stack" test there also covers the whole stack
+  now, not only the part below a lowered top. `BEER_EXCEPTION_DIAGNOSTICS` prints "N of M callbacks live".
+  **Not reproduced**: two runs (5.5 min at the title without the pad port; 4.5 min to gameplay with a simulated remote
+  controller) had no crash and no unwind inside a callback, so the fix is unproven for this crash. No Windows
+  cross-compiler on this PC for a synthetic test. Open lead if it returns: a fault taken in host code on the host-call
+  stack whose vectored handler calls an API from the signal stack enters the trampoline as outermost at the real top.
+- **RE8 Xid 109 hang** (three times on 12-23): RT on + `ImageQualityRate=1.3`, stuck in compute `eca0c15f9fa350f2`
+  (32535x1x1) after `d91ee10add7210bb`: the 2026-11-13 bug. All loops in that shader are bounded, so a bad resource or
+  descriptor is suspected. 1.0x ran 300 s clean. Not the remote controller, not the read-only games drive.
+  `config.ini` is at 1.0 (original saved in `/mnt/hdd2/beer-backup/re8-config.ini.20261223-iq13`).

@@ -57,6 +57,8 @@ int beer_gamepad_sources(int player, uint32_t *source_mask);
  * thread whenever a player's rumble changes; they must not block. */
 void beer_gamepad_set_vibration(int player, uint16_t left, uint16_t right);
 void beer_gamepad_get_vibration(int player, uint16_t *left, uint16_t *right);
+/* Called, from the source's thread, after a controller source connected or disconnected. */
+void beer_gamepad_set_device_hook(void (*hook)(void));
 void beer_gamepad_add_vibration_hook(void (*hook)(int player, uint16_t left, uint16_t right));
 
 #endif

@@ -41,8 +41,9 @@ loader.o: loader.c platform/beer_env.h graphics/d3d11/d3d11_compat.h \
  platform/steam_networking_identity.h platform/beer_steam_networking.h \
  platform/win32_steam_networking.inc platform/win32_wmi.inc \
  platform/win32_wic.inc platform/win32_d2d1.inc platform/win32_tsf.h \
- platform/win32_format_message.inc platform/win32_thread_suspend.inc \
- platform/win32_full_path.h platform/win32_sddl.h \
+ platform/win32_format_message.inc platform/win32_shared_windows.inc \
+ platform/win32_thread_suspend.inc platform/win32_full_path.h \
+ platform/win32_pipe_io.inc platform/win32_sddl.h \
  platform/win32_advapi_misc.inc platform/win32_controls.inc \
  platform/win32_treeview.inc platform/win32_ownerdraw.inc \
  platform/win32_subclass.inc platform/win32_mm_timer.inc \
@@ -51,7 +52,8 @@ loader.o: loader.c platform/beer_env.h graphics/d3d11/d3d11_compat.h \
  platform/win32_display_config.inc platform/win32_nvapi.inc \
  platform/../graphics/d3d12v/bd12_cuda.h platform/win32_ngx.inc \
  platform/win32_d3dkmt.inc platform/win32_file_search.inc \
- platform/win32_missing_exports.inc platform/win32_file_stream.inc \
+ platform/win32_cabinet.inc platform/win32_missing_exports.inc \
+ platform/win32_chromium_compat.inc platform/win32_file_stream.inc \
  platform/win32_ftm.inc platform/win32_credentials.inc \
  platform/win32_service_manager.inc platform/win32_alpc_attributes.inc \
  platform/win32_native_info.inc platform/win32_native_sync.inc \
@@ -156,8 +158,10 @@ platform/win32_wic.inc:
 platform/win32_d2d1.inc:
 platform/win32_tsf.h:
 platform/win32_format_message.inc:
+platform/win32_shared_windows.inc:
 platform/win32_thread_suspend.inc:
 platform/win32_full_path.h:
+platform/win32_pipe_io.inc:
 platform/win32_sddl.h:
 platform/win32_advapi_misc.inc:
 platform/win32_controls.inc:
@@ -175,7 +179,9 @@ platform/../graphics/d3d12v/bd12_cuda.h:
 platform/win32_ngx.inc:
 platform/win32_d3dkmt.inc:
 platform/win32_file_search.inc:
+platform/win32_cabinet.inc:
 platform/win32_missing_exports.inc:
+platform/win32_chromium_compat.inc:
 platform/win32_file_stream.inc:
 platform/win32_ftm.inc:
 platform/win32_credentials.inc:

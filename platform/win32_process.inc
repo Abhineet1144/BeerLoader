@@ -59,11 +59,13 @@ static int beer_pid_is_loader(pid_t pid)
 /* ---- Process handles ---- */
 #define BEER_PROC_HANDLE_BASE 0x35000000u   /* below 0x80000000: see SEM_HANDLE_BASE in loader.c */
 #define BEER_SNAP_HANDLE_BASE 0x36000000u
-#define BEER_MAX_PROCS 128
+#define BEER_MAX_PROCS 4096                 /* handles, not processes: Chromium duplicates a child's handle many times */
+#define BEER_PROC_HANDLE(id) (BEER_PROC_HANDLE_BASE + (u32)(id) * 4u)   /* multiples of 4, as NT's */
+#define BEER_PROC_ID(handle) (((u32)(handle) - BEER_PROC_HANDLE_BASE) / 4u)
 #define BEER_MAX_SNAPS 32
 #define BEER_SNAP_MAX_ENTRIES 128
 
-typedef struct { int used; pid_t pid; int child; int exited; u32 exit_code; u64 control; } BeerProc;
+typedef struct { int used; pid_t pid; int child; int exited; u32 exit_code; u64 control, cycles; } BeerProc;
 static BeerProc g_procs[BEER_MAX_PROCS];
 static pthread_mutex_t g_proc_mtx = PTHREAD_MUTEX_INITIALIZER;
 
@@ -76,8 +78,8 @@ static BeerProc *beer_proc_from_handle(u64 h)
 {
     u32 hv = (u32)h;
     if (h >> 32 || (hv & 0xFF000000u) != BEER_PROC_HANDLE_BASE) return NULL;
-    u32 id = hv - BEER_PROC_HANDLE_BASE;
-    return id < BEER_MAX_PROCS && g_procs[id].used ? &g_procs[id] : NULL;
+    u32 id = BEER_PROC_ID(hv);
+    return !(hv & 3u) && id < BEER_MAX_PROCS && g_procs[id].used ? &g_procs[id] : NULL;
 }
 
 static BeerSnapshot *beer_snap_from_handle(u64 h)
@@ -95,11 +97,34 @@ static u64 beer_proc_alloc(pid_t pid, int child)
         if (g_procs[id].used) continue;
         g_procs[id] = (BeerProc){ .used = 1, .pid = pid, .child = child };
         pthread_mutex_unlock(&g_proc_mtx);
-        return (u64)(BEER_PROC_HANDLE_BASE + id);
+        return (u64)BEER_PROC_HANDLE(id);
     }
     pthread_mutex_unlock(&g_proc_mtx);
     g_last_error = 4;   /* ERROR_TOO_MANY_OPEN_FILES */
     return 0;
+}
+
+/* A new handle to process `pid`. When it is a Beer child we hold a handle to, the new one shares its control channel, so
+ * its exit code, TerminateProcess and remote operations keep working after the first handle is closed. */
+static u64 beer_proc_open(pid_t pid)
+{
+    const u64 handle = beer_proc_alloc(pid, 0);
+    if (!handle) return 0;
+    BeerProc *p = &g_procs[BEER_PROC_ID(handle)];
+    pthread_mutex_lock(&g_proc_mtx);
+    for (u32 id = 0; id < BEER_MAX_PROCS; ++id)
+        if (g_procs[id].used && g_procs[id].pid == pid && g_procs[id].control && beer_child_retain(g_procs[id].control)) {
+            p->child = 1;
+            p->control = g_procs[id].control;
+            break;
+        }
+    pthread_mutex_unlock(&g_proc_mtx);
+    return handle;
+}
+static u64 beer_proc_duplicate(u64 handle)
+{
+    BeerProc *p = beer_proc_from_handle(handle);
+    return p ? beer_proc_open(p->pid) : 0;
 }
 
 static int beer_proc_handle_pid(u64 handle)
@@ -173,6 +198,7 @@ static int beer_proc_terminate(u64 h, u32 code)
 {
     BeerProc *p = beer_proc_from_handle(h);
     if (!p) { g_last_error = 6; return 0; }
+    beer_pipe_event("terminate child", h, p->pid, 1);
     if (p->control) {
         int error = beer_child_terminate(p->control, code);
         if (error) { g_last_error = error; return 0; }
@@ -264,8 +290,8 @@ static int beer_builtin_console_tool(const char *name, const char *command_line,
     u64 process = beer_proc_alloc(getpid(), 0);
     u64 thread = event_alloc(1, 1);
     if (!process) return -1;
-    g_procs[process - BEER_PROC_HANDLE_BASE].exited = 1;
-    g_procs[process - BEER_PROC_HANDLE_BASE].exit_code = exit_code;
+    g_procs[BEER_PROC_ID(process)].exited = 1;
+    g_procs[BEER_PROC_ID(process)].exit_code = exit_code;
     if (info) {
         memcpy(info + 0, &process, 8);
         memcpy(info + 8, &thread, 8);
@@ -283,88 +309,307 @@ static int beer_builtin_console_tool(const char *name, const char *command_line,
  * process lets go of it. */
 typedef struct { int used, fd, refs, shared; char name[128]; char path[320]; } BeerPipeListener;
 typedef struct { u8 is_pipe, server, connected, nowait; int listener; } BeerPipeInfo;
-static BeerPipeListener g_pipe_listeners[32];
+#define BEER_PIPE_LISTENERS 1024            /* Chromium keeps one or more per child process */
+static BeerPipeListener g_pipe_listeners[BEER_PIPE_LISTENERS];
 static BeerPipeInfo g_pipe_info[MAX_FHANDLES];
 static pthread_mutex_t g_pipe_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+enum { BEER_EXTENDED_STARTUPINFO = 0x80000, BEER_STARTUPINFOEX64_SIZE = 112,
+       BEER_ATTR_HANDLE_LIST = 0x20002, BEER_ATTR_MAX = 64 };
+#define BEER_ATTR_LIST_MAGIC UINT64_C(0x4250524f43415454)
+typedef struct { u64 attribute, value, size; } BeerProcessAttribute;
+typedef struct {
+    u64 magic;
+    u32 capacity, count;
+    BeerProcessAttribute entries[];
+} BeerProcessAttributeList;
+typedef struct { u32 count; u64 handles[BEER_MAX_INHERITABLE]; } BeerHandleList;
+
+static int beer_process_read(const void *source, void *target, size_t size)
+{
+    struct iovec local = {target, size}, remote = {(void *)source, size};
+    return source && process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == (ssize_t)size;
+}
+
+/* The loader's built-in redirected standard streams are backed by host fd 0/1/2.
+ * Unlike a console pseudo handle, a disk/pipe stream can be inherited. */
+static int beer_inheritable_std_fd(u64 handle)
+{
+    if (handle > (u64)-10 || handle < (u64)-12) return -1;
+    int fd = (int)((u64)-10 - handle);
+    struct stat st;
+    if (fstat(fd, &st) != 0) return -1;
+    return S_ISREG(st.st_mode) || S_ISBLK(st.st_mode) || S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode) ? fd : -1;
+}
+
+static u64 __attribute__((ms_abi, target("sse2")))
+beer_InitializeProcThreadAttributeList(BeerProcessAttributeList *list, u32 count,
+                                       u32 flags, size_t *size)
+{
+    if (!size || flags || !count || count > BEER_ATTR_MAX) { g_last_error = 87; return 0; }
+    const size_t required = sizeof(*list) + count * sizeof(BeerProcessAttribute);
+    const size_t capacity = list ? *size : 0;
+    *size = required;
+    if (!list || capacity < required) { g_last_error = 122; return 0; }
+    memset(list, 0, required);
+    list->magic = BEER_ATTR_LIST_MAGIC;
+    list->capacity = count;
+    return 1;
+}
+
+static int beer_process_attribute_header(const BeerProcessAttributeList *list)
+{
+    return list->magic == BEER_ATTR_LIST_MAGIC && list->capacity &&
+           list->capacity <= BEER_ATTR_MAX && list->count <= list->capacity;
+}
+
+static u64 __attribute__((ms_abi))
+beer_UpdateProcThreadAttribute(BeerProcessAttributeList *list, u32 flags, u64 attribute,
+                               const void *value, size_t size, void *previous, size_t *returned)
+{
+    if (!list || !beer_process_attribute_header(list) || flags || previous || returned) {
+        g_last_error = 87;
+        return 0;
+    }
+    /* Process hardening attributes (mitigation policy, child-process policy, Win32k filter, desktop-app policy, job list,
+     * protection level, preferred node) describe restrictions Beer does not enforce: accepted, with no effect.
+     * Chromium sets the mitigation policy on every child process it starts. */
+    if (attribute == 0x20007 || attribute == 0x2000E || attribute == 0x2000F || attribute == 0x20010 ||
+        attribute == 0x20012 || attribute == 0x2000D || attribute == 0x2000B || attribute == 0x20004)
+        return value ? 1 : (g_last_error = 87, 0);
+    if (attribute != BEER_ATTR_HANDLE_LIST) { g_last_error = 50; return 0; }
+    if (!value || !size || size % sizeof(u64) || size > BEER_MAX_INHERITABLE * sizeof(u64)) {
+        g_last_error = 87;
+        return 0;
+    }
+    for (u32 i = 0; i < list->count; ++i)
+        if (list->entries[i].attribute == attribute) { g_last_error = 183; return 0; }
+    if (list->count == list->capacity) { g_last_error = 122; return 0; }
+    /* Windows requires the attribute value to stay alive until list deletion. */
+    list->entries[list->count++] = (BeerProcessAttribute){attribute, (uintptr_t)value, size};
+    return 1;
+}
+
+static void __attribute__((ms_abi)) beer_DeleteProcThreadAttributeList(BeerProcessAttributeList *list)
+{
+    if (list) list->magic = 0; /* the caller still owns the buffer */
+}
+
+/* A successful return with *selected == NULL means regular inheritance. */
+static int beer_startup_handle_list(const u8 *startup, u32 flags, int inherit,
+                                    BeerHandleList *snapshot, const BeerHandleList **selected)
+{
+    *selected = NULL;
+    if (!(flags & BEER_EXTENDED_STARTUPINFO)) return 1;
+    u32 cb;
+    const BeerProcessAttributeList *list;
+    if (!beer_process_read(startup, &cb, sizeof(cb)) || cb != BEER_STARTUPINFOEX64_SIZE ||
+        !beer_process_read(startup + 104, &list, sizeof(list))) return 0;
+    if (!list) return 1;
+    BeerProcessAttributeList header;
+    if (!beer_process_read(list, &header, sizeof(header)) || !beer_process_attribute_header(&header)) return 0;
+    if (!header.count) return 1;
+    BeerProcessAttribute entry;
+    if (header.count != 1 || !inherit || !beer_process_read(list->entries, &entry, sizeof(entry)) ||
+        entry.attribute != BEER_ATTR_HANDLE_LIST || !entry.size || entry.size % sizeof(u64) ||
+        entry.size > sizeof(snapshot->handles) ||
+        !beer_process_read((const void *)(uintptr_t)entry.value, snapshot->handles, entry.size)) return 0;
+    snapshot->count = (u32)(entry.size / sizeof(u64));
+    for (u32 i = 0; i < snapshot->count; ++i) {
+        const u64 h = snapshot->handles[i];
+        if (!h || h >= UINT64_MAX - 1 ||
+            (!handle_is_inheritable(h) && beer_inheritable_std_fd(h) < 0)) return 0;
+        for (u32 j = 0; j < i; ++j) if (snapshot->handles[j] == h) return 0;
+    }
+    *selected = snapshot;
+    return 1;
+}
 
 /* ---- Handle inheritance across processes ----
  * CreateProcess(bInheritHandles=TRUE) hands every handle marked inheritable to the child under the same value, as
  * Windows does. Each Win32 process is its own loader, so the objects are carried over host mechanisms:
  *   events          -> the event moves to a shared page (memfd) both processes map; futex waits across processes;
  *   files, pipes    -> the descriptor itself (a named-pipe server instance brings its listening socket);
+ *   sections        -> the shared backing descriptor and section access metadata;
  *   process handles -> the process id.
  * The child learns them from BEER_INHERITED_HANDLES ("E:handle:fd:manual", "F:handle:fd:pipe:server:connected:
- * nowait:path", "P:handle:pid", comma separated) and installs them before the program starts (beer_inherit_install).
- * Descriptors are placed at fixed numbers from BEER_INHERIT_FD_BASE in the child. Handle kinds without a host
- * counterpart (threads, mutexes, semaphores, mappings) are not carried over and are reported. */
+ * nowait + 2 * overlapped:path", "P:handle:pid", comma separated) and installs them before the program starts (beer_inherit_install).
+ * Legacy inheritance uses high child fds. Explicit lists pack fds from 3 so the final spawn action can
+ * close all ambient fds above the explicitly placed handles and private control socket. Handle kinds without a host
+ * counterpart (threads, mutexes, semaphores) are not carried over and are reported. */
 #define BEER_INHERIT_FD_BASE 500
+#define BEER_INHERIT_PIN_BASE (BEER_INHERIT_FD_BASE + BEER_MAX_INHERITABLE + 32)
 /* The host descriptor a 32-bit program made its standard stream `i` (MSVCRT _dup2 onto 0/1/2 also sets the process's
  * standard handle, which a child started by CreateProcess gets), or -1 for the loader's own (wow32.inc). */
 static int w32_child_std_fd(int i);
 static int w32_child_std_dup(int i);
-typedef struct { char *env; posix_spawn_file_actions_t actions; int actions_ready; } BeerInherit;
+typedef struct {
+    char *env;
+    posix_spawn_file_actions_t actions;
+    int actions_ready;
+    int pin_base, control_destination;
+    int pinned[BEER_MAX_INHERITABLE];
+    u32 pinned_count;
+} BeerInherit;
 
-static int beer_inherit_prepare(BeerInherit *inherit)
+static int beer_inherit_add_fd(BeerInherit *inherit, int fd, int destination, int strict)
+{
+    if (strict) {
+        /* Pin the backing until spawn, outside the range of child dup2 targets. */
+        fd = fcntl(fd, F_DUPFD_CLOEXEC, inherit->pin_base);
+        if (fd < 0) return 0;
+        inherit->pinned[inherit->pinned_count++] = fd;
+    }
+    return posix_spawn_file_actions_adddup2(&inherit->actions, fd, destination) == 0;
+}
+
+/* A handle's cross-process form (see above), naming its descriptor `number`: 1 with *fd the descriptor to pass (-1 for
+ * none; the caller closes it when *owned), 0 when this kind of handle has none, -1 for an invalid handle. */
+static int beer_handle_describe(u64 h, int number, int minimum_fd, char *entry, size_t size, int *fd, int *owned)
+{
+    *fd = -1;
+    *owned = 0;
+    const int eid = event_id_from_handle(h);
+    if (eid >= 0) {
+        *fd = event_make_shared(eid);
+        if (*fd < 0) return -1;
+        snprintf(entry, size, "E:%llx:%d:%d", (unsigned long long)h, number, g_events[eid].manual_reset);
+        return 1;
+    }
+    const int file = fh_get(h);
+    if (file >= 0) {
+        const u32 id = fh_index(h);
+        const BeerPipeInfo *pipe = &g_pipe_info[id];
+        const char *path = "";
+        if (pipe->is_pipe && pipe->server) {
+            pthread_mutex_lock(&g_pipe_mtx);
+            g_pipe_listeners[pipe->listener].shared = 1;
+            path = g_pipe_listeners[pipe->listener].path;
+            pthread_mutex_unlock(&g_pipe_mtx);
+        }
+        /* The guest-visible name travels hex encoded (it holds ':' and possibly ','). */
+        char guest_hex[2 * 520 + 1] = "";
+        pthread_mutex_lock(&g_fh_mtx);
+        for (size_t k = 0; g_fh_guest_path[id][k] && k < 520; ++k)
+            snprintf(guest_hex + 2 * k, 3, "%02x", (u8)g_fh_guest_path[id][k]);
+        pthread_mutex_unlock(&g_fh_mtx);
+        *fd = file;
+        snprintf(entry, size, "F:%llx:%d:%d:%d:%d:%d:%s:%s", (unsigned long long)h, number, pipe->is_pipe, pipe->server,
+                 pipe->connected, pipe->nowait | (fh_is_async(h) ? 2 : 0), guest_hex, path);
+        return 1;
+    }
+    const int pid = h == (u64)-1 ? (int)getpid() : beer_proc_handle_pid(h);
+    if (pid > 0) {
+        snprintf(entry, size, "P:%llx:%d", (unsigned long long)h, pid);
+        return 1;
+    }
+    BeerSectionTransfer section;
+    const int exported = beer_nt_section_export(h, minimum_fd, fd, &section);
+    if (exported <= 0) return exported;
+    *owned = 1;
+    snprintf(entry, size, "S:%llx:%d:%zu:%x:%x:%x:%u", (unsigned long long)h, number, section.size, section.protection,
+             section.attributes, section.access, section.restricted);
+    return 1;
+}
+
+/* Return a Win32 error, or zero when the spawn actions are ready. */
+static u32 beer_inherit_prepare(BeerInherit *inherit, const BeerHandleList *selected, const u64 *standard)
 {
     memset(inherit, 0, sizeof(*inherit));
-    if (posix_spawn_file_actions_init(&inherit->actions) != 0) return 0;
+    if (posix_spawn_file_actions_init(&inherit->actions) != 0) return 8;
     inherit->actions_ready = 1;
     size_t cap = 65536, used = 0;
     inherit->env = malloc(cap);
-    if (!inherit->env) return 0;
+    if (!inherit->env) return 8;
     used += (size_t)snprintf(inherit->env, cap, "BEER_INHERITED_HANDLES=");
     u64 handles[BEER_MAX_INHERITABLE];
-    pthread_mutex_lock(&g_inheritable_mtx);
-    const u32 count = g_inheritable_count;
-    memcpy(handles, g_inheritable, count * sizeof(*handles));
-    pthread_mutex_unlock(&g_inheritable_mtx);
-    int next_fd = BEER_INHERIT_FD_BASE, entries = 0;
-    for (u32 i = 0; i < count && used + 1600 < cap; ++i) {
+    u32 count;
+    if (selected) {
+        count = selected->count;
+        memcpy(handles, selected->handles, count * sizeof(*handles));
+    } else {
+        pthread_mutex_lock(&g_inheritable_mtx);
+        count = g_inheritable_count;
+        memcpy(handles, g_inheritable, count * sizeof(*handles));
+        pthread_mutex_unlock(&g_inheritable_mtx);
+    }
+    int next_fd = selected ? BEER_CHILD_TRANSFER_BASE : BEER_INHERIT_FD_BASE, entries = 0;
+    /* Include the control destination: no dup2 may overwrite a later source. */
+    inherit->pin_base = selected ? next_fd + (int)count + 1 : BEER_INHERIT_PIN_BASE;
+    for (u32 i = 0; i < count; ++i) {
+        if (used + 1600 >= cap) {
+            if (selected) return 8;
+            break;
+        }
         const u64 h = handles[i];
         char entry[1500];
         entry[0] = 0;
-        const int eid = event_id_from_handle(h);
-        const int fd = eid < 0 ? fh_get(h) : -1;
-        if (eid >= 0) {
-            const int shared = event_make_shared(eid);
-            if (shared < 0) continue;
-            posix_spawn_file_actions_adddup2(&inherit->actions, shared, next_fd);
-            snprintf(entry, sizeof(entry), "E:%llx:%d:%d", (unsigned long long)h, next_fd++, g_events[eid].manual_reset);
-        } else if (fd >= 0) {
-            const u32 id = fh_index(h);
-            const BeerPipeInfo *pipe = &g_pipe_info[id];
-            const char *path = "";
-            if (pipe->is_pipe && pipe->server) {
-                pthread_mutex_lock(&g_pipe_mtx);
-                g_pipe_listeners[pipe->listener].shared = 1;
-                path = g_pipe_listeners[pipe->listener].path;
-                pthread_mutex_unlock(&g_pipe_mtx);
-            }
-            /* The guest-visible name travels hex encoded (it holds ':' and possibly ','). */
-            char guest_hex[2 * 520 + 1] = "";
-            pthread_mutex_lock(&g_fh_mtx);
-            for (size_t k = 0; g_fh_guest_path[id][k] && k < 520; ++k)
-                snprintf(guest_hex + 2 * k, 3, "%02x", (u8)g_fh_guest_path[id][k]);
-            pthread_mutex_unlock(&g_fh_mtx);
-            posix_spawn_file_actions_adddup2(&inherit->actions, fd, next_fd);
-            snprintf(entry, sizeof(entry), "F:%llx:%d:%d:%d:%d:%d:%s:%s", (unsigned long long)h, next_fd++,
-                     pipe->is_pipe, pipe->server, pipe->connected, pipe->nowait, guest_hex, path);
-        } else if (beer_proc_handle_pid(h) > 0) {
-            snprintf(entry, sizeof(entry), "P:%llx:%d", (unsigned long long)h, beer_proc_handle_pid(h));
-        } else {
-            fprintf(stderr, "[PROCESS] inheritable handle 0x%llx has no cross-process form; the child does not get it\n",
-                    (unsigned long long)h);
+        int std_fd = selected ? beer_inheritable_std_fd(h) : -1;
+        if (std_fd >= 0) {
+            if (!beer_inherit_add_fd(inherit, std_fd, std_fd, 1)) return 8;
             continue;
+        }
+        int fd, owned;
+        const int described = beer_handle_describe(h, next_fd, inherit->pin_base, entry, sizeof(entry), &fd, &owned);
+        if (described <= 0) {
+            fprintf(stderr, "[PROCESS] inheritable handle 0x%llx has no cross-process form\n", (unsigned long long)h);
+            if (selected) return described < 0 ? 6 : 50;
+            continue;
+        }
+        if (fd >= 0) {
+            if (owned) inherit->pinned[inherit->pinned_count++] = fd;
+            if (!beer_inherit_add_fd(inherit, fd, next_fd, selected != NULL && !owned)) {
+                if (selected || owned) return 8;
+                continue;
+            }
+            ++next_fd;
         }
         used += (size_t)snprintf(inherit->env + used, cap - used, "%s%s", entries++ ? "," : "", entry);
     }
+    if (standard) {
+        u64 slots[3] = {0};
+        for (unsigned i = 0; i < 3; ++i) {
+            const u64 h = standard[i];
+            if (h == (u64)-1) slots[i] = h;
+            for (u32 j = 0; j < count; ++j)
+                if (handles[j] == h) slots[i] = h;
+        }
+        snprintf(inherit->env + used, cap - used, "%sT:%llx:%llx:%llx", entries ? "," : "",
+                 (unsigned long long)slots[0], (unsigned long long)slots[1], (unsigned long long)slots[2]);
+    }
     fprintf(stderr, "[PROCESS] handing %d inherited handle(s) to the child: %s\n", entries,
             inherit->env + strlen("BEER_INHERITED_HANDLES="));
-    return 1;
+    inherit->control_destination = selected ? next_fd : -1;
+    return 0;
+}
+
+/* Finalize after all other spawn actions; never enumerate the parent's fd table,
+ * which would miss descriptors another thread opens between enumeration and spawn. */
+static u32 beer_process_prepare_child(BeerChildLaunch *launch, posix_spawn_file_actions_t *actions,
+                                      const BeerInherit *selected)
+{
+    if (!selected)
+        return beer_child_prepare(launch, actions, BEER_INHERIT_FD_BASE + BEER_MAX_INHERITABLE + 16, -1) ? 0 : 8;
+#if defined(__GLIBC__)
+#if __GLIBC_PREREQ(2, 34)
+    const int destination = selected->control_destination;
+    if (!beer_child_prepare(launch, actions, selected->pin_base, destination)) return 8;
+    if (posix_spawn_file_actions_addclosefrom_np(actions, destination + 1)) {
+        beer_child_discard(launch);
+        return 8;
+    }
+    return 0;
+#else
+    return 50; /* Do not spawn with ambient fds if close-from is unavailable. */
+#endif
+#else
+    return 50;
+#endif
 }
 static void beer_inherit_release(BeerInherit *inherit)
 {
     if (inherit->actions_ready) posix_spawn_file_actions_destroy(&inherit->actions);
+    for (u32 i = 0; i < inherit->pinned_count; ++i) close(inherit->pinned[i]);
     free(inherit->env);
 }
 /* The parent's environment, without an inherited-handle list or image name of its own, plus `extra` and `image`
@@ -373,7 +618,7 @@ static char **beer_inherit_environment(const char *extra, const char *image)
 {
     size_t n = 0;
     while (environ[n]) ++n;
-    char **env = calloc(n + 7, sizeof(*env));
+    char **env = calloc(n + 8, sizeof(*env));
     if (!env) return NULL;
     size_t k = 0;
     for (size_t i = 0; i < n; ++i)
@@ -382,7 +627,10 @@ static char **beer_inherit_environment(const char *extra, const char *image)
             strncmp(environ[i], "_BEER_PRIMARY_TOKEN=", 20) &&
             strncmp(environ[i], "_BEER_IMAGE_NAME=", 17) &&
             strncmp(environ[i], "_BEER_GUEST_STDOUT=", 19) &&
+            strncmp(environ[i], "_BEER_WINDOWS=", 14) &&
             strncmp(environ[i], "_BEER_INHERIT_CWD=", 18)) env[k++] = environ[i];
+    char *windows = beer_shared_windows_env();
+    if (windows) env[k++] = windows;
     if (extra) env[k++] = (char *)extra;
     if (image) env[k++] = (char *)image;
     env[k++] = beer_process_elevated() ? "_BEER_PRIMARY_TOKEN=1" : "_BEER_PRIMARY_TOKEN=0";
@@ -390,6 +638,95 @@ static char **beer_inherit_environment(const char *extra, const char *image)
     env[k++] = "_BEER_INHERIT_CWD=1";   /* keep the directory it is spawned in (lpCurrentDirectory or ours) */
     env[k] = NULL;
     return env;
+}
+
+/* Installs one described handle. received < 0: an inherited one, at its original value, with the descriptor number in
+ * the description. Otherwise `received` is the descriptor and the handle gets a value of this process's own (process
+ * descriptions have no descriptor: pass INT_MAX). Returns the handle, or 0 with a received descriptor still open. */
+static u64 beer_handle_install(const char *item, int received)
+{
+    unsigned long long h = 0;
+    int fd = -1, a = 0, b = 0, c = 0, d = 0, pid = 0, consumed = 0;
+    const int inherited = received < 0;
+    BeerSectionTransfer section;
+    if (item[0] == 'E' && sscanf(item, "E:%llx:%d:%d", &h, &fd, &a) == 3)
+        return !inherited ? event_adopt_shared(received, a) : event_install_shared(h, fd, a) ? h : 0;
+    if (item[0] == 'S' && sscanf(item, "S:%llx:%d:%zu:%x:%x:%x:%u", &h, &fd, &section.size, &section.protection,
+                                 &section.attributes, &section.access, &section.restricted) == 7) {
+        if (!inherited) return beer_nt_section_adopt(received, &section);
+        if (fd < BEER_CHILD_TRANSFER_BASE || fd >= BEER_INHERIT_FD_BASE + BEER_MAX_INHERITABLE) return 0;
+        if (!beer_nt_section_install(h, fd, &section)) { close(fd); return 0; }
+        handle_set_inheritable(h, 1);
+        return h;
+    }
+    if (item[0] == 'F' && sscanf(item, "F:%llx:%d:%d:%d:%d:%d:%n", &h, &fd, &a, &b, &c, &d, &consumed) == 6) {
+        const char *guest_hex = item + consumed, *colon = strchr(guest_hex, ':');
+        const size_t hex_len = colon ? (size_t)(colon - guest_hex) : strlen(guest_hex);
+        char guest[521];
+        size_t k = 0;
+        for (; 2 * k + 1 < hex_len && k + 1 < sizeof(guest); ++k) {
+            unsigned v = 0;
+            sscanf(guest_hex + 2 * k, "%2x", &v);
+            guest[k] = (char)v;
+        }
+        guest[k] = 0;
+        if (inherited) {
+            if (!fh_handle_in_range(h)) return 0;
+            fcntl(fd, F_SETFD, FD_CLOEXEC);
+            const u32 id = fh_index(h);
+            pthread_mutex_lock(&g_fh_mtx);
+            g_fh_used[id] = 1;
+            g_fh_fd[id] = fd;
+            snprintf(g_fh_guest_path[id], sizeof(g_fh_guest_path[id]), "%s", guest);
+            g_fh_host_path[id][0] = 0;
+            pthread_mutex_unlock(&g_fh_mtx);
+        } else {
+            fd = received;
+            char link[64], host[PATH_MAX] = "";
+            snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+            const ssize_t length = a ? 0 : readlink(link, host, sizeof(host) - 1);
+            host[length > 0 ? length : 0] = 0;
+            h = fh_alloc(fd, guest, host[0] == '/' ? host : "");
+            if (h == INVALID_HANDLE_VALUE64) return 0;
+        }
+        const u32 id = fh_index(h);
+        __atomic_store_n(&g_fh_async[id], (d & 2) != 0, __ATOMIC_RELAXED);
+        BeerPipeInfo *pipe = &g_pipe_info[id];
+        memset(pipe, 0, sizeof(*pipe));
+        pipe->is_pipe = (u8)a; pipe->server = (u8)b; pipe->connected = (u8)c; pipe->nowait = (u8)(d & 1);
+        if (a) signal(SIGPIPE, SIG_IGN);
+        if (a && b) {                                   /* server instance: adopt the listening socket */
+            const char *path = colon ? colon + 1 : "";
+            pthread_mutex_lock(&g_pipe_mtx);
+            int slot = -1;
+            for (int l = 0; l < (int)(sizeof(g_pipe_listeners) / sizeof(*g_pipe_listeners)) && slot < 0; ++l)
+                if (!g_pipe_listeners[l].used) slot = l;
+            if (slot >= 0) {
+                BeerPipeListener *l = &g_pipe_listeners[slot];
+                memset(l, 0, sizeof(*l));
+                l->used = 1; l->refs = 1; l->shared = 1;
+                l->fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+                snprintf(l->path, sizeof(l->path), "%s", path);
+                /* the pipe's key, so further instances of the same name join this listener */
+                const char *key = strrchr(path, '/');
+                key = key && !strncmp(key, "/pipe-", 6) ? key + 6 : "";
+                snprintf(l->name, sizeof(l->name), "%.*s", (int)(strlen(key) > 5 ? strlen(key) - 5 : 0), key);
+                pipe->listener = slot;
+            }
+            pthread_mutex_unlock(&g_pipe_mtx);
+        }
+        return h;
+    }
+    if (item[0] == 'P' && sscanf(item, "P:%llx:%d", &h, &pid) == 2) {
+        if (!inherited) return beer_proc_open(pid);
+        const u32 id = BEER_PROC_ID(h);
+        if (((u32)h & 0xFF000000u) != BEER_PROC_HANDLE_BASE || ((u32)h & 3u) || id >= BEER_MAX_PROCS) return 0;
+        pthread_mutex_lock(&g_proc_mtx);
+        g_procs[id] = (BeerProc){ .used = 1, .pid = (pid_t)pid, .child = 0 };
+        pthread_mutex_unlock(&g_proc_mtx);
+        return h;
+    }
+    return 0;
 }
 
 /* Child side: installs the handles the parent passed, at their original values. Runs before the program starts. */
@@ -401,60 +738,14 @@ static void beer_inherit_install(void)
     if (!copy) return;
     int installed = 0;
     for (char *save = NULL, *item = strtok_r(copy, ",", &save); item; item = strtok_r(NULL, ",", &save)) {
-        unsigned long long h = 0;
-        int fd = -1, a = 0, b = 0, c = 0, d = 0, pid = 0, consumed = 0;
-        if (item[0] == 'E' && sscanf(item, "E:%llx:%d:%d", &h, &fd, &a) == 3) {
-            installed += event_install_shared(h, fd, a);
-        } else if (item[0] == 'F' && sscanf(item, "F:%llx:%d:%d:%d:%d:%d:%n", &h, &fd, &a, &b, &c, &d, &consumed) == 6) {
-            const u32 id = fh_index(h);
-            if (!fh_handle_in_range(h)) continue;
-            fcntl(fd, F_SETFD, FD_CLOEXEC);
-            const char *guest_hex = item + consumed, *colon = strchr(guest_hex, ':');
-            const size_t hex_len = colon ? (size_t)(colon - guest_hex) : strlen(guest_hex);
-            pthread_mutex_lock(&g_fh_mtx);
-            g_fh_used[id] = 1;
-            g_fh_fd[id] = fd;
-            size_t k = 0;
-            for (; 2 * k + 1 < hex_len && k + 1 < sizeof(g_fh_guest_path[id]); ++k) {
-                unsigned v = 0;
-                sscanf(guest_hex + 2 * k, "%2x", &v);
-                g_fh_guest_path[id][k] = (char)v;
-            }
-            g_fh_guest_path[id][k] = 0;
-            g_fh_host_path[id][0] = 0;
-            pthread_mutex_unlock(&g_fh_mtx);
-            BeerPipeInfo *pipe = &g_pipe_info[id];
-            memset(pipe, 0, sizeof(*pipe));
-            pipe->is_pipe = (u8)a; pipe->server = (u8)b; pipe->connected = (u8)c; pipe->nowait = (u8)d;
-            if (a && b) {                                   /* server instance: adopt the listening socket */
-                const char *path = colon ? colon + 1 : "";
-                pthread_mutex_lock(&g_pipe_mtx);
-                int slot = -1;
-                for (int l = 0; l < (int)(sizeof(g_pipe_listeners) / sizeof(*g_pipe_listeners)) && slot < 0; ++l)
-                    if (!g_pipe_listeners[l].used) slot = l;
-                if (slot >= 0) {
-                    BeerPipeListener *l = &g_pipe_listeners[slot];
-                    memset(l, 0, sizeof(*l));
-                    l->used = 1; l->refs = 1; l->shared = 1;
-                    l->fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
-                    snprintf(l->path, sizeof(l->path), "%s", path);
-                    /* the pipe's key, so further instances of the same name join this listener */
-                    const char *key = strrchr(path, '/');
-                    key = key && !strncmp(key, "/pipe-", 6) ? key + 6 : "";
-                    snprintf(l->name, sizeof(l->name), "%.*s", (int)(strlen(key) > 5 ? strlen(key) - 5 : 0), key);
-                    pipe->listener = slot;
-                }
-                pthread_mutex_unlock(&g_pipe_mtx);
-            }
-            installed++;
-        } else if (item[0] == 'P' && sscanf(item, "P:%llx:%d", &h, &pid) == 2) {
-            const u32 id = (u32)h - BEER_PROC_HANDLE_BASE;
-            if (((u32)h & 0xFF000000u) != BEER_PROC_HANDLE_BASE || id >= BEER_MAX_PROCS) continue;
-            pthread_mutex_lock(&g_proc_mtx);
-            g_procs[id] = (BeerProc){ .used = 1, .pid = (pid_t)pid, .child = 0 };
-            pthread_mutex_unlock(&g_proc_mtx);
-            installed++;
-        }
+        unsigned long long in = 0, out = 0, err = 0;
+        if (item[0] == 'T' && sscanf(item, "T:%llx:%llx:%llx", &in, &out, &err) == 3) {
+            const u64 standard[] = {in, out, err};
+            g_startup_standard_flags = 0x100; /* STARTF_USESTDHANDLES */
+            memcpy(g_startup_standard_handles, standard, sizeof(standard));
+            for (unsigned i = 0; i < 3; ++i)
+                *beer_standard_handle_slot(i) = standard[i];
+        } else if (beer_handle_install(item, -1)) installed++;
     }
     free(copy);
     fprintf(stderr, "[PROCESS] installed %d inherited handle(s)\n", installed);
@@ -478,23 +769,53 @@ static int beer_is_cmd_exe(const char *token)
 static void beer_free_charp(char **p) { free(*p); }
 #define BEER_AUTOFREE __attribute__((cleanup(beer_free_charp)))
 
-static u64 beer_create_process_in(const char *application, const char *command_line, u32 flags, u8 *info,
-                                  const u8 *startup, int inherit_handles, const char *directory);
-static u64 beer_create_process(const char *application, const char *command_line, u32 flags, u8 *info, const u8 *startup,
-                               int inherit_handles, const char *directory)
+/* STARTUPINFO.lpDesktop must not silently fall back to the interactive desktop. */
+static u32 beer_startup_desktop_error(const u8 *startup, int wide)
 {
-    const u64 ok = beer_create_process_in(application, command_line, flags, info, startup, inherit_handles, directory);
+    u32 cb;
+    u64 desktop;
+    if (!beer_process_read(startup, &cb, sizeof(cb)) || cb < 104 ||
+        !beer_process_read(startup + 16, &desktop, sizeof(desktop))) return 87;
+    if (!desktop) return 0;
+
+    char name[sizeof("WinSta0\\Default")];
+    const size_t unit = wide ? sizeof(u16) : sizeof(char);
+    if (desktop > UINTPTR_MAX - sizeof(name) * unit) return 87;
+    for (size_t i = 0; i < sizeof(name); ++i) {
+        u16 c = 0;
+        if (!beer_process_read((const void *)(uintptr_t)(desktop + i * unit), &c, unit)) return 87;
+        if (c > 127) return 50;
+        name[i] = (char)c;
+        if (!c) return !i || !strcasecmp(name, "Default") || !strcasecmp(name, "WinSta0\\Default") ? 0 : 50;
+    }
+    return 50;
+}
+
+static u64 beer_create_process_in(const char *application, const char *command_line, u32 flags, u8 *info,
+                                  const u8 *startup, int inherit_handles, const char *directory, int wide);
+static u64 beer_create_process(const char *application, const char *command_line, u32 flags, u8 *info, const u8 *startup,
+                               int inherit_handles, const char *directory, int wide)
+{
+    const u64 ok = beer_create_process_in(application, command_line, flags, info, startup, inherit_handles, directory, wide);
     if (!ok)
         fprintf(stderr, "[PROCESS] CreateProcess failed (error %u): app=%s cmd=%s\n", g_last_error,
                 application ? application : "(null)", command_line ? command_line : "(null)");
     return ok;
 }
 static u64 beer_create_process_in(const char *application, const char *command_line, u32 flags, u8 *info,
-                                  const u8 *startup, int inherit_handles, const char *directory)
+                                  const u8 *startup, int inherit_handles, const char *directory, int wide)
 {
     char token[PATH_MAX];
-    if (!info || !startup || *(const u32 *)startup < 104) { g_last_error = 87; return 0; }
+    if (!info) { g_last_error = 87; return 0; }
     memset(info, 0, 24);
+    const u32 desktop_error = beer_startup_desktop_error(startup, wide);
+    if (desktop_error) { g_last_error = desktop_error; return 0; }
+    BeerHandleList handle_snapshot;
+    const BeerHandleList *selected;
+    if (!beer_startup_handle_list(startup, flags, inherit_handles, &handle_snapshot, &selected)) {
+        g_last_error = 87;
+        return 0;
+    }
     token[0] = 0;
     if (application && *application) {
         snprintf(token, sizeof(token), "%s", application);
@@ -513,7 +834,7 @@ static u64 beer_create_process_in(const char *application, const char *command_l
     {
         /* In-process console emulation cannot honour a suspended primary thread. */
         const char *base = beer_path_basename(token);
-        if ((flags & 4u) && (!strcasecmp(base, "hostname") || !strcasecmp(base, "hostname.exe") ||
+        if ((selected || (flags & 4u)) && (!strcasecmp(base, "hostname") || !strcasecmp(base, "hostname.exe") ||
                             !strcasecmp(base, "whoami") || !strcasecmp(base, "whoami.exe"))) {
             g_last_error = 50;
             return 0;
@@ -624,10 +945,18 @@ static u64 beer_create_process_in(const char *application, const char *command_l
     pid_t pid = 0;
     BeerInherit inherit;
     int have_inherit = 0;
-    if (inherit_handles && g_inheritable_handles) {
-        if (!beer_inherit_prepare(&inherit)) {
+    if (selected || (inherit_handles && g_inheritable_handles)) {
+        u32 startup_flags = 0;
+        u64 standard[3];
+        if (selected && (!beer_process_read(startup + 60, &startup_flags, sizeof(startup_flags)) ||
+            ((startup_flags & 0x100) && !beer_process_read(startup + 80, standard, sizeof(standard))))) {
+            g_last_error = 87;
+            return 0;
+        }
+        const u32 error = beer_inherit_prepare(&inherit, selected, (startup_flags & 0x100) ? standard : NULL);
+        if (error) {
             beer_inherit_release(&inherit);
-            g_last_error = 8;
+            g_last_error = error;
             return 0;
         }
         have_inherit = 1;
@@ -644,7 +973,7 @@ static u64 beer_create_process_in(const char *application, const char *command_l
     posix_spawn_file_actions_t *actions = have_inherit ? &inherit.actions : NULL;
     int std_ready = 0;
     int std_copies[3] = { -1, -1, -1 };                      /* private duplicates, closed after the spawn */
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; !selected && i < 3; ++i) {
         const int fd = std_copies[i] = w32_child_std_dup(i);
         if (fd < 0) continue;
         if (!actions) {
@@ -680,13 +1009,13 @@ static u64 beer_create_process_in(const char *application, const char *command_l
         std_ready = 1;
         actions = &std_actions;
     }
-    /* Above fixed inherited destinations, but actually unused in this host. */
-    if (!beer_child_prepare(&launch, actions, BEER_INHERIT_FD_BASE + BEER_MAX_INHERITABLE + 16)) {
+    const u32 launch_error = beer_process_prepare_child(&launch, actions, selected ? &inherit : NULL);
+    if (launch_error) {
         if (std_ready) posix_spawn_file_actions_destroy(&std_actions);
         free(env);
         if (have_inherit) beer_inherit_release(&inherit);
         for (int c = 0; c < 3; ++c) if (std_copies[c] >= 0) close(std_copies[c]);
-        g_last_error = 8;
+        g_last_error = launch_error;
         return 0;
     }
     size_t env_count = 0;
@@ -721,8 +1050,8 @@ static u64 beer_create_process_in(const char *application, const char *command_l
         return 0;
     }
     pthread_mutex_lock(&g_proc_mtx);
-    g_procs[process - BEER_PROC_HANDLE_BASE].pid = pid;
-    g_procs[process - BEER_PROC_HANDLE_BASE].control = control;
+    g_procs[BEER_PROC_ID(process)].pid = pid;
+    g_procs[BEER_PROC_ID(process)].control = control;
     pthread_mutex_unlock(&g_proc_mtx);
     fprintf(stderr, "[PROCESS] CreateProcess pid=%d: %s\n", (int)pid, command);
 
@@ -754,7 +1083,7 @@ beer_CreateProcessA(const char *application, const char *command_line, void *pro
         fprintf(stderr, "[PROCESS] CreateProcessA inherit=%u flags=0x%x directory=%s environment=%p\n", inherit, flags, directory ? directory : "(null)", environment);
     }
     if (info) memset(info, 0, 24);                          /* PROCESS_INFORMATION stays zero on failure */
-    return beer_create_process(application, command_line, flags, info, startup, inherit != 0, directory);
+    return beer_create_process(application, command_line, flags, info, startup, inherit != 0, directory, 0);
 }
 
 static u64 __attribute__((ms_abi))
@@ -775,7 +1104,7 @@ beer_CreateProcessW(const u16 *application, const u16 *command_line, void *proce
     beer_proc_utf16_to_utf8(directory, dir, sizeof(dir));
     if (info) memset(info, 0, 24);                          /* PROCESS_INFORMATION stays zero on failure */
     return beer_create_process(application ? app : NULL, command_line ? cmd : NULL, flags, info, startup, inherit != 0,
-                               directory ? dir : NULL);
+                               directory ? dir : NULL, 1);
 }
 
 static u64 __attribute__((ms_abi)) beer_GetProcessId(u64 process)
@@ -1157,14 +1486,14 @@ static int beer_pipe_connect_path(const char *path)
 static int beer_pipe_listener_acquire(const char *name)
 {
     pthread_mutex_lock(&g_pipe_mtx);
-    for (int i = 0; i < 32; ++i)
+    for (int i = 0; i < BEER_PIPE_LISTENERS; ++i)
         if (g_pipe_listeners[i].used && !strcmp(g_pipe_listeners[i].name, name)) {
             g_pipe_listeners[i].refs++;
             pthread_mutex_unlock(&g_pipe_mtx);
             return i;
         }
     int slot = -1;
-    for (int i = 0; i < 32 && slot < 0; ++i) if (!g_pipe_listeners[i].used) slot = i;
+    for (int i = 0; i < BEER_PIPE_LISTENERS && slot < 0; ++i) if (!g_pipe_listeners[i].used) slot = i;
     if (slot < 0) { pthread_mutex_unlock(&g_pipe_mtx); g_last_error = 4; return -1; }
     BeerPipeListener *l = &g_pipe_listeners[slot];
     memset(l, 0, sizeof(*l));
@@ -1302,7 +1631,9 @@ static void *beer_pipe_accept_thread(void *arg)
     if (job.overlapped) {
         job.overlapped->Internal = c >= 0 ? 0 : (u64)0xC0000120u;     /* STATUS_CANCELLED */
         job.overlapped->InternalHigh = 0;
-        if (job.overlapped->hEvent) impl_SetEvent(job.overlapped->hEvent);
+        const u64 event = job.overlapped->hEvent;
+        if (event & ~1ull) impl_SetEvent(event & ~1ull);
+        if (!(event & 1u)) iocp_file_post(job.handle, (u64)(uintptr_t)job.overlapped, 0, c >= 0 ? 0 : 995);
     }
     return NULL;
 }
@@ -1313,9 +1644,22 @@ static u64 __attribute__((ms_abi)) beer_ConnectNamedPipe(u64 handle, WIN_OVERLAP
     BeerPipeInfo *info = &g_pipe_info[fh_index(handle)];
     if (info->connected) { g_last_error = 535; return beer_pipe_query_trace(&g_last_error, BEER_PIPE_CONNECT, handle, 0, 0, 0); }            /* ERROR_PIPE_CONNECTED */
     int lfd = g_pipe_listeners[info->listener].fd;
+    {   /* A client that connected before this call (CreateFile on the pipe name) makes ConnectNamedPipe fail with
+         * ERROR_PIPE_CONNECTED, as on Windows; Chromium's Mojo channel creation checks for exactly that. */
+        struct pollfd ready = { .fd = lfd, .events = POLLIN };
+        if (poll(&ready, 1, 0) > 0) {
+            int c = accept4(lfd, NULL, NULL, SOCK_CLOEXEC);
+            if (c >= 0 && beer_pipe_attach_connection(handle, c)) {
+                if (overlapped) { overlapped->Internal = 0; overlapped->InternalHigh = 0; if (overlapped->hEvent) impl_SetEvent(overlapped->hEvent); }
+                g_last_error = 535;                                    /* ERROR_PIPE_CONNECTED */
+                return beer_pipe_query_trace(&g_last_error, BEER_PIPE_CONNECT, handle, 0, 0, 0);
+            }
+            if (c >= 0) close(c);
+        }
+    }
     if (info->nowait) {
-        struct pollfd p = { .fd = lfd, .events = POLLIN };
-        if (poll(&p, 1, 0) <= 0) { g_last_error = 536; return beer_pipe_query_trace(&g_last_error, BEER_PIPE_CONNECT, handle, 0, 0, 0); }    /* ERROR_PIPE_LISTENING */
+        g_last_error = 536;                                            /* ERROR_PIPE_LISTENING */
+        return beer_pipe_query_trace(&g_last_error, BEER_PIPE_CONNECT, handle, 0, 0, 0);
     } else if (overlapped) {
         BeerPipeAccept *job = malloc(sizeof(*job));
         pthread_t thread;
@@ -1433,6 +1777,57 @@ beer_SetNamedPipeHandleState(u64 handle, u32 *mode, u32 *max_collection, u32 *ti
     if (mode) g_pipe_info[fh_index(handle)].nowait = (*mode & 1u) ? 1 : 0;
     return 1;
 }
+
+/* A pipe end of either kind: CreateNamedPipe/CreateFile (sockets here) or CreatePipe (a FIFO; on Windows a named pipe
+ * too). Returns its descriptor, or -1 with ERROR_INVALID_HANDLE. */
+static int beer_any_pipe_fd(u64 handle)
+{
+    const int fd = fh_get(handle);
+    struct stat st;
+    if (fd >= 0 && (beer_pipe_is_pipe(handle) || (!fstat(fd, &st) && S_ISFIFO(st.st_mode)))) return fd;
+    g_last_error = 6;
+    return -1;
+}
+/* GetNamedPipeInfo: every output is optional; Chromium calls it with none to check that a handle a renderer sent it is
+ * a pipe, and drops the renderer when it fails. Beer's pipes are byte streams without a fixed buffer or instance limit,
+ * so those report the usual 4096 bytes and PIPE_UNLIMITED_INSTANCES. */
+static u64 __attribute__((ms_abi))
+beer_GetNamedPipeInfo(u64 handle, u32 *flags, u32 *out_buffer, u32 *in_buffer, u32 *max_instances)
+{
+    const int fd = beer_any_pipe_fd(handle);
+    if (fd < 0) return 0;
+    const int server = beer_pipe_is_pipe(handle) ? g_pipe_info[fh_index(handle)].server
+                                                 : (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY;   /* CreatePipe's read end */
+    if (flags) *flags = server ? 1u : 0u;                           /* PIPE_SERVER_END, PIPE_TYPE_BYTE */
+    if (out_buffer) *out_buffer = 4096;
+    if (in_buffer) *in_buffer = 4096;
+    if (max_instances) *max_instances = 255;
+    return 1;
+}
+/* The process at the other end: the kernel records it when the connection is made. */
+static u64 beer_pipe_peer_pid(u64 handle, u32 *pid)
+{
+    if (!pid) { g_last_error = 87; return 0; }
+    const int fd = beer_any_pipe_fd(handle);
+    if (fd < 0) return 0;
+    struct ucred peer;
+    socklen_t size = sizeof(peer);
+    const BeerPipeInfo *info = beer_pipe_is_pipe(handle) ? &g_pipe_info[fh_index(handle)] : NULL;
+    if (!info || (info->server && !info->connected) || getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) || peer.pid <= 0) {
+        g_last_error = info && info->server && !info->connected ? 233 : 1;   /* PIPE_NOT_CONNECTED, INVALID_FUNCTION */
+        return 0;
+    }
+    *pid = (u32)peer.pid;
+    return 1;
+}
+static u64 beer_pipe_end_pid(u64 handle, u32 *pid, int want_server)
+{
+    if (!pid) { g_last_error = 87; return 0; }
+    if (beer_pipe_is_pipe(handle) && g_pipe_info[fh_index(handle)].server == want_server) { *pid = (u32)getpid(); return 1; }
+    return beer_pipe_peer_pid(handle, pid);
+}
+static u64 __attribute__((ms_abi)) beer_GetNamedPipeClientProcessId(u64 handle, u32 *pid) { return beer_pipe_end_pid(handle, pid, 0); }
+static u64 __attribute__((ms_abi)) beer_GetNamedPipeServerProcessId(u64 handle, u32 *pid) { return beer_pipe_end_pid(handle, pid, 1); }
 
 /* TransactNamedPipe: writes one request and reads the reply on a connected pipe instance. Beer's pipes are byte
  * streams; the reply is what arrives in one read (a message-mode peer writes a reply in one piece), up to out_size.

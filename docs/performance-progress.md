@@ -1207,3 +1207,152 @@ pipelines root-push, pictures correct, SIFU's visual bugs gone, 2,618 shaders va
 **After the power cycle (2026-12-17):** the PCIe link reaches gen4 x16 under load again (39 of 40 samples; gen1 only at
 idle). RE8, same save, current build with default switches: 140-144 fps (`re8-postboot2-vkc.txt`), per-frame counts
 unchanged (650 dispatches, 50 passes, 134 barrier calls). So the 12-16 drop to 114-121 was the link, not Beer.
+
+## RDR2 camp spot: DX12 through Beer vs RDR2's own Vulkan renderer (2026-12-21)
+
+The spot is where the story save loads (camp), settings Ultra-ish at 2560x1440, vSync=0 in system.xml. Both renderers
+were measured through the vkcount layer at the same spot, so this is like-for-like on the same machine. Run-to-run
+noise is about ±2 fps.
+
+| | Beer DX12 | native Vulkan |
+|---|---|---|
+| fps (no timestamps) | 87-92 (~10.9 ms) | 118.8 (8.4 ms) |
+| render passes / pass Mpixels per frame | ~306 / ~860 | ~114-120 / ~300 |
+| barrier calls / image barriers per frame | 2,448 / 2,553 | 290-300 / 2,176-2,200 |
+| bind compute pipeline per frame | 990 | 279 |
+| dispatches / draws (direct + indirect) | ~977 / ~1,170 + 2,260 | ~975 / ~1,160 + 2,260 |
+
+**GPU timestamps (new: vkcount `BEER_VKCOUNT_TS=1`, see below):**
+
+| | Beer DX12 | native Vulkan |
+|---|---|---|
+| command buffer GPU time per frame | 10.93 ms | 8.67 ms |
+| inside render passes | 6.11 ms | 5.29 ms |
+| outside render passes (compute, copies, barriers) | **4.82 ms** | **3.38 ms** |
+
+With timestamps on, native drops to 102 fps (117 command buffers per frame), while Beer stays at 88.
+
+So the 2.25 ms gap splits as follows:
+- About **1.4 ms is outside passes.** That work is the same ~975 dispatches and the same copies on both renderers. The
+  big difference there is barrier calls: 2,448 against ~300. Each barrier call between dispatches drains the GPU, so
+  Beer runs dispatches one after another that the native path lets overlap. The barriers themselves are almost the
+  same count (2,553 against 2,200 image barriers); the native renderer just groups them into far fewer calls. Image
+  layout transitions are not the cost (`BARRIER_TEST=4` gained ≤0.4 ms).
+- About **0.8 ms is inside passes.** The shadow passes (2048x8192) are equal: 1.32 against 1.31 ms. The rest is in
+  the 2560x1440 passes, split into ~280 passes against ~50.
+
+**Ruled out at this spot (each within noise):**
+
+| Switch | fps | What changed |
+|---|---|---|
+| `BEER_BD12_RT_KEEP=1` | 88.2 | passes 305 → 144, Mpixels 860 → 327 |
+| `RT_KEEP=2` (compares image views) | adds nothing | every kept case was already an exact descriptor match |
+| `BARRIER_DEFER=1` | 90.7 | barrier calls only 2,448 → 2,372: the game's barriers sit between GPU commands, so there is nothing to merge in place |
+| `SAMPLER_SETS=1` | 92.0 | none beyond noise |
+
+**Barrier histogram (`BEER_BD12_BARRIER_STATS=1`):**
+- About 80% are UNORDERED_ACCESS ↔ NON_PIXEL|PIXEL_SHADER_RESOURCE transitions, ~2,000 per frame.
+- Barriers per ResourceBarrier call: 1 → 104k, 2 → 51k, 3 → 12.6k, 4+ → 31.7k.
+
+**Next step this points to:** cut the barrier drains between compute dispatches. Options:
+- Skip or relax UAV↔SRV transitions on images whose Vulkan layout is GENERAL either way. That leaves an execution
+  dependency only, and it could be limited to the stages actually involved: COMPUTE→COMPUTE instead of ALL_COMMANDS.
+- Check the stage masks Beer emits for these barriers. If they are ALL_COMMANDS, narrowing them may be the cheapest
+  win.
+- Merge across a dispatch when no dispatch in between reads the resource. This needs dependency tracking.
+
+Also worth a look: 990 compute pipeline binds against 279 (redundant binds of the same pipeline).
+
+**New diagnostics (all off by default):**
+- `BEER_BD12_RT_KEEP=2`, which compares image views.
+- `rt-set-in-pass(same/same-views/other)` counters in the `[BD12 PROF]` line.
+- `BEER_BD12_BARRIER_STATS=1` in bd12_com_list.c.
+- vkcount `BEER_VKCOUNT_TS=1` (/mnt/hdd2/beer-tools/vkcount): GPU time per frame of command buffers, inside vs outside
+  render passes, and the top passes grouped by extent and attachments (col=99 means a VkRenderPass, where the depth
+  field is the clear count). It works for any Vulkan application, so it can compare renderers directly.
+
+**Traps:**
+- Switching RDR2 to Vulkan needs API=kSettingAPI_Vulkan **and** videoCardDescription "NVIDIA NVIDIA GeForce RTX 4070
+  Ti SUPER". Otherwise the game resets everything to Low at 720p.
+- RDR2's Vulkan renderer paces itself to 60 fps unless vSync=0 is set in system.xml. The present-mode override does
+  not affect this.
+- The first Vulkan load after a switch takes minutes. Settle at least 200 s before measuring.
+- system.xml is back to the user's original (DX12, vSync 1); the backup is in the session scratchpad.
+
+## 2026-12-25 PBZ bamboo spot: RT vs path tracing, and path tracing renders wrong
+
+- Windows had frame generation **off** in the 60 fps (RT) / 58 fps (PT) screenshots (user, 12-25), so both are real
+  frames.
+- Beer, same spot, fast switches (SAMPLER_SETS, RS_HEAP_TLAS, MQ_LANES=0,0), dxil-spirv: **RT 45.5 fps, GPU 97%,
+  ~191 W** (Windows 60 fps, 98%, 216 W); **PT 49-50 fps, ~183 W** (Windows 58). The PT gap (~3 ms) is smaller than the
+  RT gap (~5.5 ms), but the PT picture is wrong, so its figure may not be the real cost.
+- **PT picture is broken** (screenshots `~/Pictures/Beer/PBZ-20261225-221444.png`, `-222327.png`, `-230029.png`):
+  mostly black shading with coloured 2-3 px speckles on a regular grid, fixed horizontal bands of displaced image,
+  a green stripe at the bottom edge. RT mode at the same spot is right.
+- Ruled out (one in-game run each, same broken picture):
+  - the 12-24 per-mode binding change (`BEER_DXIL_RT_PER_MODE=0` = old behaviour);
+  - mixed storage/texel buffer modes between RT libraries (`BEER_DXIL_RT_SSBO=1`, all libraries storage buffers).
+- Not yet tested: plain defaults without the three fast switches (run g reached only the menu); BSC for the RT
+  libraries; `BEER_BD12_MIRROR_SAMPLER_GEN=1`. PT adds two DispatchRays per frame (5 vs 3) over RT; the PT-only
+  raygen libraries (GenerateInitialSamplesGIRGS, ApplyTemporal/SpatialResamplingGIRGS, EvaluateSampledGlobalLightingRGS)
+  read and write their buffers through the heap mirror (set 1) as R32ui texel buffers.
+- Side effects found: changing the RT buffer mode makes every RT pipeline new; the RT pipeline cache then held both
+  sets (1.2 -> 1.95 GB), is loaded whole into memory and copied on every save, and the run hit its 11 GB cap. The
+  mixed file is kept as `rtpipelines-PBZ.exe.bin.mixed-1225.bak` in the cache folder; the live cache was rebuilt
+  (about 80 MB after the runs above). PT's large pipelines take 18-28 s each in vkCreateRayTracingPipelines the first
+  time. One run crashed at 142 s (GameThread, write to address 0 at img+0x15b2b64) while state objects were built;
+  it did not repeat on the next launch.
+- **Later the same night (run i, plain defaults, live toggles by the user):**
+  - Plain defaults (no fast switches): PT still broken, 43.8 fps. The three fast switches are not the cause.
+  - PT + DLAA (render = output 2560x1440): the dark band (it ended at row 604 = 1440 - 836) and the green bottom
+    stripe disappear; the picture stays too dark with faint speckles. 27 fps.
+  - PT + TSR (DLSS and ray reconstruction off; `PBZ-20261225-233835.png`): geometry and texture detail right, but
+    every object is lit in its own flat rainbow colour, far too bright; 7 DispatchRays per frame, 20.5 fps.
+  - RT + TSR: picture right.
+  - So the path tracer's lighting itself is garbage; ray reconstruction rejects most of it (black + speckles).
+    Suspects, in order: (1) hit-group records in PT mode (thousands of distinct MaterialCHS; Lumen RT mode uses one
+    material shader for everything, so a wrong record-to-group mapping or wrong local root data would be invisible
+    there): identifier translation across pipelines after AddToStateObject, and local root arguments;
+    (2) the light data the PT raygen shaders sample.
+- Intermittent crash on level entry, 2 of 9 launches (runs b and h): access violation writing address 0 at
+  img+0x15b2b64 on GameThread, right after `AddToStateObject` / "descriptor heap mirror created". Not investigated.
+
+## 2026-12-26 (night) PBZ path tracing: what the broken picture is, and what is ruled out
+
+Tools added (all diagnostic, default off): `BEER_DXR_LIVE=<file>` (names each ray generation shader at its first
+dispatch; a line with part of a name drops that pass; a line `cap <n>` reads the pass's miss and hit tables back from
+the GPU, needs `BEER_DXR_SBT_CHECK=miss`), `BEER_DXR_DUMP_MATCH` + `BEER_DXR_DUMP_TO` (one export's SPIR-V per pipeline
+shape), stage log for pipelines with more than 50 libraries.
+
+- PT + DLSS-RR dispatches six ray generation shaders. Dropping **RayGen_484ccc02d7e2cd84 =
+  EvaluateSampledGlobalLightingRGS** (743x418, half resolution) alone gives a clean picture (minus its lighting);
+  dropping any other does not. It shades from reservoirs written by RayGen_2045c2b86ca630e5 (the sampling pass, 10
+  groups, traced against the material hit table). The speckles move every frame: about 1 pixel in 16 gets a valid,
+  over-bright sample.
+- Same result with BSC for the libraries (and BSC fails to create the 384-group pipeline, error -3: open).
+- Table readback in game: the sampling pass's **hit table holds identifiers that are not in the bound 384-group
+  pipeline** (`HitGroup_22fec640ab844638`, `HitGroup_89586082fa794aac`, ...: they come from the one-group state
+  objects UE compiles each material in). The table is in a GPU-only buffer, so `sbt_fix_region` cannot rewrite it.
+  NVIDIA handles look like process-wide indices and identical code gets the same handle in any pipeline (`Miss_1aaa`
+  is 0x10 everywhere), so the mismatch exists because the same shader is different SPIR-V per pipeline: binding
+  numbers from the running count, push words from the running count, and `bd12_densify_bindings` in
+  `bd12_rtpipe.c`.
+- Opt-in work so far: `BEER_BD12_RT_STABLE_CODE=1` (process-wide binding numbers and push words for DXR libraries, no
+  densify) and `BEER_BD12_RT_HANDLE_REPLAY=1` (the same plus capture/replay handles). With either, the game's render
+  thread hangs (120 s) when the first large PT pipeline is built: **not yet located** (stage log is in). Replay
+  without stable code: 306 of 384 kept, picture unchanged. Replay by name only: NVIDIA refuses (-3).
+- Not the cause: fast switches, per-mode bindings, RT buffer mode, miss identifiers of the small pipelines.
+- Each change of mode adds a full set of PT pipelines to `rtpipelines-PBZ.exe.bin`; delete it before a run that
+  changes translation, or memory runs out (1.5 GB cache -> OOM kill).
+- The manager process grew to 2.2 GB resident + 1.3 GB swapped after ~25 launches in one session (log retention?):
+  restart it; look for the leak.
+- Intermittent GameThread crash at img+0x15b2b64 (write through a null global) seen 3 of ~25 launches, at boot or
+  level entry.
+- 02:45 follow-up: with `BEER_BD12_RT_STABLE_CODE=1` the stage log shows the hang is inside
+  `vkCreateRayTracingPipelinesKHR` for the first 240-library pipeline (translation, layout and modules all finish).
+  Creation is now serialised under the switch (`BEER_BD12_RT_CREATE_SERIAL=0` turns that off) on the guess that the
+  driver blocks when the same SPIR-V is compiled concurrently in small and large pipelines; **not yet tested through a
+  level load** (two launches sat at the menu until their caps). Serialising makes the menu's background precompile
+  very slow (7-10 s queue wait per pipeline, 1,200-2,300 pipelines); if it does cure the hang, serialise only the
+  large pipelines. `rtpipelines-PBZ.exe.bin` currently holds stable-code pipelines only (~0.5 GB): keep it for runs
+  with the switch, delete it for runs without. Unit tests (test-bd12-rt, test-d3d12v) pass on this build.

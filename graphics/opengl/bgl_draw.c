@@ -416,6 +416,21 @@ static VkFormat attrib_format_raw(const BglAttrib *a)
 #undef PICK
 }
 
+static int format_is_integer(VkFormat format)
+{
+    switch (format) {
+    case VK_FORMAT_R8_UINT: case VK_FORMAT_R8_SINT: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8_SINT:
+    case VK_FORMAT_R8G8B8A8_UINT: case VK_FORMAT_R8G8B8A8_SINT: case VK_FORMAT_A2B10G10R10_UINT_PACK32:
+    case VK_FORMAT_R16_UINT: case VK_FORMAT_R16_SINT: case VK_FORMAT_R16G16_UINT: case VK_FORMAT_R16G16_SINT:
+    case VK_FORMAT_R16G16B16A16_UINT: case VK_FORMAT_R16G16B16A16_SINT:
+    case VK_FORMAT_R32_UINT: case VK_FORMAT_R32_SINT: case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32_SINT:
+    case VK_FORMAT_R32G32B32A32_UINT: case VK_FORMAT_R32G32B32A32_SINT:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 static VkBlendFactor blend_factor(GLenum f)
 {
     switch (f) {
@@ -602,6 +617,8 @@ static VkPipeline pipeline_create_inner(BglContext *ctx, BglProgram *p, const Bg
         };
     const VkPipelineColorBlendStateCreateInfo blend = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+        /* GL's logic ops are in Vulkan's order (GL_CLEAR 0x1500 .. GL_SET 0x150F). */
+        .logicOpEnable = key->logic_op_enable, .logicOp = (VkLogicOp)(key->logic_op_enable ? key->logic_op - 0x1500 : 3),
         .attachmentCount = key->color_count, .pAttachments = blends,
     };
     static const VkDynamicState dynamic_states[] = {
@@ -988,12 +1005,21 @@ static int draw_prepare(BglContext *ctx, GLenum mode, int indexed)
     for (uint32_t i = 0; i < target->color_count; ++i) {
         key.color_format[i] = target->color[i] ? (uint32_t)target->color_format[i] : VK_FORMAT_UNDEFINED;
         const BglBlendState *b = &ctx->blend[i];
-        key.blend[i][0] = (uint16_t)(b->blend && !g_bgl_dbg_noblend);
+        /* GL does not blend integer colour buffers, and Vulkan forbids enabling it for them. */
+        key.blend[i][0] = (uint16_t)(b->blend && !g_bgl_dbg_noblend && !format_is_integer(target->color_format[i]));
         key.blend[i][1] = (uint16_t)b->src_rgb; key.blend[i][2] = (uint16_t)b->dst_rgb; key.blend[i][3] = (uint16_t)b->eq_rgb;
         key.blend[i][4] = (uint16_t)b->src_alpha; key.blend[i][5] = (uint16_t)b->dst_alpha; key.blend[i][6] = (uint16_t)b->eq_alpha;
         key.mask[i] = (uint8_t)((b->color_mask[0] ? 1 : 0) | (b->color_mask[1] ? 2 : 0) | (b->color_mask[2] ? 4 : 0) |
                                 (b->color_mask[3] ? 8 : 0));
         if (!(p->output_mask & (1u << i))) key.mask[i] = 0;
+    }
+    /* glEnable(GL_COLOR_LOGIC_OP) + glLogicOp (Minecraft's text-selection highlight inverts with it); it was
+     * stored and never applied. BEER_GL_LOGIC_OP=0 ignores it again. */
+    static int logic_ops = -1;
+    if (logic_ops < 0) { const char *e = getenv("BEER_GL_LOGIC_OP"); logic_ops = !(e && e[0] == '0'); }
+    if (logic_ops && ctx->logic_op_enabled && ctx->logic_op >= 0x1500 && ctx->logic_op <= 0x150f && ctx->logic_op != GL_COPY) {
+        key.logic_op_enable = 1;
+        key.logic_op = (uint16_t)ctx->logic_op;
     }
     key.depth_format = target->depth ? (uint32_t)target->depth_format : 0;
     key.depth_aspect = target->depth ? target->depth_aspect : 0;

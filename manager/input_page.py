@@ -320,7 +320,10 @@ class InputTab(Adw.PreferencesPage):
 
     def _regenerate(self, _button):
         self.pad["token"] = new_token()
-        self.token_row.set_subtitle(self.pad["token"])
+        # A running game takes the new code at once; one started by an older loader keeps its code until it is restarted.
+        replies = [card.control.request({"cmd": "pad_token", "token": self.pad["token"]}) for card in self.app.cards.values()]
+        old = not all(reply and reply.get("ok") for reply in replies)
+        self.token_row.set_subtitle(self.pad["token"] + ("\nThe running game keeps its old code. Restart it to use this one." if old else ""))
         self._save()
 
     def _save(self):

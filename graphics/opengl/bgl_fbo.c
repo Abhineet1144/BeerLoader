@@ -422,7 +422,10 @@ static void clear(BglContext *ctx, int color, int index, const VkClearColorValue
         }
     VkImageAspectFlags ds = 0;
     if (depth && ctx->depth_mask && (ctx->target.depth_aspect & VK_IMAGE_ASPECT_DEPTH_BIT)) ds |= VK_IMAGE_ASPECT_DEPTH_BIT;
-    if (stencil && (ctx->target.depth_aspect & VK_IMAGE_ASPECT_STENCIL_BIT)) ds |= VK_IMAGE_ASPECT_STENCIL_BIT;
+    /* glStencilMask(0) protects the stencil buffer from glClear as the depth mask protects depth (a partial mask
+     * still clears every bit: Vulkan's clear has no mask). */
+    if (stencil && ctx->stencil[0].write_mask && (ctx->target.depth_aspect & VK_IMAGE_ASPECT_STENCIL_BIT))
+        ds |= VK_IMAGE_ASPECT_STENCIL_BIT;
     if (ds) {
         attachments[count].aspectMask = ds;
         attachments[count].colorAttachment = 0;
@@ -642,7 +645,8 @@ void BGL_MS bgl_glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GL
     const uint32_t align = ctx->pack.alignment > 0 ? (uint32_t)ctx->pack.alignment : 4;
     const uint32_t out_components = format == GL_RGBA || format == GL_BGRA ? 4 : format == GL_RGB ? 3
                                   : format == GL_RG ? 2 : 1;
-    const uint32_t out_bytes = (type == GL_FLOAT || type == GL_UNSIGNED_INT) ? 4 * out_components : out_components;
+    const uint32_t out_bytes = (type == GL_FLOAT || type == GL_UNSIGNED_INT) ? 4 * out_components
+                             : depth && type == GL_UNSIGNED_SHORT ? 2 : out_components;
     const uint32_t row_pixels = ctx->pack.row_length > 0 ? (uint32_t)ctx->pack.row_length : (uint32_t)width;
     const size_t out_row = ((size_t)row_pixels * out_bytes + align - 1) / align * align;
     for (GLsizei row = 0; out && row < height; ++row) {
@@ -655,7 +659,9 @@ void BGL_MS bgl_glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GL
                               : src.format == VK_FORMAT_D16_UNORM ? *(const uint16_t *)s / 65535.0f
                                                                   : (*(const uint32_t *)s & 0xffffff) / 16777215.0f;
                 if (type == GL_FLOAT) memcpy(o, &d, 4);
-                else { const uint32_t u = (uint32_t)(d * 4294967295.0); memcpy(o, &u, 4); }
+                else if (type == GL_UNSIGNED_INT) { const uint32_t u = (uint32_t)(d * 4294967295.0); memcpy(o, &u, 4); }
+                else if (type == GL_UNSIGNED_SHORT) { const uint16_t u = (uint16_t)(d * 65535.0f + 0.5f); memcpy(o, &u, 2); }
+                else *o = (uint8_t)(d * 255.0f + 0.5f);   /* one byte per pixel: four were written, past the buffer's end */
                 continue;
             }
             uint8_t rgba[4] = { s[0], texel > 1 ? s[1] : 0, texel > 2 ? s[2] : 0, texel > 3 ? s[3] : 255 };

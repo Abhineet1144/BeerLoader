@@ -116,6 +116,9 @@ Loader options
   pipeline memory budget (MB); max VRAM reported (MB); max shared GPU memory reported (MB); max RAM reported (MB);
   audio latency margin (ms); NVIDIA driver version to report; DLSS (NGX) runtime folder; Steam ID for the offline Steam
   API; optional Steam local networking library (`BEER_STEAM_NETWORKING_LIBRARY`, a file picker).
+  Explicit extra DLL folders also participate in startup import lookup for application DLLs outside the executable
+  directory. Use a colon-separated list of trusted directories containing the matching application version;
+  Beer does not guess which versioned subdirectory to load. Include the normal runtime folder in the list when needed.
   The networking backend enables real local listeners, including solo listen servers; remote Steam signaling and
   relay authentication remain unsupported. It is opt-in per game, and `~` in its saved path is expanded at launch.
   Folder-type values get a folder picker.

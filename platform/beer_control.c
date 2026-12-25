@@ -5,6 +5,7 @@
 #include "beer_overlay.h"
 #include "beer_post.h"
 #include "beer_capture.h"
+#include "beer_live.h"
 #include "beer_gamepad.h"
 #include "beer_evdev.h"
 
@@ -627,6 +628,7 @@ static void monitor_reply(Session *session, char *out, size_t size)
  *   {"cmd":"pad_release"}   {"cmd":"pad_info"}   {"cmd":"pad_status"} (all players)   {"cmd":"ping"}
  * Rumble the game requests arrives unprompted as {"event":"rumble","left":0..65535,"right":0..65535}. */
 
+static pthread_mutex_t g_pad_token_lock = PTHREAD_MUTEX_INITIALIZER;
 static char g_pad_token[64];   /* TCP pairing token (BEER_PAD_TOKEN, or generated) */
 static int g_pad_port;         /* TCP port when listening */
 
@@ -771,16 +773,27 @@ static void handle(Session *session, const char *request, char *out, size_t size
         if (!strcmp(cmd, "auth")) {
             char token[sizeof(g_pad_token)] = "";
             beer_json_string(request, "token", token, sizeof(token));
+            pthread_mutex_lock(&g_pad_token_lock);
             session->authed = token[0] && token_equal(token, g_pad_token);
+            pthread_mutex_unlock(&g_pad_token_lock);
             if (session->authed) snprintf(out, size, "{\"ok\":true,\"protocol\":1}\n");
             else reply_error(out, size, "bad token");
             return;
         }
         if (!session->authed) { reply_error(out, size, "auth required"); return; }
-        const int pad_command = !strncmp(cmd, "pad", 3) && strcmp(cmd, "pad_status");   /* pad_status is the manager's */
+        const int pad_command = !strncmp(cmd, "pad", 3) && strcmp(cmd, "pad_status") && strcmp(cmd, "pad_token");   /* the manager's */
         if (!pad_command && strcmp(cmd, "ping") && strcmp(cmd, "hello")) { reply_error(out, size, "not allowed"); return; }
     }
     if (!strcmp(cmd, "ping")) { snprintf(out, size, "{\"ok\":true}\n"); return; }
+    if (!strcmp(cmd, "pad_token")) {   /* the manager's "New code"; controllers already connected stay */
+        char token[sizeof(g_pad_token)] = "";
+        if (!beer_json_string(request, "token", token, sizeof(token)) || !token[0]) { reply_error(out, size, "pad_token needs a token"); return; }
+        pthread_mutex_lock(&g_pad_token_lock);
+        snprintf(g_pad_token, sizeof(g_pad_token), "%s", token);
+        pthread_mutex_unlock(&g_pad_token_lock);
+        snprintf(out, size, "{\"ok\":true}\n");
+        return;
+    }
     if (!strncmp(cmd, "pad", 3)) { pad_handle(session, cmd, request, out, size); return; }
     if (!strcmp(cmd, "hello")) {
         char exe[600];
@@ -918,6 +931,14 @@ static void *client_thread_run(int fd, int remote)
         char *newline;
         while ((newline = memchr(buffer, '\n', have))) {
             *newline = 0;
+            char cmd[32] = "";
+            if (remote && session.authed && beer_json_string(buffer, "cmd", cmd, sizeof(cmd)) && !strcmp(cmd, "video")) {
+                pad_session_release(&session);   /* this connection only carries the picture from here on */
+                beer_live_serve(fd, buffer);
+                free(reply);
+                close(fd);
+                return NULL;
+            }
             handle(&session, buffer, reply, REPLY_SIZE);
             const size_t length = strlen(reply);
             size_t sent = 0;
@@ -975,6 +996,42 @@ static void *tcp_accept_thread(void *opaque)
     return NULL;
 }
 
+/* Opens the listener. Returns 0, or the errno of the step that failed. */
+static int pad_tcp_listen(int port)
+{
+    const int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return errno;
+    const int one = 1;
+    struct sockaddr_in address = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port) };
+    address.sin_addr.s_addr = htonl(INADDR_ANY);
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    if (bind(fd, (struct sockaddr *)&address, sizeof(address)) != 0 || listen(fd, 4) != 0) {
+        const int error = errno;
+        close(fd);
+        return error;
+    }
+    pthread_t thread;
+    const int error = pthread_create(&thread, NULL, tcp_accept_thread, (void *)(intptr_t)fd);
+    if (error) { close(fd); return error; }
+    pthread_detach(thread);
+    g_pad_port = port;
+    fprintf(stderr, "[PAD] remote controller listening on TCP port %d, token %s\n", port, g_pad_token);
+    return 0;
+}
+
+/* A game's launcher exe holds the port when it starts the real game, and exits a moment later: wait for the port. */
+static void *pad_tcp_retry_thread(void *opaque)
+{
+    const int port = (int)(intptr_t)opaque;
+    int error;
+    do {
+        sleep(1);
+        error = pad_tcp_listen(port);
+    } while (error == EADDRINUSE);
+    if (error) fprintf(stderr, "[PAD] cannot listen on TCP port %d: %s\n", port, strerror(error));
+    return NULL;
+}
+
 /* BEER_PAD_PORT=<port> opens a TCP listener (all interfaces) for remote controllers such as a phone. Clients must
  * send {"cmd":"auth","token":"..."} first; the token is BEER_PAD_TOKEN, or a random one printed to the log. */
 static void start_pad_tcp(void)
@@ -996,20 +1053,13 @@ static void start_pad_tcp(void)
         fclose(urandom);
         for (size_t i = 0; i < sizeof(random); ++i) g_pad_token[i] = alphabet[random[i] % (sizeof(alphabet) - 1)];
     }
-    const int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    const int one = 1;
-    struct sockaddr_in address = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port) };
-    address.sin_addr.s_addr = htonl(INADDR_ANY);
-    if (fd >= 0) setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    if (fd < 0 || bind(fd, (struct sockaddr *)&address, sizeof(address)) != 0 || listen(fd, 4) != 0) {
-        fprintf(stderr, "[PAD] cannot listen on TCP port %d: %s\n", port, strerror(errno));
-        if (fd >= 0) close(fd);
-        return;
-    }
+    const int error = pad_tcp_listen(port);
+    if (!error) return;
+    fprintf(stderr, "[PAD] cannot listen on TCP port %d: %s%s\n", port, strerror(error),
+            error == EADDRINUSE ? " (waiting for it to become free)" : "");
     pthread_t thread;
-    if (pthread_create(&thread, NULL, tcp_accept_thread, (void *)(intptr_t)fd) == 0) pthread_detach(thread);
-    g_pad_port = port;
-    fprintf(stderr, "[PAD] remote controller listening on TCP port %d, token %s\n", port, g_pad_token);
+    if (error == EADDRINUSE && pthread_create(&thread, NULL, pad_tcp_retry_thread, (void *)(intptr_t)port) == 0)
+        pthread_detach(thread);
 }
 
 static char g_socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)];

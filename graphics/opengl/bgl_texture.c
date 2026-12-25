@@ -172,6 +172,8 @@ void BGL_MS bgl_glDeleteTextures(GLsizei n, const GLuint *textures)
         if (!texture) continue;
         for (int u = 0; u < BGL_MAX_UNITS; ++u)
             for (int s = 0; s < BGL_UNIT_SLOTS; ++s) if (ctx->units[u][s] == texture) ctx->units[u][s] = NULL;
+        /* Image units hold a plain pointer too: a deleted texture left bound there was read after its free. */
+        for (int u = 0; u < BGL_MAX_IMAGE_UNITS; ++u) if (ctx->images[u].texture == texture) ctx->images[u].texture = NULL;
         pthread_mutex_lock(&ctx->objects->lock);
         bgl_name_free(&ctx->objects->textures, textures[i]);
         pthread_mutex_unlock(&ctx->objects->lock);
@@ -232,7 +234,7 @@ void BGL_MS bgl_glBindTextureUnit(GLuint unit, GLuint name)
 static uint32_t full_chain(uint32_t width, uint32_t height, uint32_t depth)
 {
     uint32_t size = width > height ? width : height;
-    if (depth > size) depth = size;
+    if (depth > size) size = depth;                 /* a 3D texture's chain follows its largest dimension */
     uint32_t levels = 1;
     while (size > 1) { size >>= 1; ++levels; }
     return levels;
@@ -552,7 +554,9 @@ static void tex_image(BglContext *ctx, GLenum target, GLint level, GLint interna
     /* Reuse the image when this level fits it; otherwise allocate for the implied base size. */
     if (!(texture->image && texture->format == f && level_size(texture->width, level) == (uint32_t)(w ? w : 1) &&
           level_size(texture->height, level) == (uint32_t)(h ? h : 1) && (uint32_t)level < texture->levels &&
-          (cube || texture->target != GL_TEXTURE_2D_ARRAY || texture->depth == layers))) {
+          (cube || (texture->target != GL_TEXTURE_2D_ARRAY && texture->target != GL_TEXTURE_3D) ||
+           (texture->target == GL_TEXTURE_3D ? level_size(texture->depth, level) == (uint32_t)(d ? d : 1)
+                                             : texture->depth == layers)))) {
         uint32_t levels = full_chain(base_w, base_h, texture->target == GL_TEXTURE_3D ? layers : 1);
         if (texture->max_level >= 0 && (uint32_t)texture->max_level + 1 < levels) levels = (uint32_t)texture->max_level + 1;
         if ((uint32_t)level >= levels) levels = (uint32_t)level + 1;

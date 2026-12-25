@@ -284,12 +284,9 @@ static u64 __attribute__((ms_abi)) impl_SetLayeredWindowAttributes(u64 window, u
     return 0;
 }
 
-/* TrackMouseEvent: Beer does not generate WM_MOUSELEAVE / WM_MOUSEHOVER, so tracking is not set up. */
 static u64 __attribute__((ms_abi)) impl_TrackMouseEvent(void *track)
 {
-    (void)track;
-    g_last_error = 50;
-    return 0;
+    return beer_TrackMouseEvent(track);
 }
 
 /* Registered window messages and clipboard formats share one table of names (0xC000-0xFFFF), as

@@ -15,6 +15,9 @@ static inline void beer_win32_apply_input_message(uint8_t keys[256],
     int down = 0;
 
     switch (message) {
+    case 0x0008: /* WM_KILLFOCUS: the releases of keys still held go to another window (Alt of Alt+Tab) */
+        for (unsigned i = 0; i < 256; ++i) keys[i] &= 0x7fu;
+        return;
     case 0x0100: /* WM_KEYDOWN */
     case 0x0104: /* WM_SYSKEYDOWN */
         vk = (uint32_t)wparam;

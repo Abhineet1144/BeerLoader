@@ -172,16 +172,45 @@ int bd12_heap_clamp_enabled(void)
     return on;
 }
 
+/* BEER_BD12_HEAP_CLAMP_BUFFERS=1 (opt-in): the clamp also covers runtime arrays of buffer blocks (the SSBO/UBO heap
+ * arrays) and the index into the heap's offset/size table (a lone SSBO whose only member is a runtime array of
+ * uvec2, indexed with 2 * slot). RE8's ray-traced shadow pass eca0c15f9fa350f2 picks vertex/index buffers by an index
+ * read from hit data; a stray index there addresses far outside the descriptor buffer (Xid 109 at 1.3x). */
+static int heap_clamp_buffers(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("BEER_BD12_HEAP_CLAMP_BUFFERS");
+        on = v && *v == '1';
+        if (on) fprintf(stderr, "[BD12] BEER_BD12_HEAP_CLAMP_BUFFERS=1: buffer heap indices are clamped too\n");
+    }
+    return on;
+}
+/* An access chain whose index must be clamped: returns the operand position of that index (4: descriptor array
+ * element, 5: offset/size table entry), or 0. */
+static uint32_t clamp_site(const uint32_t *in, size_t i, uint32_t id_bound, const uint8_t *flags,
+                           const uint32_t *id_type, uint32_t uint_id)
+{
+    const uint32_t op = in[i] & 0xffffu, wc = in[i] >> 16;
+    if ((op != 65 && op != 66) || wc < 5 || !uint_id || in[i + 3] > id_bound) return 0;
+    if ((flags[in[i + 3]] & 2) && in[i + 4] <= id_bound && id_type[in[i + 4]] == uint_id) return 4;
+    if ((flags[in[i + 3]] & 32) && wc >= 6 && in[i + 5] <= id_bound && id_type[in[i + 5]] == uint_id) return 5;
+    return 0;
+}
+
 uint32_t *bd12_spv_heap_clamp(const uint32_t *in, size_t bytes, size_t *out_bytes)
 {
     if (!bd12_heap_clamp_enabled() || bytes < 20 || (bytes & 3) || in[0] != 0x07230203u) return NULL;
+    const int buffers = heap_clamp_buffers();
     const size_t n = bytes / 4;
     const uint32_t id_bound = in[3];
     uint32_t uint_id = 0, glsl_id = 0, rta[64], nrta = 0, rta_ptr[64], nrta_ptr = 0;
+    uint32_t tab_rta[8], ntab_rta = 0, tab_struct[8], ntab_struct = 0, tab_ptr[8], ntab_ptr = 0;
     size_t annot_end = 0, types_end = 0;
     uint32_t *id_type = calloc(id_bound + 1, sizeof(uint32_t));
     uint8_t *flags = calloc(id_bound + 1, 1);   /* 1 type, 2 descriptor array variable, 4 decorated NonUniform,
-                                                    8 image/sampler type */
+                                                    8 image/sampler type (with buffers: or struct), 16 uvec2 type,
+                                                    32 offset/size table variable */
     if (!id_type || !flags) { free(id_type); free(flags); return NULL; }
     uint32_t sites = 0;
     for (size_t i = 5; i < n;) {
@@ -195,6 +224,23 @@ uint32_t *bd12_spv_heap_clamp(const uint32_t *in, size_t bytes, size_t *out_byte
         if (op == 21 && wc >= 4 && in[i + 2] == 32 && in[i + 3] == 0 && !uint_id) uint_id = in[i + 1];
         if (op == 29 && nrta < 64 && in[i + 2] <= id_bound && (flags[in[i + 2]] & 8)) rta[nrta++] = in[i + 1];
         if ((op == 25 || op == 26 || op == 27) && in[i + 1] <= id_bound) flags[in[i + 1]] |= 8;   /* image/sampler types */
+        if (buffers) {
+            if (op == 23 && wc >= 4 && uint_id && in[i + 2] == uint_id && in[i + 3] == 2 && in[i + 1] <= id_bound)
+                flags[in[i + 1]] |= 16;
+            if (op == 29 && ntab_rta < 8 && in[i + 2] <= id_bound && (flags[in[i + 2]] & 16)) tab_rta[ntab_rta++] = in[i + 1];
+            if (op == 30 && in[i + 1] <= id_bound) {
+                flags[in[i + 1]] |= 8;   /* buffer block: a runtime array of these is a heap array */
+                if (wc == 3 && ntab_struct < 8)
+                    for (uint32_t k = 0; k < ntab_rta; ++k)
+                        if (in[i + 2] == tab_rta[k]) { tab_struct[ntab_struct++] = in[i + 1]; break; }
+            }
+            if (op == 32 && wc >= 4 && ntab_ptr < 8)
+                for (uint32_t k = 0; k < ntab_struct; ++k)
+                    if (in[i + 3] == tab_struct[k]) { tab_ptr[ntab_ptr++] = in[i + 1]; break; }
+            if (op == 59 && wc >= 4 && in[i + 2] <= id_bound)
+                for (uint32_t k = 0; k < ntab_ptr; ++k)
+                    if (in[i + 1] == tab_ptr[k]) { flags[in[i + 2]] |= 32; break; }
+        }
         if (op == 32 && wc >= 4)
             for (uint32_t k = 0; k < nrta; ++k)
                 if (in[i + 3] == rta[k] && nrta_ptr < 64) { rta_ptr[nrta_ptr++] = in[i + 1]; break; }
@@ -204,9 +250,7 @@ uint32_t *bd12_spv_heap_clamp(const uint32_t *in, size_t bytes, size_t *out_byte
                 if (in[i + 1] == rta_ptr[k]) { flags[in[i + 2]] |= 2; break; }
         if (wc >= 3 && in[i + 1] <= id_bound && (flags[in[i + 1]] & 1) && in[i + 2] <= id_bound && !(op >= 19 && op <= 39))
             id_type[in[i + 2]] = in[i + 1];
-        if ((op == 65 || op == 66) && wc >= 5 && in[i + 3] <= id_bound && (flags[in[i + 3]] & 2) && in[i + 4] <= id_bound &&
-            id_type[in[i + 4]] == uint_id && uint_id)
-            ++sites;
+        if (clamp_site(in, i, id_bound, flags, id_type, uint_id)) ++sites;
         i += wc;
     }
     if (!sites || !uint_id || !annot_end || !types_end || annot_end > types_end) {
@@ -214,9 +258,10 @@ uint32_t *bd12_spv_heap_clamp(const uint32_t *in, size_t bytes, size_t *out_byte
     }
     uint32_t bound = id_bound;
     const uint32_t c_max = bound++;
+    const uint32_t c_max2 = buffers ? bound++ : 0;   /* the offset/size table is indexed with 2 * slot */
     const int add_import = !glsl_id;   /* no GLSL.std.450 yet: import it (before OpMemoryModel) */
     if (add_import) glsl_id = bound++;
-    uint32_t *out = malloc((n + 4 + 6 + (size_t)sites * (7 + 3)) * 4);   /* per site: 7 new words, 3 decoration */
+    uint32_t *out = malloc((n + 8 + 6 + (size_t)sites * (7 + 3)) * 4);   /* per site: 7 new words, 3 decoration */
     if (!out) { free(id_type); free(flags); return NULL; }
     size_t o = 0;
     memcpy(out, in, 5 * 4);
@@ -224,40 +269,40 @@ uint32_t *bd12_spv_heap_clamp(const uint32_t *in, size_t bytes, size_t *out_byte
     /* NonUniform decorations for the new indices go right after the existing annotations: count them first. */
     uint32_t nu_sites = 0;
     for (size_t i = 5; i < n;) {
-        const uint32_t op = in[i] & 0xffffu, wc = in[i] >> 16;
-        if ((op == 65 || op == 66) && wc >= 5 && in[i + 3] <= id_bound && (flags[in[i + 3]] & 2) && in[i + 4] <= id_bound &&
-            id_type[in[i + 4]] == uint_id && (flags[in[i + 4]] & 4))
-            ++nu_sites;
+        const uint32_t wc = in[i] >> 16;
+        const uint32_t pos = clamp_site(in, i, id_bound, flags, id_type, uint_id);
+        if (pos && (flags[in[i + pos]] & 4)) ++nu_sites;
         i += wc;
     }
     const uint32_t next_sel = bound;   /* one new id per site, in site order */
     for (size_t i = 5; i < n;) {
         const uint32_t op = in[i] & 0xffffu, wc = in[i] >> 16;
+        const uint32_t pos = clamp_site(in, i, id_bound, flags, id_type, uint_id);
         if (op == 14 && add_import) {
             out[o++] = (6u << 16) | 11; out[o++] = glsl_id;
             memcpy(out + o, "GLSL.std.450\0\0\0", 16); o += 4;
         }
         if (i == types_end) {
             out[o++] = (4u << 16) | 43; out[o++] = uint_id; out[o++] = c_max; out[o++] = 999999u;
+            if (buffers) { out[o++] = (4u << 16) | 43; out[o++] = uint_id; out[o++] = c_max2; out[o++] = 1999999u; }
         }
-        if ((op == 65 || op == 66) && wc >= 5 && in[i + 3] <= id_bound && (flags[in[i + 3]] & 2) && in[i + 4] <= id_bound &&
-            id_type[in[i + 4]] == uint_id) {
+        if (pos) {
             const uint32_t sel = bound++;   /* OpExtInst UMin (GLSL.std.450 #38) */
             out[o++] = (7u << 16) | 12; out[o++] = uint_id; out[o++] = sel; out[o++] = glsl_id; out[o++] = 38;
-            out[o++] = in[i + 4]; out[o++] = c_max;
-            memcpy(out + o, in + i, 4 * 4); o += 4;
+            out[o++] = in[i + pos]; out[o++] = pos == 4 ? c_max : c_max2;
+            memcpy(out + o, in + i, pos * 4); o += pos;
             out[o++] = sel;
-            if (wc > 5) { memcpy(out + o, in + i + 5, (wc - 5) * 4); o += wc - 5; }
+            if (wc > pos + 1) { memcpy(out + o, in + i + pos + 1, (wc - pos - 1) * 4); o += wc - pos - 1; }
         } else {
             memcpy(out + o, in + i, wc * 4); o += wc;
         }
         if (i + wc == annot_end && nu_sites) {   /* the decorations, predicting each site's sel id */
             uint32_t s = next_sel;
             for (size_t j = 5; j < n;) {
-                const uint32_t op2 = in[j] & 0xffffu, wc2 = in[j] >> 16;
-                if ((op2 == 65 || op2 == 66) && wc2 >= 5 && in[j + 3] <= id_bound && (flags[in[j + 3]] & 2) &&
-                    in[j + 4] <= id_bound && id_type[in[j + 4]] == uint_id) {
-                    if (flags[in[j + 4]] & 4) { out[o++] = (3u << 16) | 71; out[o++] = s; out[o++] = 5300; }
+                const uint32_t wc2 = in[j] >> 16;
+                const uint32_t pos2 = clamp_site(in, j, id_bound, flags, id_type, uint_id);
+                if (pos2) {
+                    if (flags[in[j + pos2]] & 4) { out[o++] = (3u << 16) | 71; out[o++] = s; out[o++] = 5300; }
                     ++s;
                 }
                 j += wc2;

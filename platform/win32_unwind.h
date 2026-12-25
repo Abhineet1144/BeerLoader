@@ -42,6 +42,7 @@ void beer_delete_growable_function_table(void *handle);
 /* Applies one AMD64 UNWIND_INFO record to a Windows CONTEXT. Returns the
  * language-specific exception handler, or zero when none is present. Invalid
  * or unsupported metadata leaves the context unchanged and sets *ok to zero. */
+int beer_unwind_stack_plausible(uint64_t address);
 uint64_t beer_virtual_unwind(uint32_t handler_type, uint64_t image_base,
                             uint64_t control_pc,
                             const BeerRuntimeFunction *function_entry,

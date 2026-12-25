@@ -29,6 +29,71 @@ int main(void)
         impl_CloseHandle(a); impl_CloseHandle(b); impl_CloseHandle(sem);
         puts("wait-all: PASS");
     }
+    {   /* A mutex in a WaitForMultipleObjects array (it used to be WAIT_FAILED): signaled while unowned or owned by
+         * the caller, taken by the wait. */
+        u64 mutex = impl_CreateMutexW(0, 0, NULL), ev = impl_CreateEventA(0, 1, 0, 0);
+        u64 set[2] = { ev, mutex };
+        assert(mutex && ev);
+        assert(impl_WaitForMultipleObjects(2, set, 0, 0) == 1);     /* wait-any: the mutex, now owned once */
+        assert(impl_WaitForMultipleObjects(2, set, 1, 0) == 0x102); /* wait-all: the event is unsignaled, nothing taken */
+        assert(impl_ReleaseMutex(mutex));
+        assert(!impl_ReleaseMutex(mutex));                          /* the failed wait-all did not take it again */
+        assert(impl_SetEvent(ev));
+        assert(impl_WaitForMultipleObjects(2, set, 1, 0) == 0);     /* wait-all takes the mutex */
+        assert(impl_ReleaseMutex(mutex) && !impl_ReleaseMutex(mutex));
+        impl_CloseHandle(mutex); impl_CloseHandle(ev);
+        puts("mutex in a multiple wait: PASS");
+    }
+    {   /* Global* on GlobalAlloc memory, and the window-text and COM entries that were quiet stubs. */
+        const u64 h = impl_GlobalAlloc(0x42, 100);                  /* GHND */
+        assert(h && ((u64(__attribute__((ms_abi)) *)(u64))find_impl("GlobalLock"))(h) == h);
+        assert(((u64(__attribute__((ms_abi)) *)(u64))find_impl("GlobalSize"))(h) >= 100);
+        const u64 h2 = ((u64(__attribute__((ms_abi)) *)(u64, u64, u32))find_impl("GlobalReAlloc"))(h, 5000, 0x42);
+        assert(h2 && ((u64(__attribute__((ms_abi)) *)(u64))find_impl("GlobalSize"))(h2) >= 5000);
+        assert(((u64(__attribute__((ms_abi)) *)(u64))find_impl("GlobalUnlock"))(h2) == 1 || g_last_error == 0);
+        assert(impl_GlobalFree((void *)h2) == 0);
+        assert(find_impl("GetWindowTextW") == (ImplFn)impl_GetWindowTextW);
+        assert(find_impl("GetWindowTextLengthW") == (ImplFn)impl_GetWindowTextLengthW);
+        u8 clsid[16]; memset(clsid, 0xcc, sizeof(clsid));
+        assert(((u64(__attribute__((ms_abi)) *)(const u16 *, void *))find_impl("CLSIDFromProgID"))(u"No.Such", clsid) == 0x800401F3u);
+        assert(clsid[0] == 0 && clsid[15] == 0);
+        void *info = (void *)1;
+        assert(((u64(__attribute__((ms_abi)) *)(u32, void **))find_impl("GetErrorInfo"))(0, &info) == 1 && !info);
+        puts("Global*, window text, COM stubs: PASS");
+    }
+    {   /* A non-ASCII file name: create, stat, find and delete through the wide API (it was refused with error
+         * 1113, and GetFileAttributesW masked the characters off). */
+        char dir[] = "/tmp/beer-utf8-test-XXXXXX";
+        assert(mkdtemp(dir));
+        u16 path[128], pattern[128]; size_t i = 0;
+        path[i++] = 'Z'; path[i++] = ':';
+        for (const char *c = dir; *c; ++c) path[i++] = (u16)(*c == '/' ? '\\' : *c);
+        memcpy(pattern, path, i * sizeof(u16));
+        size_t j = i;
+        pattern[j++] = '\\'; pattern[j++] = '*'; pattern[j] = 0;
+        const u16 name[] = { '\\', 0x00e9, 0x4e16, 0x754c, 0xd83d, 0xde00, '.', 't', 'x', 't', 0 };   /* e-acute, CJK, emoji */
+        memcpy(path + i, name, sizeof(name));
+        const u64 file = impl_CreateFileW(path, 0x40000000u, 0, 0, 2 /* CREATE_ALWAYS */, 0x80, 0);
+        assert(file != INVALID_HANDLE_VALUE64);
+        impl_CloseHandle(file);
+        char host[256];
+        snprintf(host, sizeof(host), "%s/\xc3\xa9\xe4\xb8\x96\xe7\x95\x8c\xf0\x9f\x98\x80.txt", dir);
+        assert(access(host, F_OK) == 0);                            /* the host name is the UTF-8 form */
+        assert(impl_GetFileAttributesW(path) != 0xFFFFFFFFu);
+        assert(impl_PathFileExistsW(path));
+        u8 found[592];
+        const u64 find = ((u64(__attribute__((ms_abi)) *)(const u16 *, void *))find_impl("FindFirstFileW"))(pattern, found);
+        assert(find != INVALID_HANDLE_VALUE64);
+        int seen = 0;
+        do { seen |= !memcmp(found + 44, name + 1, sizeof(name) - sizeof(u16)); }
+        while (((u64(__attribute__((ms_abi)) *)(u64, void *))find_impl("FindNextFileW"))(find, found));
+        ((u64(__attribute__((ms_abi)) *)(u64))find_impl("FindClose"))(find);
+        assert(seen);                                               /* the listed name is the one that opens */
+        assert(impl_DeleteFileW(path));
+        assert(access(host, F_OK) != 0);
+        rmdir(dir);
+        puts("non-ASCII file names: PASS");
+    }
     {   /* Closed semaphore slots are all reused: create two, close both, many times over (FH6 exhausted the table). */
         for (int round = 0; round < 70000; ++round) {
             u64 x = impl_CreateSemaphoreA(0, 0, 1, 0), y = impl_CreateSemaphoreA(0, 0, 1, 0);

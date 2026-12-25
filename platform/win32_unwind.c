@@ -271,6 +271,12 @@ static unsigned unwind_operation_slots(unsigned op, unsigned op_info)
     }
 }
 
+/* A stack address that can be read: not in the never-mapped first 64 KiB, and in the user half. */
+int beer_unwind_stack_plausible(uint64_t address)
+{
+    return address >= 0x10000u && address < 0x800000000000ull;
+}
+
 uint64_t beer_virtual_unwind_with_locations(uint32_t handler_type, uint64_t image_base,
                             uint64_t control_pc,
                             const BeerRuntimeFunction *function_entry,
@@ -354,6 +360,7 @@ uint64_t beer_virtual_unwind_with_locations(uint32_t handler_type, uint64_t imag
             switch (op) {
             case UWOP_PUSH_NONVOL:
                 if (op_info >= 16) goto fail;
+                if (!beer_unwind_stack_plausible(rsp)) goto fail;
                 set_gp(context, op_info, read_u64((const void *)(uintptr_t)rsp));
                 if (locations) updated.integer[op_info] = rsp;
                 rsp += 8;
@@ -382,6 +389,7 @@ uint64_t beer_virtual_unwind_with_locations(uint32_t handler_type, uint64_t imag
             case UWOP_SAVE_NONVOL:
                 if (op_info >= 16 || index + 1 >= count) goto fail;
                 offset = (uint64_t)read_u16(codes + (index + 1) * 2) * 8;
+                if (!beer_unwind_stack_plausible(save_base + offset)) goto fail;
                 set_gp(context, op_info,
                       read_u64((const void *)(uintptr_t)(save_base + offset)));
                     if (locations) updated.integer[op_info] = save_base + offset;
@@ -390,6 +398,7 @@ uint64_t beer_virtual_unwind_with_locations(uint32_t handler_type, uint64_t imag
             case UWOP_SAVE_NONVOL_FAR:
                 if (op_info >= 16 || index + 2 >= count) goto fail;
                 offset = read_u32(codes + (index + 1) * 2);
+                if (!beer_unwind_stack_plausible(save_base + offset)) goto fail;
                 set_gp(context, op_info,
                       read_u64((const void *)(uintptr_t)(save_base + offset)));
                     if (locations) updated.integer[op_info] = save_base + offset;
@@ -398,6 +407,7 @@ uint64_t beer_virtual_unwind_with_locations(uint32_t handler_type, uint64_t imag
             case UWOP_SAVE_XMM128:
                 if (op_info >= 16 || index + 1 >= count) goto fail;
                 offset = (uint64_t)read_u16(codes + (index + 1) * 2) * 16;
+                if (!beer_unwind_stack_plausible(save_base + offset)) goto fail;
                 memcpy(context + 0x1a0 + op_info * 16,
                       (const void *)(uintptr_t)(save_base + offset), 16);
                     if (locations) updated.floating[op_info] = save_base + offset;
@@ -406,6 +416,7 @@ uint64_t beer_virtual_unwind_with_locations(uint32_t handler_type, uint64_t imag
             case UWOP_SAVE_XMM128_FAR:
                 if (op_info >= 16 || index + 2 >= count) goto fail;
                 offset = read_u32(codes + (index + 1) * 2);
+                if (!beer_unwind_stack_plausible(save_base + offset)) goto fail;
                 memcpy(context + 0x1a0 + op_info * 16,
                       (const void *)(uintptr_t)(save_base + offset), 16);
                     if (locations) updated.floating[op_info] = save_base + offset;
@@ -415,6 +426,7 @@ uint64_t beer_virtual_unwind_with_locations(uint32_t handler_type, uint64_t imag
                 uint64_t error_offset = op_info ? 8 : 0;
                 if (op_info > 1) goto fail;
                 uint64_t machine = rsp + error_offset;
+                if (!beer_unwind_stack_plausible(machine)) goto fail;
                 uint64_t rip = read_u64((const void *)(uintptr_t)machine);
                 uint64_t final_rsp = read_u64((const void *)(uintptr_t)(machine + 24));
                 memcpy(context + 0xf8, &rip, sizeof(rip));
@@ -450,6 +462,7 @@ uint64_t beer_virtual_unwind_with_locations(uint32_t handler_type, uint64_t imag
     {
         uint64_t rsp = get_gp(context, 4);
         if (establisher_frame) *establisher_frame = body_frame;
+        if (!beer_unwind_stack_plausible(rsp)) goto fail;
         uint64_t rip = read_u64((const void *)(uintptr_t)rsp);
         rsp += 8;
         memcpy(context + 0xf8, &rip, sizeof(rip));

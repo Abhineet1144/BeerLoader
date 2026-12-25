@@ -581,11 +581,24 @@ static void sampler_windows_update(BD12DescriptorHeap *heap, uint32_t index, uin
 #define SAMPLER_WINDOWS(heap, index, count) \
     do { if ((heap)->table_windows && (heap)->payload_stride && (count)) sampler_windows_update(heap, index, count); } while (0)
 
+/* BEER_BD12_MIRROR_SAMPLER_GEN=1 (off by default until tested in games): sampler writes and copies that arrive here
+ * (CreateSampler and CopyDescriptors write the heap's records directly, not through bd12_descriptor_write_sampler)
+ * bump the heap's generation, so the heap mirror's sampler array (SamplerDescriptorHeap[] in ray-tracing and bindless
+ * pipelines, mirror_refresh_samplers) is rewritten at its next bind. Without it the mirror keeps the samplers the heap
+ * held at its first bind. */
+static void sampler_heap_changed(BD12DescriptorHeap *heap)
+{
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("BEER_BD12_MIRROR_SAMPLER_GEN"); on = v && *v == '1'; }
+    if (on && heap->type == 1) __atomic_add_fetch(&heap->sampler_gen, 1, __ATOMIC_RELAXED);
+}
+
 void bd12_heap_written(const void *first, uint32_t count, VkDescriptorType null_type)
 {
     BD12DescriptorHeap *heap = bd12_heap_from_cpu(first);
     if (!heap) { BD12_DESCRIPTORS_WRITTEN(); return; }   /* unknown heap: every resolved set may be stale */
     bd12_heap_note_write(heap);
+    sampler_heap_changed(heap);
     const uint32_t index = (uint32_t)((const BD12Descriptor *)first - heap->descriptors);
     if (index + count > heap->count) count = heap->count - index;
     if (heap->payload_stride) {
@@ -604,6 +617,7 @@ void bd12_heap_copied(const void *dst, const void *src, uint32_t count)
     BD12DescriptorHeap *to = bd12_heap_from_cpu(dst);
     if (!to) { BD12_DESCRIPTORS_WRITTEN(); return; }
     bd12_heap_note_write(to);
+    sampler_heap_changed(to);
     const uint32_t index = (uint32_t)((const BD12Descriptor *)dst - to->descriptors);
     if (index + count > to->count) count = to->count - index;
     if (to->payload_stride) {

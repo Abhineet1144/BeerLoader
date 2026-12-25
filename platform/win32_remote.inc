@@ -123,7 +123,33 @@ static u32 beer_remote_child_start_thread(const uint64_t in[BEER_CHILD_RPC_IN], 
     return 0;
 }
 
-static const BeerChildHooks g_beer_remote_child_hooks = { beer_remote_child_rpc, beer_remote_child_start_thread };
+/* Handle transfer for DuplicateHandle between a parent and its child: 'H' installs the parent's object here (in[1]:
+ * inheritable), 'G' describes handle in[0] of ours (in[1]: DUPLICATE_CLOSE_SOURCE, in[2]: only close it). */
+static u32 beer_remote_child_transfer(char op, const uint64_t in[BEER_CHILD_RPC_IN], const char *text, int fd,
+                                      uint64_t out[BEER_CHILD_RPC_OUT], char reply[BEER_CHILD_TEXT], int *reply_fd)
+{
+    if (op == 'H') {
+        out[0] = beer_handle_install(text, fd >= 0 ? fd : INT_MAX);
+        if (!out[0]) { if (fd >= 0) close(fd); return 8; }
+        if (in[1]) handle_set_inheritable(out[0], 1);
+        return 0;
+    }
+    u32 error = 0;
+    if (!in[2]) {
+        int owned = 0, own = -1;
+        const int described = beer_handle_describe(in[0], 0, 3, reply, BEER_CHILD_TEXT, &own, &owned);
+        if (described <= 0) error = described < 0 ? 6 : 50;
+        else if (own >= 0) {
+            *reply_fd = owned ? own : fcntl(own, F_DUPFD_CLOEXEC, 3);   /* the handle may be closed before the send */
+            if (*reply_fd < 0) error = 8;
+        }
+    }
+    if (in[1] && in[0] < UINT64_MAX - 1) impl_CloseHandle(in[0]);
+    return error;
+}
+
+static const BeerChildHooks g_beer_remote_child_hooks = {
+    beer_remote_child_rpc, beer_remote_child_start_thread, beer_remote_child_transfer };
 
 /* ---- Parent side ---- */
 /* Remote thread handles: manual-reset events signalled when the child reports the thread finished. */
@@ -197,6 +223,84 @@ static int beer_remote_call(u64 process, char op, const u64 in[BEER_CHILD_RPC_IN
     if (error == 6 || error == 31) g_last_error = 5;             /* the child is gone: ERROR_ACCESS_DENIED */
     if (error) out[0] = 0;
     return 1;
+}
+
+/* DuplicateHandle with a child as the source and/or target process. Chromium's Mojo broker moves every handle between
+ * its processes this way. Handles of kinds without a cross-process form (mutexes, semaphores, threads, completion
+ * ports, tokens) fail with ERROR_NOT_SUPPORTED. DUPLICATE_CLOSE_SOURCE closes the source even on failure. */
+static u64 beer_duplicate_across_inner(u64 source_process, u64 source, u64 target_process, u64 *target, u32 access,
+                                       u32 inherit, u32 options)
+{
+    const int source_here = source_process == (u64)-1 || source_process == (u64)-2;
+    const int target_here = target_process == (u64)-1 || target_process == (u64)-2;
+    const u64 from = source_here ? 0 : beer_remote_token(source_process);
+    const u64 to = target_here || !target_process ? 0 : beer_remote_token(target_process);
+    const int close_only = !target_process && (options & 1u);
+    if ((!source_here && !from) || (!target_here && !close_only && !to)) {
+        /* another program's process, or no process at all */
+        g_last_error = beer_proc_handle_pid(source_here ? target_process : source_process) > 0 ? 5 : 6;
+        return 0;
+    }
+    if (!close_only && !target) { g_last_error = 87; return 0; }
+    u64 out[BEER_CHILD_RPC_OUT], local = source;
+    char text[BEER_CHILD_TEXT] = "";
+    int fd = -1, error = 0;
+    if (from) {                                                  /* bring it here first */
+        const u64 in[BEER_CHILD_RPC_IN] = { source, options & 1u, close_only };
+        error = beer_child_transfer(from, 'G', in, "", -1, out, text, &fd);
+        if (!error && close_only) return 1;
+        if (!error) {
+            local = beer_handle_install(text, fd >= 0 ? fd : INT_MAX);
+            if (!local) error = 8;
+            else fd = -1;
+        }
+        if (fd >= 0) close(fd);
+        if (error) { g_last_error = error == 31 ? 5 : (u32)error; return 0; }
+    }
+    int local_owned = from != 0;                                 /* ours to close: a temporary unless it is the result */
+    if (!(options & 2u)) {                                       /* a section handle with reduced access */
+        u64 reduced;
+        u32 status;
+        if (beer_nt_section_duplicate(local, &reduced, access, 0, &status)) {
+            if (status) error = status == BEER_STATUS_INVALID_HANDLE ? 6 : status == BEER_STATUS_ACCESS_DENIED ? 5 : 8;
+            if (local_owned || (options & 1u)) impl_CloseHandle(local);
+            if (error) { g_last_error = (u32)error; return 0; }
+            local = reduced;
+            local_owned = 1;
+        }
+    }
+    if (target_here) {
+        if (inherit) handle_set_inheritable(local, 1);
+        *target = local;
+        g_last_error = 0;
+        return 1;
+    }
+    int owned = 0;
+    const int described = beer_handle_describe(local, 0, 3, text, sizeof(text), &fd, &owned);
+    if (described <= 0) error = described < 0 ? 6 : 50;
+    else {
+        const u64 in[BEER_CHILD_RPC_IN] = { 0, inherit != 0 };
+        error = beer_child_transfer(to, 'H', in, text, fd, out, NULL, NULL);
+    }
+    if (owned && fd >= 0) close(fd);
+    if (local_owned || ((options & 1u) && local < UINT64_MAX - 1)) impl_CloseHandle(local);
+    if (error) { g_last_error = error == 31 ? 5 : (u32)error; return 0; }
+    *target = out[0];
+    g_last_error = 0;
+    return 1;
+}
+
+static u64 beer_duplicate_across(u64 source_process, u64 source, u64 target_process, u64 *target, u32 access,
+                                 u32 inherit, u32 options)
+{
+    const u64 done = beer_duplicate_across_inner(source_process, source, target_process, target, access, inherit, options);
+    if (!done) {
+        const u32 error = g_last_error;
+        beer_pipe_event(source_process == (u64)-1 ? "DuplicateHandle to a process failed" : "DuplicateHandle from a process failed",
+                        source, error, 1);
+        g_last_error = error;
+    }
+    return done;
 }
 
 static u64 beer_remote_virtual_alloc(u64 process, void *address, u64 size, u32 type, u32 protect, int *handled)

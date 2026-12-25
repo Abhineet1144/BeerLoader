@@ -14,6 +14,8 @@
 extern void *__attribute__((weak)) beer_dxgi_factory(void);
 extern void *__attribute__((weak)) beer_dxgi_adapter(void);
 extern int __attribute__((weak)) xwayland_window_set_fullscreen(int enabled);
+extern int __attribute__((weak)) beer_popup_swapchain(uint64_t hwnd);
+extern void __attribute__((weak)) beer_popup_present(uint64_t hwnd, uint32_t width, uint32_t height, const uint32_t *argb);
 
 typedef struct {
     B11Obj obj;
@@ -194,11 +196,47 @@ static B11HR make_back_buffer(B11Swap *s)
     return B11_S_OK;
 }
 
+/* A swap chain on a popup window (loader.c, beer_popup_swapchain): read back and drawn on the popup's own surface.
+ * Popups are small and present rarely, so the copy does not matter. 0: not such a swap chain, present as usual. */
+static int present_popup(B11Swap *s)
+{
+    uint64_t hwnd;
+    memcpy(&hwnd, s->desc + 48, 8);                       /* DXGI_SWAP_CHAIN_DESC.OutputWindow */
+    if (!beer_popup_swapchain || !beer_popup_present || !beer_popup_swapchain(hwnd) || !s->back->image) return 0;
+    const int bgra = s->format == 87 || s->format == 88 || s->format == 91;
+    if (!bgra && s->format != 28 && s->format != 29) return 0;
+    B11Device *dev = s->obj.dev;
+    BD12Buffer *pixels = bd12_buffer_create_committed(dev->bd, BD12_HEAP_READBACK, (size_t)s->width * s->height * 4);
+    if (!pixels) return 0;
+    pthread_mutex_lock(&dev->lock);
+    b11_texture_use(dev->immediate, s->back, BD12_STATE_COPY_SOURCE);
+    bd12_cmd_global_barrier(b11_cmd(dev));
+    bd12_cmd_copy_image_to_buffer(b11_cmd(dev), pixels, 0, s->width * 4, s->back->image, (BD12ImagePoint){0}, s->width, s->height, 1);
+    bd12_cmd_host_visibility(b11_cmd(dev), pixels);
+    b11_texture_use(dev->immediate, s->back, BD12_STATE_PRESENT);
+    pthread_mutex_unlock(&dev->lock);
+    b11_flush(dev, 1);
+    uint32_t *px = pixels->cpu;
+    if (px) {
+        if (!bgra)
+            for (size_t i = 0, n = (size_t)s->width * s->height; i < n; ++i)
+                px[i] = (px[i] & 0xff00ff00u) | (px[i] & 0xffu) << 16 | (px[i] >> 16 & 0xffu);
+        beer_popup_present(hwnd, s->width, s->height, px);
+    }
+    bd12_buffer_destroy(pixels);
+    bd12_device_advance_epoch(dev->bd);
+    dev->frame++;
+    s->frame_serial[s->present_count % 8] = dev->serial;
+    s->present_count++;
+    return 1;
+}
+
 static B11HR B11_MS sc_present(B11Swap *s, uint32_t sync, uint32_t flags)
 {
     (void)sync; (void)flags;
     B11Device *dev = s->obj.dev;
     if (flags & 1) return B11_S_OK;                       /* DXGI_PRESENT_TEST */
+    if (present_popup(s)) return B11_S_OK;
     pthread_mutex_lock(&dev->lock);
     b11_cmd(dev);
     b11_texture_use(dev->immediate, s->back, BD12_STATE_PRESENT);
@@ -316,8 +354,11 @@ static B11HR B11_MS sc_present(B11Swap *s, uint32_t sync, uint32_t flags)
     if (presenter && s->back->image) {
         struct timespec a, b;
         clock_gettime(CLOCK_MONOTONIC, &a);
-        presenter(s->back->image->image, bd12_layout_for_state(BD12_STATE_PRESENT, 0), s->width, s->height, s->format);
+        const int shown = presenter(s->back->image->image, bd12_layout_for_state(BD12_STATE_PRESENT, 0), s->width, s->height, s->format);
         clock_gettime(CLOCK_MONOTONIC, &b);
+        if (getenv("BEER_BD11_FRAMELOG"))
+            fprintf(stderr, "[BD11 PRESENT] %ld.%03ld swap=%p #%u %ux%u -> %d\n", (long)b.tv_sec, b.tv_nsec / 1000000, (void *)s,
+                    s->present_count, s->width, s->height, shown);
         present_ns += (uint64_t)((b.tv_sec - a.tv_sec) * 1000000000ll + (b.tv_nsec - a.tv_nsec));
     }
     {   /* BEER_BD11_FPS=1: presents per second and the sync interval the game asks for. */

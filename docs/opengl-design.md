@@ -230,6 +230,40 @@ Minecraft defines its 16x16 animated-sprite frame textures with levels 0..5, whe
 which left most of `water_still`'s atlas cell transparent. Fix: empty `glTexImage` levels are ignored, and a same-size
 reallocation keeps the levels already defined.
 
+## Code review (2026-12-24)
+
+Read-through of the whole layer; fixed:
+
+- `glDeleteTextures` left the texture bound in image units (`ctx->images`): read after free on the next draw/dispatch.
+- `wglMakeCurrent` on a resized window destroyed the window images while the context's open list still drew to them;
+  the context is flushed first now. A failed `wglMakeCurrent` no longer marks the previous context free.
+- Redefining a 3D texture with another depth kept the old image (out-of-bounds upload); `full_chain` ignored depth.
+- `glClear(GL_STENCIL_BUFFER_BIT)` ignored `glStencilMask(0)`.
+- `glReadPixels` of depth as `GL_UNSIGNED_BYTE`/`GL_UNSIGNED_SHORT` wrote 4 bytes per pixel (past the buffer).
+- `GL_COLOR_LOGIC_OP` / `glLogicOp` now reach the pipeline (`BEER_GL_LOGIC_OP=0` ignores them as before).
+- Blending is off for integer colour attachments (Vulkan forbids it; GL skips it).
+- `glGetUniformiv` on a sampler/image returned float bits.
+- Object names from 2^24 are refused (`names_reserve` looped forever from 0x80000000).
+- A lost device logs its failed submits a few times, not once per submit.
+
+Found, not fixed (none on Minecraft/Sodium's normal path):
+
+- Provoking vertex: Vulkan's default is the first vertex, GL's the last; `flat` varyings that differ per vertex take
+  the wrong one. Needs VK_EXT_provoking_vertex on the shared device.
+- `layout(binding = N)` on samplers and uniform blocks is not the initial unit/binding point (shaderc auto-binding
+  hides which bindings the source gave). Images and SSBOs honour it.
+- Struct uniforms in the default block (`light.pos`, `lights[1].color`) are not reflected by member.
+- `glBindFragDataLocation` does nothing; `glGetFragDataLocation` returns 0.
+- Multisample renderbuffers: pipelines are always 1 sample, blits do not resolve.
+- 3D/layered attachments reach slice/layer 0 only; `glClear` clears layer 0 of a layered attachment.
+- `glReadPixels` converts 8-bit sources only; uploads with an unusual format/type pair of the same byte size are
+  copied raw; D32F_S8 uploads use the wrong staging stride.
+- No clipping of application rectangles in `glReadPixels`, `glCopyTexSubImage2D`, `glTexSubImage*`, `glCopyImageSubData`.
+- Respecifying a texture/renderbuffer attached to the bound framebuffer keeps the open pass on the old image.
+- Primitive restart uses Vulkan's fixed index only; ubyte index path reads the CPU copy mid-draw.
+- `GL_FRAMEBUFFER_SRGB` off is not honoured for sRGB attachments; `wglSwapIntervalEXT` is stored, not applied.
+- Sampler arrays longer than 16; a uniform named `sampler` (renamed for the compiler) is not found by name.
+
 ## Notes
 
 - `impl_GetProcAddress` allocates thunks without a lock (`g_nstubs`). Concurrent `wglGetProcAddress` calls need one.

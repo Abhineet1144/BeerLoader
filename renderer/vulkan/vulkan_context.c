@@ -616,6 +616,7 @@ int beer_vulkan_context_initialize(void)
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR,
         .pNext = &rt_pipeline_features
     };
+    VkBool32 rt_handle_replay = VK_FALSE;
     if (rt_ext_as && rt_ext_rtp && rt_ext_rq && rt_ext_dho &&
         !getenv("BEER_NO_RT")) {
         VkPhysicalDeviceFeatures2 query = {
@@ -624,6 +625,11 @@ int beer_vulkan_context_initialize(void)
         };
         g_context.GetPhysicalDeviceFeatures2KHR(g_context.physical_device,
                                                 &query);
+        {   /* Opt-in: shader group handles that stay the same across pipelines (see bd12_rtpipe.c). */
+            const char *replay = getenv("BEER_BD12_RT_HANDLE_REPLAY");
+            rt_handle_replay = replay && *replay == '1' &&
+                               rt_pipeline_features.rayTracingPipelineShaderGroupHandleCaptureReplay;
+        }
         if (rt_as_features.accelerationStructure &&
             rt_pipeline_features.rayTracingPipeline &&
             rt_query_features.rayQuery) {
@@ -756,8 +762,10 @@ int beer_vulkan_context_initialize(void)
         rt_pipeline_features = (VkPhysicalDeviceRayTracingPipelineFeaturesKHR){
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR,
             .pNext = &rt_as_features,
-            .rayTracingPipeline = VK_TRUE
+            .rayTracingPipeline = VK_TRUE,
+            .rayTracingPipelineShaderGroupHandleCaptureReplay = rt_handle_replay
         };
+        g_context.modern.rt_handle_replay = rt_handle_replay ? 1 : 0;
         rt_query_features = (VkPhysicalDeviceRayQueryFeaturesKHR){
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR,
             .pNext = &rt_pipeline_features,

@@ -14,6 +14,9 @@ BglShare *bgl_share_create(void)
 static int names_reserve(BglNames *names, GLuint name)
 {
     if (name < names->capacity) return 1;
+    /* Names come from the application (glBindTexture of a name it chose): the doubling wrapped to 0 and never
+     * ended for names from 0x80000000, and a name just below asked for gigabytes. */
+    if (name >= (1u << 24)) return 0;
     uint32_t capacity = names->capacity ? names->capacity : 64;
     while (capacity <= name) capacity *= 2;
     void **grown = realloc(names->items, capacity * sizeof(*grown));

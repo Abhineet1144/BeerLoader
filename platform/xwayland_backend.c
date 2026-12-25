@@ -166,6 +166,28 @@ typedef struct {
 } XButtonEvent;
 
 typedef XKeyEvent XMotionEvent;
+typedef struct {
+    int type;
+    unsigned long serial;
+    Bool send_event;
+    Display *display;
+    Window window, root, subwindow;
+    unsigned long time;
+    int x, y, x_root, y_root;
+    int mode, detail;
+    Bool same_screen, focus;
+    unsigned int state;
+} XCrossingEventLocal;
+/* EnterNotify (7) / LeaveNotify (8). A grab starting (mode 1) is not the pointer moving, and while a button is held the
+ * window keeps the mouse; its release then brings a crossing of mode 2. */
+static void crossing_event(const XCrossingEventLocal *c, XwaylandEvent *out)
+{
+    if (c->mode == 1 || (c->mode == 0 && (c->state & 0x1f00u))) return;
+    out->type = c->type == 7 ? XWAYLAND_EVENT_POINTER_ENTER : XWAYLAND_EVENT_POINTER_LEAVE;
+    out->x = c->x; out->y = c->y;
+    out->root_x = c->x_root; out->root_y = c->y_root;
+    out->state = c->state;
+}
 
 #define BEER_DESKTOP_ICON_MAX_DIMENSION 64
 
@@ -174,6 +196,8 @@ typedef struct {
     Display *display;
     Window window;
     Atom wm_delete;
+    Window foreign_window;      /* another process's window that presents go to; 0 = our own */
+    int foreign_width, foreign_height;
     int x;
     int y;
     int width;
@@ -643,6 +667,7 @@ int xwayland_window_create(int x, int y, int width, int height,
                       (1L << 1)  | /* KeyReleaseMask */
                       (1L << 2)  | /* ButtonPressMask */
                       (1L << 3)  | /* ButtonReleaseMask */
+                      (1L << 4) | (1L << 5) | /* EnterWindowMask, LeaveWindowMask */
                       (1L << 6)  | /* PointerMotionMask */
                       (1L << 22));  /* PropertyChangeMask: needed once to read the server time */
     {   /* A window stamped with the current server time is treated by the compositor as freshly user-launched. */
@@ -1370,7 +1395,7 @@ static int surface_create(int x, int y, int width, int height, int managed, cons
     memset(&attributes, 0, sizeof(attributes));
     attributes.colormap = g_x11.CreateColormap(g_x11.display, root, info.visual, 0 /* AllocNone */);
     attributes.override_redirect = managed ? 0 : 1;   /* a popup: placed by the game, no frame */
-    attributes.event_mask = (1L << 2) | (1L << 3) | (1L << 6) | (1L << 15);   /* buttons, motion, exposure */
+    attributes.event_mask = (1L << 2) | (1L << 3) | (1L << 4) | (1L << 5) | (1L << 6) | (1L << 15);   /* buttons, crossing, motion, exposure */
     if (managed) attributes.event_mask |= (1L << 0) | (1L << 1) | (1L << 17) | (1L << 21);  /* keys, structure, focus */
     const unsigned long mask = (1UL << 1) | (1UL << 3) | (1UL << 9) | (1UL << 11) | (1UL << 13);
     s->window = g_x11.CreateWindow(g_x11.display, root, x, y, (unsigned)width, (unsigned)height, 0, 32,
@@ -1572,7 +1597,10 @@ int xwayland_window_poll_event(XwaylandEvent *out)
     g_x11.NextEvent(g_x11.display, &event);
     /* Events of a secondary surface: tagged with its id. Pointer and expose events for every surface; keys, focus,
      * position and close for managed (dialog) surfaces. */
-    if (((event.type >= 2 && event.type <= 12) || event.type == 22 || event.type == 33) &&
+    /* Map, unmap and destroy (17-19) of a secondary surface are not the native window's: taken for it, closing a
+     * second browser window told the first one that it was hidden, and it stopped drawing. */
+    if (((event.type >= 2 && event.type <= 12) || (event.type >= 17 && event.type <= 19) || event.type == 22 ||
+         event.type == 33) &&
         ((XAnyEventLocal *)&event)->window != g_x11.window) {
         const Window target = ((XAnyEventLocal *)&event)->window;
         int id = 0;
@@ -1612,6 +1640,9 @@ int xwayland_window_poll_event(XwaylandEvent *out)
             out->root_x = button->x_root; out->root_y = button->y_root;
             out->button = button->button;
             out->state = button->state;
+            out->surface = id;
+        } else if (id && (event.type == 7 || event.type == 8)) {
+            crossing_event((XCrossingEventLocal *)&event, out);
             out->surface = id;
         } else if (id && event.type == 6) {
             XMotionEvent *motion = (XMotionEvent *)&event;
@@ -1654,6 +1685,8 @@ int xwayland_window_poll_event(XwaylandEvent *out)
             out->state = motion->state;
             break;
         }
+        case 7:
+        case 8: crossing_event((XCrossingEventLocal *)&event, out); break;
         case 35: { /* GenericEvent: XInput2 raw motion */
             struct {
                 int type; unsigned long serial; int send_event; Display *display;
@@ -1759,7 +1792,10 @@ int xwayland_window_poll_event(XwaylandEvent *out)
         }
         case 33: {
             XClientMessageEvent *client = (XClientMessageEvent *)&event;
-            if ((Atom)client->data.l[0] == g_x11.wm_delete)
+            if (client->message_type == g_x11.InternAtom(g_x11.display, "_BEER_OWNER_MESSAGE", 0)) {
+                out->type = XWAYLAND_EVENT_OWNER_MESSAGE;
+                for (int i = 0; i < 4; ++i) out->message[i] = (unsigned int)client->data.l[i];
+            } else if ((Atom)client->data.l[0] == g_x11.wm_delete)
                 out->type = XWAYLAND_EVENT_CLOSE;
             break;
         }
@@ -1958,6 +1994,43 @@ int xwayland_window_present_resource_rgba8(const void *resource, uint64_t serial
                                   width, height, row_pitch);
 }
 
+int xwayland_window_set_foreign(unsigned long window, int width, int height)
+{
+    if (beer_headless()) return 1;
+    pthread_mutex_lock(&g_x11.lock);
+    if (!g_x11.initialized) initialize_locked();
+    if (g_x11.foreign_window != (Window)window) {
+        vulkan_presenter_destroy();            /* its surface belongs to the previous window */
+        g_x11.foreign_window = (Window)window;
+    }
+    g_x11.foreign_width = width; g_x11.foreign_height = height;
+    const int ok = g_x11.display != NULL;
+    pthread_mutex_unlock(&g_x11.lock);
+    return ok;
+}
+
+int xwayland_send_owner_message(unsigned long window, unsigned int kind, unsigned int a, unsigned int b, unsigned int c)
+{
+    if (beer_headless() || !window) return 0;
+    pthread_mutex_lock(&g_x11.lock);
+    if (!g_x11.initialized) initialize_locked();
+    int ok = 0;
+    if (g_x11.display) {
+        XEvent event;
+        memset(&event, 0, sizeof(event));
+        XClientMessageEvent *client = (XClientMessageEvent *)&event;
+        client->type = 33; /* ClientMessage */
+        client->window = (Window)window;
+        client->message_type = g_x11.InternAtom(g_x11.display, "_BEER_OWNER_MESSAGE", 0);
+        client->format = 32;
+        client->data.l[0] = (long)kind; client->data.l[1] = (long)a; client->data.l[2] = (long)b; client->data.l[3] = (long)c;
+        ok = g_x11.SendEvent(g_x11.display, (Window)window, 0, 0, &event);   /* no mask: to the window's creator */
+        g_x11.Flush(g_x11.display);
+    }
+    pthread_mutex_unlock(&g_x11.lock);
+    return ok;
+}
+
 int xwayland_window_present_image(uint64_t image, uint32_t layout, int width,
                                   int height, int direct_blit)
 {
@@ -1965,11 +2038,12 @@ int xwayland_window_present_image(uint64_t image, uint32_t layout, int width,
 
     if (width <= 0 || height <= 0) return 0;
     pthread_mutex_lock(&g_x11.lock);
-    int ok = g_x11.display && g_x11.window && g_x11.presenter != XWAYLAND_PRESENTER_X11;
-    int output_width = g_x11.width > 0 ? g_x11.width : width;
-    int output_height = g_x11.height > 0 ? g_x11.height : height;
+    const Window target = g_x11.foreign_window ? g_x11.foreign_window : g_x11.window;
+    int ok = g_x11.display && target && g_x11.presenter != XWAYLAND_PRESENTER_X11;
+    int output_width = g_x11.foreign_window ? g_x11.foreign_width : g_x11.width > 0 ? g_x11.width : width;
+    int output_height = g_x11.foreign_window ? g_x11.foreign_height : g_x11.height > 0 ? g_x11.height : height;
     int result = ok && vulkan_presenter_present_image(
-        g_x11.display, g_x11.window, image, layout, width, height,
+        g_x11.display, target, image, layout, width, height,
         direct_blit, output_width, output_height);
     pthread_mutex_unlock(&g_x11.lock);
     return result;

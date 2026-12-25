@@ -815,12 +815,14 @@ static void B11_MS view_get_resource(B11Obj *self, void **res)
     *res = v->resource;
     b11_retain(v->resource);
 }
+/* sizeof(D3D11_*_VIEW_DESC): SRV and DSV 24 bytes, RTV and UAV 20. */
+static size_t view_desc_size(uint32_t kind) { return kind == B11_RTV || kind == B11_UAV ? 20 : 24; }
 static void B11_MS view_get_desc(B11Obj *self, uint32_t *desc)
 {
     B11View *v = (B11View *)self;
     if (desc) {
-        /* Legacy SRV_DESC is 24, not the 32-byte internal storage. */
-        memcpy(desc, v->desc_bytes, self->kind == B11_SRV ? 24 : sizeof(v->desc_bytes));
+        /* The caller's structure, not the 32-byte internal storage: writing more smashes its stack. */
+        memcpy(desc, v->desc_bytes, view_desc_size(self->kind));
         if (self->vtable == vt_srv1 && v->dimension == 4) desc[4] = 0;
     }
 }
@@ -855,6 +857,24 @@ static uint32_t default_dim(const B11Texture *t, int srv)
     return t->desc.array_size > 1 ? 5 : 4;
 }
 
+/* GetDesc of a texture view created without a description reports the view it got. `dimension` numbers follow the
+ * SRV/RTV/UAV enums, which agree up to TEXTURE3D; the DSV enum has no BUFFER entry and so is one lower. */
+static void view_default_desc(B11View *v, uint32_t kind)
+{
+    const uint32_t dim = v->dimension;
+    uint32_t *o = v->desc_bytes;
+    *o++ = v->format;
+    *o++ = kind == B11_DSV ? dim - 1 : dim;
+    if (kind == B11_DSV) *o++ = 0;
+    if (dim == 6) return;                                          /* TEXTURE2DMS has no fields */
+    if (dim != 7) {
+        *o++ = v->base_mip;
+        if (kind == B11_SRV) *o++ = v->mip_count;
+    }
+    if (dim == 3 || dim == 5 || dim == 7 || (dim == 8 && kind != B11_SRV)) { *o++ = v->base_layer; *o++ = v->layer_count; }
+    if (dim == 10) { *o++ = v->base_layer; *o++ = v->layer_count / 6; }
+}
+
 static B11HR create_view(B11Device *dev, uint32_t kind, B11Obj *res, const uint32_t *d, void **out)
 {
     if (!out || !res) return B11_E_INVALIDARG;
@@ -867,7 +887,7 @@ static B11HR create_view(B11Device *dev, uint32_t kind, B11Obj *res, const uint3
     if (!v) return B11_E_OUTOFMEMORY;
     b11_retain(res);
     v->resource = res;
-    if (d) memcpy(v->desc_bytes, d, 24);
+    if (d) memcpy(v->desc_bytes, d, view_desc_size(kind));
     v->heap = bd12_descriptor_heap_create(dev->bd, 0, 1);
     if (!v->heap) { view_destroy(&v->obj); return B11_E_OUTOFMEMORY; }
     v->desc = &v->heap->descriptors[0];
@@ -975,6 +995,7 @@ static B11HR create_view(B11Device *dev, uint32_t kind, B11Obj *res, const uint3
             ok = bd12_descriptor_write_dsv(v->heap, 0, t->image, vf, mip, layer, layers, (flags & 1) != 0, (flags & 2) != 0);
         }
         v->dimension = dim; v->format = format;
+        if (!d) view_default_desc(v, kind);
     }
     if (!ok) {
         if (res->kind == B11_TEXTURE) {

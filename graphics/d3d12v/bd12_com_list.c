@@ -1289,9 +1289,53 @@ static int res_may_alias(const ComResource *r)
     return !r || r->heap || r->reserved;
 }
 
+/* BEER_BD12_BARRIER_STATS=1 (diagnostic): histogram of ResourceBarrier contents (kind, resource type, states,
+ * barriers per call), printed every 200,000 calls. */
+static void barrier_stats(uint32_t n, const uint8_t *barriers)
+{
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("BEER_BD12_BARRIER_STATS"); on = v && *v && strcmp(v, "0"); }
+    if (!on) return;
+    static struct { uint32_t key[4]; uint64_t n; } top[128];
+    static uint64_t calls, per_call[5];
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lock);
+    ++calls;
+    ++per_call[n >= 4 ? 4 : n];
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint8_t *b = barriers + (size_t)i * 32;
+        uint32_t k[4] = { rd32(b), 0, 0, 0 };
+        ComResource *r = rdptr(b + 8);
+        k[1] = !r ? 0 : r->buffer ? 1 : r->image ? 2 : 3;
+        if (k[0] == 0) { k[2] = rd32(b + 20); k[3] = rd32(b + 24); }
+        uint32_t j = 0;
+        for (; j < 128 && top[j].n && memcmp(top[j].key, k, sizeof(k)); ++j) {}
+        if (j < 128) { memcpy(top[j].key, k, sizeof(k)); top[j].n++; }
+    }
+    if (!(calls % 200000)) {
+        fprintf(stderr, "[BARRIER STATS] %llu calls; barriers per call 0/1/2/3/4+: %llu %llu %llu %llu %llu\n",
+                (unsigned long long)calls, (unsigned long long)per_call[0], (unsigned long long)per_call[1],
+                (unsigned long long)per_call[2], (unsigned long long)per_call[3], (unsigned long long)per_call[4]);
+        for (int shown = 0; shown < 20; ++shown) {
+            int best = -1;
+            for (int j = 0; j < 128; ++j) if (top[j].n && (best < 0 || top[j].n > top[best].n)) best = j;
+            if (best < 0) break;
+            static const char *const kinds[] = { "transition", "alias", "uav" }, *const res[] = { "null", "buf", "img", "?" };
+            fprintf(stderr, "[BARRIER STATS]   %8llu %s %s %x -> %x\n", (unsigned long long)top[best].n,
+                    top[best].key[0] < 3 ? kinds[top[best].key[0]] : "?", res[top[best].key[1] & 3], top[best].key[2],
+                    top[best].key[3]);
+            top[best].n = 0;
+        }
+        memset(top, 0, sizeof(top));
+        memset(per_call, 0, sizeof(per_call));
+    }
+    pthread_mutex_unlock(&lock);
+}
+
 static void MS cl_barrier(ComList *l, uint32_t n, const uint8_t *barriers)
 {
     LIST_CUR(l);
+    barrier_stats(n, barriers);
     /* One D3D12 ResourceBarrier call: one Vulkan dependency (see bd12_cmd_barrier_batch_begin). */
     if (bd12_trace_active()) {   /* BEER_BD12_TRACE: what each ResourceBarrier call holds */
         char line[512];

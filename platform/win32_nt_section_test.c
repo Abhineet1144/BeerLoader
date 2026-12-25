@@ -132,6 +132,32 @@ static void test_invalid_inputs(void)
            BEER_STATUS_INVALID_HANDLE);
 }
 
+/* A browser holds thousands of sections and views, and probes write access with a duplicate (which a full table would
+ * refuse, making a writable region look read-only). Handles are multiples of 4, like NT's. */
+static void test_many_sections(void)
+{
+    enum { COUNT = 3000 };
+    static uint64_t sections[COUNT];
+    static void *views[COUNT];
+    for (int i = 0; i < COUNT; ++i) {
+        size_t size = 0;
+        assert(beer_nt_section_create(&sections[i], -1, 4096, 0x04, 0x08000000) == 0 && !(sections[i] & 3));
+        assert(beer_nt_section_map(sections[i], &views[i], 0, NULL, &size, 1, 0, 0x04) == 0);
+        *(int *)views[i] = i;
+    }
+    uint64_t copy = 0, refused = 0;
+    uint32_t status = 1;
+    assert(beer_nt_section_duplicate(sections[COUNT - 1], &copy, 2, 0, &status) && !status && copy && !(copy & 3));
+    assert(beer_nt_section_close(copy));
+    assert(beer_nt_section_duplicate(sections[7], &copy, 5, 0, &status) && !status);          /* read-only copy */
+    assert(beer_nt_section_duplicate(copy, &refused, 2, 0, &status) && status == BEER_STATUS_ACCESS_DENIED && !refused);
+    assert(beer_nt_section_close(copy));
+    assert(!beer_nt_section_close(sections[7] + 1));
+    for (int i = 0; i < COUNT; ++i) {
+        assert(*(int *)views[i] == i && beer_nt_section_unmap(views[i]) == 0 && beer_nt_section_close(sections[i]));
+    }
+}
+
 int main(void)
 {
     test_anonymous_section_is_shared();
@@ -140,6 +166,7 @@ int main(void)
     test_image_section_layout();
     test_granular_mapping();
     test_invalid_inputs();
+    test_many_sections();
     beer_nt_section_reset();
     puts("Win32 NT section tests passed");
     return 0;

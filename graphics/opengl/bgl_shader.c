@@ -1488,6 +1488,14 @@ void BGL_MS bgl_glGetUniformfv(GLuint name, GLint location, GLfloat *params)
 
 void BGL_MS bgl_glGetUniformiv(GLuint name, GLint location, GLint *params)
 {
+    {   /* A sampler's or image's unit is an integer: through the float path it came back as float bits. */
+        BGL_CTX(ctx);
+        BglProgram *p = program_get(ctx, name);
+        if (p && p->linked && location >= 0 && (uint32_t)location < p->location_count && params) {
+            const BglUniform *u = &p->uniforms[p->location_uniform[location]];
+            if (u->opaque) { params[0] = u->unit[location - (GLint)u->location]; return; }
+        }
+    }
     bgl_glGetUniformfv(name, location, (GLfloat *)params);
 }
 

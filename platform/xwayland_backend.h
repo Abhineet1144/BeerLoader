@@ -30,7 +30,10 @@ typedef enum {
     /* Unaccelerated relative motion (XInput2 raw); x/y carry the whole-pixel
      * delta. Keeps arriving when the absolute pointer is clamped at a screen
      * or window edge, which mouse look relies on. */
-    XWAYLAND_EVENT_RAW_MOTION
+    XWAYLAND_EVENT_RAW_MOTION,
+    XWAYLAND_EVENT_POINTER_ENTER,   /* x, y, root_x, root_y, state: as a motion */
+    XWAYLAND_EVENT_POINTER_LEAVE,
+    XWAYLAND_EVENT_OWNER_MESSAGE    /* xwayland_send_owner_message from another Beer process: message[] */
 } XwaylandEventType;
 
 typedef struct {
@@ -45,6 +48,7 @@ typedef struct {
     unsigned long keysym;
     unsigned int button;
     unsigned int state;
+    unsigned int message[4];
     int surface;          /* 0: the native window; otherwise the secondary surface (xwayland_surface_create) */
 } XwaylandEvent;
 
@@ -122,6 +126,10 @@ int xwayland_window_present_resource_rgba8(const void *resource, uint64_t serial
                                            int height, int row_pitch);
 /* Presents a Vulkan image (handle as uint64_t) directly through the Vulkan
  * presenter; see vulkan_presenter_present_image. No X11 fallback. */
+/* Presents go to another Beer process's window from now on (0: this process's own again). */
+int xwayland_window_set_foreign(unsigned long window, int width, int height);
+/* A message to the Beer process that owns `window` (XWAYLAND_EVENT_OWNER_MESSAGE there). */
+int xwayland_send_owner_message(unsigned long window, unsigned int kind, unsigned int a, unsigned int b, unsigned int c);
 int xwayland_window_present_image(uint64_t image, uint32_t layout, int width,
                                   int height, int direct_blit);
 /* Native handles of the guest window (Display* and X11 Window) for guest-side Vulkan WSI; 0 when no window. */

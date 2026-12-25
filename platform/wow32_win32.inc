@@ -1536,6 +1536,7 @@ static u64 w32_CreateProcessW(const u32 *args)
     memset(si64, 0, sizeof(si64));
     *(u32 *)si64 = 104;
     if (si32) {
+        *(u64 *)(si64 + 16) = *(const u32 *)(si32 + 8);      /* lpDesktop: zero-extended pointer */
         memcpy(si64 + 32, si32 + 16, 32);                   /* dwX .. dwFlags */
         memcpy(si64 + 64, si32 + 48, 4);                    /* wShowWindow, cbReserved2 */
         for (int i = 0; i < 3; ++i) *(u64 *)(si64 + 80 + 8 * i) = w32_widen(*(const u32 *)(si32 + 56 + 4 * i));

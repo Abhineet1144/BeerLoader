@@ -359,6 +359,18 @@ static void test_buffer(B11Device *d)
     desc.dimension=1; desc.format=0; desc.u.words[2]=0; srv_failure(d,b,&desc,B11_E_NOTIMPL);
     srv_failure(d,b,NULL,B11_E_NOTIMPL); release(b); b11_reap(d);
 }
+/* GetDesc writes exactly sizeof(D3D11_*_VIEW_DESC): one word more hit ANGLE's stack cookie (Chromium). */
+static void test_view_desc_sizes(B11Device *d)
+{
+    B11Texture *t=texture(d,2,28,3,1,0); void *o=NULL;
+    assert(((ViewFn)g_b11_device_vtable[7])(d,&t->obj,NULL,&o)==B11_S_OK);
+    const uint32_t effective[6]={28,5,0,4,0,3}; get_exact(o,8,effective,24);
+    B11View *v=o; for(uint32_t i=0;i<8;++i) v->desc_bytes[i]=0x100+i;
+    const uint32_t raw[6]={0x100,0x101,0x102,0x103,0x104,0x105};
+    const struct { uint32_t kind; size_t size; } kinds[]={{B11_RTV,20},{B11_UAV,20},{B11_DSV,24},{B11_SRV,24}};
+    for(size_t i=0;i<4;++i) { v->obj.kind=kinds[i].kind; get_exact(o,8,raw,kinds[i].size); }
+    release(o); release(t); b11_reap(d);
+}
 int main(void)
 {
     b11_init_vtables(); B11Device d; init_device(&d);
@@ -366,6 +378,7 @@ int main(void)
     test_raster(&d); puts("extended raster: ABI/9 slots/QI/44+40 bytes/validation/rollback PASS");
     test_srv(&d); puts("extended SRV: ABI/10 slots/QI/lifetime/defaults/28+24 bytes/guard pages/rollback/base regression PASS");
     test_dimensions(&d); test_buffer(&d);
+    test_view_desc_sizes(&d); puts("view GetDesc: RTV/UAV 20, SRV/DSV 24 bytes, default description PASS");
     assert(!d.grave_head && atomic_load(&d.obj.refs)==1 && images==image_frees);
     assert(heaps==heap_frees+1); /* exactly one deliberately failed heap allocation */
     assert(!pthread_mutex_destroy(&d.grave_lock));

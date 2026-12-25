@@ -65,6 +65,16 @@ void bd12_rt_load(BD12Device *device)
         device->rt_handle_alignment = rt.shaderGroupHandleAlignment ? rt.shaderGroupHandleAlignment : 32;
         device->rt_max_recursion = rt.maxRayRecursionDepth ? rt.maxRayRecursionDepth : 1;
         device->rt_max_stride = rt.maxShaderGroupStride ? rt.maxShaderGroupStride : 4096;
+        {   /* BEER_BD12_RT_HANDLE_REPLAY=1: the feature was enabled on the shared device (vulkan_context.c) */
+            extern uint32_t g_bd12_rt_replay_size;
+            const BeerVulkanModern *modern = beer_vulkan_modern();
+            if (modern && modern->rt_handle_replay && rt.shaderGroupHandleCaptureReplaySize &&
+                rt.shaderGroupHandleCaptureReplaySize <= 64) {
+                g_bd12_rt_replay_size = rt.shaderGroupHandleCaptureReplaySize;
+                fprintf(stderr, "[BD12 RT] stable shader identifiers on (capture/replay handle %u bytes)\n",
+                        g_bd12_rt_replay_size);
+            }
+        }
         fprintf(stderr, "[BD12 RT] shader group handle %u bytes, base alignment %u, handle alignment %u, max recursion %u\n",
                 device->rt_handle_size, device->rt_base_alignment, device->rt_handle_alignment, device->rt_max_recursion);
     }
@@ -690,7 +700,11 @@ void bd12_cmd_build_as(BD12CmdList *list, const void *desc)
     BD12AccelStruct *dst = get_accel(device, d->dest, type, update ? 0 : sizes[0]);
     BD12AccelStruct *src = update ? get_accel(device, d->source, type, 0) : NULL;
     if (update && !src) __atomic_add_fetch(&g_as_stats[4], 1, __ATOMIC_RELAXED);
-    if (!dst) dst = get_accel(device, d->dest, type, sizes[0]);
+    if (!dst) {
+        dst = get_accel(device, d->dest, type, sizes[0]);
+        /* creating dst can grow (realloc) the buffer's structure array, which src may point into: look it up again */
+        if (src) src = get_accel(device, d->source, type, 0);
+    }
     if (!dst) __atomic_add_fetch(&g_as_stats[3], 1, __ATOMIC_RELAXED);
     as_stats_report();
     if (__atomic_load_n(&g_drop_n, __ATOMIC_RELAXED)) drop_match_build(d->dest);
@@ -853,6 +867,10 @@ void bd12_cmd_copy_as(BD12CmdList *list, uint64_t dst_va, uint64_t src_va,
      * application is the full size, so its destination is large enough. */
     BD12AccelStruct *dst = get_accel(device, dst_va, src->type, src->size);
     if (!dst) { __atomic_add_fetch(&g_as_stats[2], 1, __ATOMIC_RELAXED); return; }
+    if (dst_va != src_va) {   /* creating dst can grow (realloc) the structure array src points into: look it up again */
+        src = get_accel(device, src_va, 0, 0);
+        if (!src) { __atomic_add_fetch(&g_as_stats[1], 1, __ATOMIC_RELAXED); return; }
+    }
     dst->built = 1;
     if (dst != src && src->max_vertex) {   /* a clone keeps the source's geometry description for later updates */
         uint32_t *mv = realloc(dst->max_vertex, src->geometry_count * sizeof(*mv));

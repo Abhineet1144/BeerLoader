@@ -774,6 +774,18 @@ static uint64_t disk_cache_build_key(void)
     return key = h;
 }
 
+/* One-time lazy state (cache directory, build key) is set up under g_lock, before any unlocked use. Every entry point
+ * that reaches disk_cache_load/store calls this first: the build key runs load_api(), and a thread that raced the
+ * first dlopen hashed "-" for vkd3d-shader, so its cache files carried a key the next launch ignored. */
+static void disk_cache_prepare(void)
+{
+    static int ready;
+    if (__atomic_load_n(&ready, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&g_lock);
+    if (!ready) { if (disk_cache_dir()) (void)disk_cache_build_key(); __atomic_store_n(&ready, 1, __ATOMIC_RELEASE); }
+    pthread_mutex_unlock(&g_lock);
+}
+
 static void disk_cache_path(char *path, size_t size, const char *dir, const uint8_t *dxbc, size_t dxbc_size,
                             uint64_t layout_key)
 {
@@ -1214,6 +1226,7 @@ static const BeerD3D12TranslatedShader *translate_rs(const uint8_t *dxbc, size_t
     const uint64_t link_hash = ms ? beer_d3d12_dxil_stage_link_hash(ms, ms_size) : 0;
     if (!link_hash) ms = NULL;
     const uint64_t chash = content_hash(dxbc, dxbc_size);
+    disk_cache_prepare();
     pthread_mutex_lock(&g_lock);
     TranslationCacheEntry *found = cache_find_linked_locked(shader_hash, chash, dxbc_size, layout->hash, link_hash);
     if (found && found->dropped) found = NULL;             /* released: reload below, refilled on insert */
@@ -1328,12 +1341,7 @@ const BeerD3D12TranslatedShader *beer_d3d12_translate_shader(
         set_error("shader is not a valid DXBC container");
         return NULL;
     }
-    {   /* one-time lazy state (cache directory, build key) is set up under the lock, before any unlocked use */
-        static int ready;
-        pthread_mutex_lock(&g_lock);
-        if (!ready) { if (disk_cache_dir()) (void)disk_cache_build_key(); ready = 1; }
-        pthread_mutex_unlock(&g_lock);
-    }
+    disk_cache_prepare();
     return translate_cached(dxbc, dxbc_size, shader_hash);
 }
 

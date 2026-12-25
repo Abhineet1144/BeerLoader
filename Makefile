@@ -11,7 +11,7 @@ TARGET = loader
 
 AUDIO_SRCS = audio/audio_backend.c audio/wasapi_compat.c
 MEDIA_SRCS = media/media_foundation.c media/media_session.c
-PLATFORM_SRCS = platform/beer_env.c platform/xwayland_backend.c platform/win32_environment.c platform/win32_shared_data.c platform/win32_apiset.c platform/win32_bcrypt.c platform/win32_version.c platform/win32_winhttp_url.c platform/win32_winhttp.c platform/win32_full_path.c platform/win32_gdi.c platform/win32_gdiplus.c platform/win32_resource.c platform/win32_address_wait.c platform/win32_registered_message.c platform/win32_tsf.c platform/beer_time.c platform/beer_control.c platform/beer_memory.c platform/beer_objects.c platform/beer_overlay.c platform/beer_post.c platform/beer_capture.c platform/beer_gpu_stats.c platform/beer_gamepad.c platform/beer_evdev.c \
+PLATFORM_SRCS = platform/beer_env.c platform/xwayland_backend.c platform/win32_environment.c platform/win32_shared_data.c platform/win32_apiset.c platform/win32_bcrypt.c platform/win32_version.c platform/win32_winhttp_url.c platform/win32_winhttp.c platform/win32_full_path.c platform/win32_gdi.c platform/win32_gdiplus.c platform/win32_resource.c platform/win32_address_wait.c platform/win32_registered_message.c platform/win32_tsf.c platform/beer_time.c platform/beer_control.c platform/beer_memory.c platform/beer_objects.c platform/beer_overlay.c platform/beer_post.c platform/beer_capture.c platform/beer_live.c platform/beer_gpu_stats.c platform/beer_gamepad.c platform/beer_evdev.c \
 				platform/win32_nt_section.c platform/win32_virtual_memory.c platform/win32_entry.c platform/win32_onexit.c platform/win32_crt_init.c \
                 platform/x64_fault_emulation.c platform/win32_vectored_exception.c platform/win32_unwind.c \
 				platform/win32_seh.c platform/win32_syscall.c platform/beer_message_dialog.c platform/beer_steam_session.c platform/beer_steam_mms.c platform/beer_icon_png.c platform/win32_native_heap.c platform/win32_sddl.c platform/win32_shell_strings.c platform/win32_variant.c platform/win32_schannel.c platform/wow32_math.c
@@ -123,7 +123,8 @@ graphics/d3d11/d3d11_impl.o: graphics/d3d11/d3d11_impl.c
 	$(CC) $(RENDER_CFLAGS) -c $< -o $@
 
 # Mixes and resamples the recorded game audio on every sound-server write.
-platform/beer_capture.o: platform/beer_capture.c
+platform/beer_live.o: platform/beer_live.c platform/beer_live.h platform/beer_capture.h
+platform/beer_capture.o: platform/beer_capture.c platform/beer_live.h
 	$(CC) $(RENDER_CFLAGS) -c $< -o $@
 
 # D3D12's Win64 ABI passes floating-point parameters in XMM registers (for
@@ -366,7 +367,7 @@ test-pipe-query-trace:
 
 test-d3d11-multithread:
 	$(CC) $(D3D12_ABI_CFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -Igraphics/d3d11v -idirafter $(VULKAN_HEADERS) \
-		graphics/d3d11v/bd11_multithread_test.c graphics/d3d11v/bd11_obj.c graphics/d3d11v/bd11_dev.c graphics/d3d11v/bd11_ctx.c graphics/d3d11v/bd11_swap.c graphics/d3d11v/bd11_context_state.c \
+		graphics/d3d11v/bd11_multithread_test.c tests/d3d_event_signaler_stub.c graphics/d3d11v/bd11_obj.c graphics/d3d11v/bd11_dev.c graphics/d3d11v/bd11_ctx.c graphics/d3d11v/bd11_swap.c graphics/d3d11v/bd11_context_state.c \
 		$(D3D12V_SRCS) graphics/d3d12v/bd12_formats.c graphics/d3d12v/bd12_pso.c graphics/d3d12v/bd12_translate.c \
 		graphics/d3d12v/bd12_live.c graphics/d3d12v/bd12_ckpt.c graphics/d3d12v/bd12_gpuprof.c graphics/d3d12v/bd12_cbtweak.c graphics/d3d12v/bd12_com.c \
 		graphics/d3d12/d3d12_shader_translator.c graphics/d3d12/d3d12_dxil_translator.c $(BSC_SRCS) renderer/vulkan/vulkan_context.c platform/beer_env.c \
@@ -378,7 +379,7 @@ test-d3d11-multithread:
 
 test-d3d11-context-state:
 	$(CC) $(D3D12_ABI_CFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -Igraphics/d3d11v -idirafter $(VULKAN_HEADERS) \
-		graphics/d3d11v/bd11_context_state_test.c graphics/d3d11v/bd11_context_state.c graphics/d3d11v/bd11_obj.c graphics/d3d11v/bd11_dev.c graphics/d3d11v/bd11_ctx.c graphics/d3d11v/bd11_swap.c \
+		graphics/d3d11v/bd11_context_state_test.c tests/d3d_event_signaler_stub.c graphics/d3d11v/bd11_context_state.c graphics/d3d11v/bd11_obj.c graphics/d3d11v/bd11_dev.c graphics/d3d11v/bd11_ctx.c graphics/d3d11v/bd11_swap.c \
 		$(D3D12V_SRCS) graphics/d3d12v/bd12_formats.c graphics/d3d12v/bd12_pso.c graphics/d3d12v/bd12_translate.c \
 		graphics/d3d12v/bd12_live.c graphics/d3d12v/bd12_ckpt.c graphics/d3d12v/bd12_gpuprof.c graphics/d3d12v/bd12_cbtweak.c graphics/d3d12v/bd12_com.c \
 		graphics/d3d12/d3d12_shader_translator.c graphics/d3d12/d3d12_dxil_translator.c $(BSC_SRCS) renderer/vulkan/vulkan_context.c platform/beer_env.c \
@@ -390,7 +391,7 @@ test-d3d11-context-state:
 BD11_EXT_TEST_EXTRA_CFLAGS ?=
 test-d3d11-extended-objects:
 	$(CC) $(D3D12_ABI_CFLAGS) $(BD11_EXT_TEST_EXTRA_CFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -Igraphics/d3d11v -idirafter $(VULKAN_HEADERS) \
-		graphics/d3d11v/bd11_extended_objects_test.c graphics/d3d11v/bd11_context_state.c graphics/d3d11v/bd11_obj.c graphics/d3d11v/bd11_dev.c graphics/d3d11v/bd11_ctx.c graphics/d3d11v/bd11_swap.c \
+		graphics/d3d11v/bd11_extended_objects_test.c tests/d3d_event_signaler_stub.c graphics/d3d11v/bd11_context_state.c graphics/d3d11v/bd11_obj.c graphics/d3d11v/bd11_dev.c graphics/d3d11v/bd11_ctx.c graphics/d3d11v/bd11_swap.c \
 		$(D3D12V_SRCS) graphics/d3d12v/bd12_formats.c graphics/d3d12v/bd12_pso.c graphics/d3d12v/bd12_translate.c \
 		graphics/d3d12v/bd12_live.c graphics/d3d12v/bd12_ckpt.c graphics/d3d12v/bd12_gpuprof.c graphics/d3d12v/bd12_cbtweak.c graphics/d3d12v/bd12_com.c \
 		graphics/d3d12/d3d12_shader_translator.c graphics/d3d12/d3d12_dxil_translator.c $(BSC_SRCS) renderer/vulkan/vulkan_context.c platform/beer_env.c \
@@ -404,7 +405,7 @@ test-d3d11-extended-objects:
 BD11_PRIVATE_TEST_EXTRA_CFLAGS ?=
 test-d3d11-private-data:
 	$(CC) $(D3D12_ABI_CFLAGS) $(BD11_PRIVATE_TEST_EXTRA_CFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -Igraphics/d3d11v -idirafter $(VULKAN_HEADERS) \
-		graphics/d3d11v/bd11_private_data_test.c graphics/d3d11v/bd11_context_state.c graphics/d3d11v/bd11_obj.c graphics/d3d11v/bd11_dev.c graphics/d3d11v/bd11_ctx.c graphics/d3d11v/bd11_swap.c \
+		graphics/d3d11v/bd11_private_data_test.c tests/d3d_event_signaler_stub.c graphics/d3d11v/bd11_context_state.c graphics/d3d11v/bd11_obj.c graphics/d3d11v/bd11_dev.c graphics/d3d11v/bd11_ctx.c graphics/d3d11v/bd11_swap.c \
 		$(D3D12V_SRCS) graphics/d3d12v/bd12_formats.c graphics/d3d12v/bd12_pso.c graphics/d3d12v/bd12_translate.c \
 		graphics/d3d12v/bd12_live.c graphics/d3d12v/bd12_ckpt.c graphics/d3d12v/bd12_gpuprof.c graphics/d3d12v/bd12_cbtweak.c graphics/d3d12v/bd12_com.c \
 		graphics/d3d12/d3d12_shader_translator.c graphics/d3d12/d3d12_dxil_translator.c $(BSC_SRCS) renderer/vulkan/vulkan_context.c platform/beer_env.c \
@@ -566,28 +567,30 @@ D3D12V_SRCS = graphics/d3d12v/bd12_device.c graphics/d3d12v/bd12_cmd.c \
               graphics/d3d12v/bd12_heapdb.c graphics/d3d12v/bd12_rootpush.c
 D3D12V_CFLAGS = -O2 -g -Wall -Wextra -pthread -Igraphics/d3d12v -Igraphics/d3d12 -Irenderer/vulkan -idirafter $(VULKAN_HEADERS)
 
-# Standalone tests for the GPU-resident D3D12-on-Vulkan core (no game needed).
-test-bd12-rt:
+# Standalone tests for the GPU-resident D3D12-on-Vulkan core (no game needed). They link the loader's object files
+# (minus loader.o) plus bd12_test_stubs.c for the few loader-only symbols, so new bd12 sources need no list here.
+BD12_TEST_LINK = graphics/d3d12v/bd12_test_stubs.c $(filter-out loader.o,$(OBJS)) $(LDFLAGS)
+test-bd12-rt: $(filter-out loader.o,$(OBJS))
 	$(VULKAN_GLSLC) --target-env=vulkan1.3 graphics/d3d12v/tests/rt_trace.comp -o /tmp/bd12-rt.spv
-	$(CC) $(D3D12V_CFLAGS) graphics/d3d12v/bd12_rt_test.c $(D3D12V_SRCS) graphics/d3d12v/bd12_formats.c renderer/vulkan/vulkan_context.c $(LDFLAGS) -o /tmp/bd12-rt-test
+	$(CC) $(D3D12V_CFLAGS) graphics/d3d12v/bd12_rt_test.c $(BD12_TEST_LINK) -o /tmp/bd12-rt-test
 	/tmp/bd12-rt-test /tmp/bd12-rt.spv
 
-test-d3d12v:
+test-d3d12v: $(filter-out loader.o,$(OBJS))
 	$(VULKAN_GLSLC) --target-env=vulkan1.3 graphics/d3d12v/tests/m1_va_double.comp -o /tmp/bd12-m1.spv
 	$(VULKAN_GLSLC) --target-env=vulkan1.3 graphics/d3d12v/tests/m2_bound.comp -o /tmp/bd12-m2.spv
 	$(VULKAN_GLSLC) --target-env=vulkan1.3 graphics/d3d12v/tests/m3_image.comp -o /tmp/bd12-m3.spv
 	$(VULKAN_GLSLC) --target-env=vulkan1.3 graphics/d3d12v/tests/m4_quad.vert -o /tmp/bd12-m4.vert.spv
 	$(VULKAN_GLSLC) --target-env=vulkan1.3 graphics/d3d12v/tests/m4_quad.frag -o /tmp/bd12-m4.frag.spv
-	$(CC) $(D3D12V_CFLAGS) graphics/d3d12v/bd12_m1_test.c $(D3D12V_SRCS) renderer/vulkan/vulkan_context.c $(LDFLAGS) -o /tmp/bd12-m1-test
-	$(CC) $(D3D12V_CFLAGS) graphics/d3d12v/bd12_m2_test.c $(D3D12V_SRCS) renderer/vulkan/vulkan_context.c $(LDFLAGS) -o /tmp/bd12-m2-test
-	$(CC) $(D3D12V_CFLAGS) graphics/d3d12v/bd12_m3_test.c $(D3D12V_SRCS) renderer/vulkan/vulkan_context.c $(LDFLAGS) -o /tmp/bd12-m3-test
-	$(CC) $(D3D12V_CFLAGS) graphics/d3d12v/bd12_m4_test.c $(D3D12V_SRCS) renderer/vulkan/vulkan_context.c $(LDFLAGS) -o /tmp/bd12-m4-test
-	$(CC) $(D3D12V_CFLAGS) -Igraphics/d3d12 graphics/d3d12v/bd12_com_test.c $(D3D12V_SRCS) graphics/d3d12v/bd12_formats.c graphics/d3d12v/bd12_pso.c graphics/d3d12v/bd12_translate.c graphics/d3d12v/bd12_com.c graphics/d3d12v/bd12_com_list.c graphics/d3d12v/bd12_pipelib.c graphics/d3d12/d3d12_shader_translator.c renderer/vulkan/vulkan_context.c $(LDFLAGS) -o /tmp/bd12-com-test
+	$(CC) $(D3D12V_CFLAGS) graphics/d3d12v/bd12_m1_test.c $(BD12_TEST_LINK) -o /tmp/bd12-m1-test
+	$(CC) $(D3D12V_CFLAGS) graphics/d3d12v/bd12_m2_test.c $(BD12_TEST_LINK) -o /tmp/bd12-m2-test
+	$(CC) $(D3D12V_CFLAGS) graphics/d3d12v/bd12_m3_test.c $(BD12_TEST_LINK) -o /tmp/bd12-m3-test
+	$(CC) $(D3D12V_CFLAGS) graphics/d3d12v/bd12_m4_test.c $(BD12_TEST_LINK) -o /tmp/bd12-m4-test
+	$(CC) $(D3D12V_CFLAGS) graphics/d3d12v/bd12_com_test.c $(BD12_TEST_LINK) -o /tmp/bd12-com-test
 	/tmp/bd12-m1-test /tmp/bd12-m1.spv
 	/tmp/bd12-m2-test /tmp/bd12-m2.spv
 	/tmp/bd12-m3-test /tmp/bd12-m3.spv
 	/tmp/bd12-m4-test /tmp/bd12-m4.vert.spv /tmp/bd12-m4.frag.spv
-	/tmp/bd12-com-test
+	BEER_BD12_FLIGHT_RECORDER=/tmp /tmp/bd12-com-test
 	rm -f /tmp/bd12-com-test /tmp/bd12-m1-test /tmp/bd12-m2-test /tmp/bd12-m3-test /tmp/bd12-m4-test /tmp/bd12-m4.vert.spv /tmp/bd12-m4.frag.spv /tmp/bd12-m1.spv /tmp/bd12-m2.spv /tmp/bd12-m3.spv
 
 test-d3d12:

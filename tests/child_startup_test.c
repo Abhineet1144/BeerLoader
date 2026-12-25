@@ -20,7 +20,7 @@ static uint64_t start(int suspended, int *marker, const char *mode, pid_t *pid)
     assert(!posix_spawn_file_actions_init(&a));
     assert(!posix_spawn_file_actions_adddup2(&a, pipefd[1], 100));
     BeerChildLaunch l;
-    assert(beer_child_prepare(&l, &a, 200));
+    assert(beer_child_prepare(&l, &a, 200, -1));
     assert(fcntl(l.parent_fd, F_GETFD) & FD_CLOEXEC);
     assert(fcntl(l.child_fd, F_GETFD) & FD_CLOEXEC);
     char *args[] = {self, (char *)mode, NULL};

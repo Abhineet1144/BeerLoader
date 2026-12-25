@@ -607,18 +607,27 @@ void bd12_cmd_set_render_targets(BD12CmdList *list,
     static int keep = -1;
     if (keep < 0) {
         const char *v = getenv("BEER_BD12_RT_KEEP");
-        keep = v && *v && strcmp(v, "0");
-        if (keep) fprintf(stderr, "[BD12] render passes stay open when the same render targets are set again\n");
+        keep = v && *v && strcmp(v, "0") ? (atoi(v) == 2 ? 2 : 1) : 0;
+        if (keep) fprintf(stderr, "[BD12] render passes stay open when the same render targets are set again (%s)\n",
+                          keep == 2 ? "same views" : "same descriptors");
     }
-    if (keep && g->rendering && rtv_count == g->rtv_count &&
-        (dsv && dsv->kind == BD12_DESC_DSV) == (g->has_dsv != 0) &&
-        (!g->has_dsv || !memcmp(dsv, &g->dsv, sizeof(*dsv)))) {
-        uint32_t i = 0;
-        for (; i < rtv_count; ++i) {
+    /* BEER_BD12_RT_KEEP=2: compare the image views (what defines the pass) instead of whole descriptors. */
+    if (keep && g->rendering) {
+        const int same_dsv_kind = (dsv && dsv->kind == BD12_DESC_DSV) == (g->has_dsv != 0);
+        int exact = rtv_count == g->rtv_count && same_dsv_kind && (!g->has_dsv || !memcmp(dsv, &g->dsv, sizeof(*dsv)));
+        int views = rtv_count == g->rtv_count && same_dsv_kind &&
+                    (!g->has_dsv || (dsv->image_view == g->dsv.image_view && dsv->image_layout == g->dsv.image_layout));
+        for (uint32_t i = 0; i < rtv_count && (exact || views); ++i) {
             BD12Descriptor zero; memset(&zero, 0, sizeof(zero));
-            if (memcmp(rtvs[i] ? rtvs[i] : &zero, &g->rtv[i], sizeof(zero))) break;
+            const BD12Descriptor *r = rtvs[i] ? rtvs[i] : &zero;
+            if (memcmp(r, &g->rtv[i], sizeof(zero))) exact = 0;
+            if (r->image_view != g->rtv[i].image_view) views = 0;
         }
-        if (i == rtv_count) return;
+        {   /* BEER_BD12_PROF counters: open pass kept / same views stored differently / different targets */
+            extern uint64_t g_bd12_rt_set_counts[3];
+            __atomic_add_fetch(&g_bd12_rt_set_counts[exact ? 0 : views ? 1 : 2], 1, __ATOMIC_RELAXED);
+        }
+        if (exact || (views && keep == 2)) return;
     }
     bd12_cmd_end_rendering(list);
     g->rtv_count = rtv_count;

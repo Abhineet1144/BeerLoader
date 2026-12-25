@@ -993,6 +993,7 @@ typedef struct ComQueue {
     BD12CmdList *batch_lists[64];
     uint32_t batch_list_count;
     BD12FenceOp batch_waits[8];
+    ComFence *batch_wait_refs[8];          /* referenced until the batch is sent */
     uint32_t batch_wait_count;
 } ComQueue;
 
@@ -1218,6 +1219,7 @@ static HR queue_batch_send_locked(ComQueue *q, const BD12FenceOp *signal)
     if (!q->batch_list_count && !q->batch_wait_count && !signal) return HR_OK;
     const VkResult r = com_submit(q->obj.dev, q->lane, q->batch_lists, q->batch_list_count, q->batch_waits,
                                   q->batch_wait_count, signal, signal ? 1u : 0u);
+    for (uint32_t i = 0; i < q->batch_wait_count; ++i) com_release(&q->batch_wait_refs[i]->obj);
     q->batch_list_count = q->batch_wait_count = 0;
     return r == VK_SUCCESS ? HR_OK : HR_E_FAIL;
 }
@@ -1242,6 +1244,8 @@ static HR queue_batch_op(ComQueue *q, QueueOp *op)
     case QUEUE_OP_WAIT:
         /* Waits go before the lists of their submission: send held lists first (D3D12 orders them before it). */
         if (q->batch_list_count || q->batch_wait_count == 8) hr = queue_batch_send_locked(q, NULL);
+        com_add_ref(&op->fence->obj);   /* the op's own reference ends when queue_push returns */
+        q->batch_wait_refs[q->batch_wait_count] = op->fence;
         q->batch_waits[q->batch_wait_count++] = (BD12FenceOp){ op->fence->fence, op->value };
         break;
     case QUEUE_OP_SIGNAL: {

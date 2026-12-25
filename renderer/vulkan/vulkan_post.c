@@ -3,6 +3,7 @@
 #include "../../platform/beer_overlay.h"
 #include "../../platform/beer_post.h"
 #include "../../platform/beer_capture.h"
+#include "../../platform/beer_live.h"
 #include "post_effects_spv.h"
 #include "post_overlay_spv.h"
 
@@ -11,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <zlib.h>
 
 #define OVERLAY_REGION_BYTES BEER_OVERLAY_REGION_BYTES
@@ -26,7 +28,7 @@ static struct {
     FN(CmdDispatch); FN(CmdPipelineBarrier); FN(CmdCopyImageToBuffer); FN(CreateImage); FN(DestroyImage);
     FN(GetImageMemoryRequirements); FN(AllocateMemory); FN(FreeMemory); FN(BindImageMemory); FN(CreateBuffer);
     FN(DestroyBuffer); FN(GetBufferMemoryRequirements); FN(BindBufferMemory); FN(MapMemory); FN(DeviceWaitIdle);
-    FN(CmdBlitImage);
+    FN(CmdBlitImage); FN(CreateEvent); FN(DestroyEvent); FN(GetEventStatus); FN(ResetEvent); FN(CmdSetEvent);
     PFN_vkGetPhysicalDeviceMemoryProperties GetPhysicalDeviceMemoryProperties;
 
     VkDescriptorSetLayout set_layout;
@@ -70,6 +72,7 @@ static struct {
     uint8_t *map;
     size_t capacity;
     atomic_int state;
+    VkEvent done;                 /* set by the GPU once the pixels are there */
     uint64_t due;
     uint64_t tag;                 /* frame_tag of the frame that recorded it */
     uint32_t w, h;
@@ -170,7 +173,7 @@ static int init(void)
     LOAD(CmdDispatch); LOAD(CmdPipelineBarrier); LOAD(CmdCopyImageToBuffer); LOAD(CreateImage); LOAD(DestroyImage);
     LOAD(GetImageMemoryRequirements); LOAD(AllocateMemory); LOAD(FreeMemory); LOAD(BindImageMemory); LOAD(CreateBuffer);
     LOAD(DestroyBuffer); LOAD(GetBufferMemoryRequirements); LOAD(BindBufferMemory); LOAD(MapMemory); LOAD(DeviceWaitIdle);
-    LOAD(CmdBlitImage);
+    LOAD(CmdBlitImage); LOAD(CreateEvent); LOAD(DestroyEvent); LOAD(GetEventStatus); LOAD(ResetEvent); LOAD(CmdSetEvent);
 
     VkDescriptorSetLayoutBinding bindings[3] = {
         { 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
@@ -308,19 +311,30 @@ static void destroy_cap_image(void)
 
 /* Called while no capture runs: frees the readback memory once the encoder handed every buffer back. Safe without a
  * device wait: a buffer is only FREE after the frame that wrote it was collected (its fence signalled). */
+static struct { VkBuffer buffer; VkDeviceMemory memory; } outgrown[12];   /* replaced by larger ones, freed with the rest */
+static int outgrown_count, idle_frames;
+
 static void release_capture_memory(void)
 {
     if (!P.cap_allocated) return;
+    if (++idle_frames < 16) return;      /* live view frees a slot before the rest of its command buffer has run */
     for (int i = 0; i < CAP_SLOTS; ++i)
         if (atomic_load(&S[i].state) != CAP_FREE) return;
     for (int i = 0; i < CAP_SLOTS; ++i) {
         if (S[i].buffer) P.DestroyBuffer(P.device, S[i].buffer, NULL);
         if (S[i].memory) P.FreeMemory(P.device, S[i].memory, NULL);
+        if (S[i].done) P.DestroyEvent(P.device, S[i].done, NULL);
+        S[i].done = VK_NULL_HANDLE;
         S[i].buffer = VK_NULL_HANDLE;
         S[i].memory = VK_NULL_HANDLE;
         S[i].map = NULL;
         S[i].capacity = 0;
     }
+    for (int i = 0; i < outgrown_count; ++i) {
+        P.DestroyBuffer(P.device, outgrown[i].buffer, NULL);
+        P.FreeMemory(P.device, outgrown[i].memory, NULL);
+    }
+    outgrown_count = 0;
     destroy_cap_image();
     P.cap_allocated = 0;
 }
@@ -349,6 +363,8 @@ static int ensure_cap_image(uint32_t w, uint32_t h)
     return 1;
 }
 
+static void watch_live(void);
+
 /* Out image (GENERAL, effects done, overlay not yet blended) -> scaled copy -> a free readback buffer. Leaves the out
  * image in GENERAL, ready for the overlay pass. */
 static void record_capture(VkCommandBuffer cmd)
@@ -362,8 +378,11 @@ static void record_capture(VkCommandBuffer cmd)
     if (slot < 0) { beer_capture_note_busy(); return; }   /* the encoder is behind: the next frame fills this slot */
     const size_t bytes = (size_t)cw * ch * 4;
     if (S[slot].capacity < bytes) {
-        if (S[slot].buffer) P.DestroyBuffer(P.device, S[slot].buffer, NULL);
-        if (S[slot].memory) P.FreeMemory(P.device, S[slot].memory, NULL);
+        if (S[slot].buffer) {
+            if (outgrown_count == (int)(sizeof(outgrown) / sizeof(outgrown[0]))) return;
+            outgrown[outgrown_count].buffer = S[slot].buffer;
+            outgrown[outgrown_count++].memory = S[slot].memory;
+        }
         S[slot].buffer = VK_NULL_HANDLE;
         S[slot].memory = VK_NULL_HANDLE;
         S[slot].capacity = 0;
@@ -403,11 +422,20 @@ static void record_capture(VkCommandBuffer cmd)
         .buffer = S[slot].buffer, .offset = 0, .size = VK_WHOLE_SIZE
     };
     P.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 1, &host, 0, NULL);
+    if (!S[slot].done && P.CreateEvent) {
+        const VkEventCreateInfo info = { .sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO };
+        if (P.CreateEvent(P.device, &info, NULL, &S[slot].done) != VK_SUCCESS) S[slot].done = VK_NULL_HANDLE;
+    }
+    if (S[slot].done) {
+        P.ResetEvent(P.device, S[slot].done);
+        P.CmdSetEvent(cmd, S[slot].done, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    }
     S[slot].due = due;
     S[slot].tag = P.frame_tag;
     S[slot].w = cw;
     S[slot].h = ch;
     atomic_store(&S[slot].state, CAP_RECORDED);
+    watch_live();
     beer_capture_commit(due);
 }
 
@@ -425,6 +453,7 @@ VkImage vulkan_post_apply(VkCommandBuffer cmd, VkImage upload, uint32_t width, u
     const int shot = beer_post_take_screenshot(shot_path, sizeof(shot_path), &shot_clean);
     const int capture = beer_capture_active();
     if (!capture) release_capture_memory();
+    else idle_frames = 0;
     if (!effects && boxes == 0 && !shot && !capture) return VK_NULL_HANDLE;
     if (!prepare_images(upload, width, height)) return VK_NULL_HANDLE;
 
@@ -550,15 +579,48 @@ void vulkan_post_set_frame_tag(uint64_t tag)
     P.frame_tag = tag;
 }
 
+static pthread_mutex_t collect_lock = PTHREAD_MUTEX_INITIALIZER;
+static atomic_int watching;
+
+/* Live view: the presenter only looks at a finished frame when a later one is presented, which would add a frame or more
+ * of delay. This thread hands each one over as soon as the GPU is done with it. */
+static void *watch_thread(void *opaque)
+{
+    (void)opaque;
+    while (beer_live_active()) {
+        pthread_mutex_lock(&collect_lock);
+        for (int i = 0; i < CAP_SLOTS; ++i)
+            if (atomic_load(&S[i].state) == CAP_RECORDED && (S[i].due & BEER_LIVE_DUE) && S[i].done
+                && P.GetEventStatus(P.device, S[i].done) == VK_EVENT_SET) {
+                atomic_store(&S[i].state, CAP_ENCODING);
+                beer_capture_push(i, S[i].map, S[i].w, S[i].h, S[i].due, capture_release);
+            }
+        pthread_mutex_unlock(&collect_lock);
+        usleep(500);
+    }
+    atomic_store(&watching, 0);
+    return NULL;
+}
+
+static void watch_live(void)
+{
+    if (!beer_live_active() || atomic_exchange(&watching, 1)) return;
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, watch_thread, NULL) == 0) pthread_detach(thread);
+    else atomic_store(&watching, 0);
+}
+
 /* Capture frames whose GPU work is complete go to the encoder thread (it reads the mapped memory directly and frees
  * the slot when done). */
 void vulkan_post_collect_frames(uint64_t done_tag)
 {
+    pthread_mutex_lock(&collect_lock);
     for (int i = 0; i < CAP_SLOTS; ++i)
         if (atomic_load(&S[i].state) == CAP_RECORDED && S[i].tag <= done_tag) {
             atomic_store(&S[i].state, CAP_ENCODING);
             beer_capture_push(i, S[i].map, S[i].w, S[i].h, S[i].due, capture_release);
         }
+    pthread_mutex_unlock(&collect_lock);
 }
 
 void vulkan_post_collect(void)

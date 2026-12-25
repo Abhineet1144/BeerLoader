@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "beer_capture.h"
 #include "beer_control.h"
+#include "beer_live.h"
 #include "beer_time.h"
 
 #include <errno.h>
@@ -117,7 +118,7 @@ static uint64_t timeline_ns(void)
 
 int beer_capture_active(void)
 {
-    return atomic_load_explicit(&g_active, memory_order_relaxed);
+    return atomic_load_explicit(&g_active, memory_order_relaxed) || beer_live_active();
 }
 
 void beer_capture_init(const char *exe_path)
@@ -138,7 +139,12 @@ void beer_capture_init(const char *exe_path)
 
 int beer_capture_poll(uint32_t src_w, uint32_t src_h, uint32_t *out_w, uint32_t *out_h, uint64_t *due)
 {
-    if (!beer_capture_active() || src_w < 16 || src_h < 16) return 0;
+    if (!atomic_load_explicit(&g_active, memory_order_relaxed)) {
+        beer_live_paused(0);
+        return beer_live_poll(src_w, src_h, out_w, out_h, due);
+    }
+    beer_live_paused(1);                 /* the readback buffers serve one at a time */
+    if (src_w < 16 || src_h < 16) return 0;
     pthread_mutex_lock(&C.lock);
     int want = 0;
     if (C.phase == RUNNING && !C.stopping) {
@@ -166,6 +172,7 @@ int beer_capture_poll(uint32_t src_w, uint32_t src_h, uint32_t *out_w, uint32_t 
 
 void beer_capture_commit(uint64_t due)
 {
+    if (due & BEER_LIVE_DUE) { beer_live_commit(); return; }
     pthread_mutex_lock(&C.lock);
     if (due > C.planned) C.planned = due;
     pthread_mutex_unlock(&C.lock);
@@ -180,6 +187,7 @@ void beer_capture_note_busy(void)
 
 int beer_capture_push(int slot, const uint8_t *rgba, uint32_t w, uint32_t h, uint64_t due, BeerCaptureRelease release)
 {
+    if (due & BEER_LIVE_DUE) return beer_live_push(slot, rgba, w, h, release);
     pthread_mutex_lock(&C.lock);
     const int take = C.phase == RUNNING && !C.stopping && w == C.w && h == C.h && C.q_count < QUEUE_SIZE;
     if (take) {

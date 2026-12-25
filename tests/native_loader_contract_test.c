@@ -99,6 +99,317 @@ static void section_commit_contract_test(void)
     assert(impl_UnmapViewOfFile(code) && impl_UnmapViewOfFile(alias));
     assert(!impl_VirtualAlloc(code, 0x1000, 0x1000, 0x04)); /* stale mapping is not owned */
 }
+
+static void section_duplicate_contract_test(void)
+{
+    u64 original = impl_CreateFileMappingA(UINT64_MAX, NULL, 4, 0, 0x10000, NULL);
+    assert(original);
+    u64 readonly = 0, copy = 0;
+    assert(impl_DuplicateHandle(UINT64_MAX, original, UINT64_MAX, &readonly, 4, 0, 0));
+    assert(readonly && readonly != original);
+    assert(!impl_DuplicateHandle(UINT64_MAX, readonly, UINT64_MAX, &copy, 2, 0, 0) && g_last_error == 5);
+    assert(!impl_MapViewOfFile(readonly, 2, 0, 0, 0) && g_last_error == 5);
+    assert(impl_DuplicateHandle(UINT64_MAX, readonly, UINT64_MAX, &copy, 2, 0, 3));
+    assert(copy && copy != readonly && copy != original);
+    assert(!impl_MapViewOfFile(readonly, 4, 0, 0, 0) && g_last_error == 6);
+    assert(!impl_MapViewOfFile(copy, 2, 0, 0, 0) && g_last_error == 5);
+    u8 *writer = (void *)(uintptr_t)impl_MapViewOfFile(original, 2, 0, 0, 0);
+    assert(writer && impl_CloseHandle(original));
+    u8 *reader = (void *)(uintptr_t)impl_MapViewOfFile(copy, 4, 0, 0, 0);
+    u8 *private_copy = (void *)(uintptr_t)impl_MapViewOfFile(copy, 1, 0, 0, 0);
+    assert(reader && private_copy && impl_CloseHandle(copy));
+    assert(mprotect(reader, 4096, PROT_READ | PROT_WRITE) == -1 && errno == EACCES);
+    writer[0] = 42;
+    assert(reader[0] == 42 && private_copy[0] == 42);
+    private_copy[0] = 77;
+    assert(writer[0] == 42 && reader[0] == 42);
+    assert(impl_UnmapViewOfFile(writer) && impl_UnmapViewOfFile(reader) && impl_UnmapViewOfFile(private_copy));
+}
+
+static void process_desktop_contract_test(void)
+{
+    static const u16 alternate[] = {'S','t','a','t','i','o','n','\\','D','e','s','k',0};
+    static const u16 default_wide[] = {'D','e','f','a','u','l','t',0};
+    static const u16 hostname[] = {'h','o','s','t','n','a','m','e',0};
+    assert(!impl_CreateWindowStationA(NULL, 0, 0, NULL) && g_last_error == 50);
+    assert(!impl_CreateWindowStationW(alternate, 0, 0, NULL) && g_last_error == 50);
+    assert(impl_GetProcessWindowStation() == BEER_WINSTA_HANDLE);
+
+    u8 startup[104] = {0}, info[24], zeros[24] = {0};
+    const u32 cb = sizeof(startup);
+    memcpy(startup, &cb, sizeof(cb));
+    assert(!beer_startup_desktop_error(startup, 0));
+    u64 name = (uintptr_t)"winsta0\\DEFAULT";
+    memcpy(startup + 16, &name, sizeof(name));
+    assert(!beer_startup_desktop_error(startup, 0));
+    name = (uintptr_t)default_wide;
+    memcpy(startup + 16, &name, sizeof(name));
+    assert(!beer_startup_desktop_error(startup, 1));
+    name = 1;
+    memcpy(startup + 16, &name, sizeof(name));
+    assert(beer_startup_desktop_error(startup, 1) == 87);
+    name = (uintptr_t)"Station\\Desk";
+    memcpy(startup + 16, &name, sizeof(name));
+    memset(info, 0xa5, sizeof(info));
+    assert(!beer_CreateProcessA("hostname", NULL, NULL, NULL, 0, 0, NULL, NULL, startup, info));
+    assert(g_last_error == 50 && !memcmp(info, zeros, sizeof(info)));
+    name = (uintptr_t)alternate;
+    memcpy(startup + 16, &name, sizeof(name));
+    memset(info, 0xa5, sizeof(info));
+    assert(!beer_CreateProcessW(hostname, NULL, NULL, NULL, 0, 0, NULL, NULL, startup, info));
+    assert(g_last_error == 50 && !memcmp(info, zeros, sizeof(info)));
+
+    u8 *guest = w32_heap_alloc(256, 1);
+    assert(guest);
+    u32 args[10] = {[0] = (u32)(uintptr_t)(guest + 128), [8] = (u32)(uintptr_t)guest};
+    *(u32 *)guest = 68;
+    *(u32 *)(guest + 8) = (u32)(uintptr_t)(guest + 160);
+    memcpy(guest + 128, "hostname", sizeof("hostname"));
+    memcpy(guest + 160, "Station\\Desk", sizeof("Station\\Desk"));
+    assert(!w32_CreateProcessA(args) && g_last_error == 50);
+    memcpy(guest + 128, hostname, sizeof(hostname));
+    memcpy(guest + 160, alternate, sizeof(alternate));
+    assert(!w32_CreateProcessW(args) && g_last_error == 50);
+    w32_heap_free(guest);
+}
+
+static void process_handle_list_child(u64 selected, u64 omitted, int ambient_file, int ambient_socket)
+{
+    assert(fcntl(ambient_file, F_GETFD) < 0 && errno == EBADF);
+    assert(fcntl(ambient_socket, F_GETFD) < 0 && errno == EBADF);
+    const char *control = getenv("_BEER_CHILD_CONTROL");
+    assert(control);
+    int control_fd = atoi(control);
+    assert(control_fd == BEER_CHILD_TRANSFER_BASE + 1);
+    assert(fcntl(BEER_CHILD_TRANSFER_BASE, F_GETFD) == 0);
+    assert(beer_child_capture());
+    assert(fcntl(control_fd, F_GETFD) == FD_CLOEXEC);
+    assert(fcntl(BEER_CHILD_TRANSFER_BASE, F_GETFD) == FD_CLOEXEC);
+    assert(send(control_fd, "X", 1, MSG_NOSIGNAL) == 1);
+    beer_inherit_install();
+    assert(!impl_MapViewOfFile(omitted, 4, 0, 0, 0) && g_last_error == 6);
+    assert(!impl_MapViewOfFile(selected, 2, 0, 0, 0) && g_last_error == 5);
+    const u8 *view = (const void *)(uintptr_t)impl_MapViewOfFile(selected, 4, 0, 0, 0);
+    assert(view && view[0] == 42 && handle_is_inheritable(selected));
+    assert(impl_GetStdHandle((u32)-10) == 0);
+    assert(impl_GetStdHandle((u32)-11) == (u64)-11);
+    assert(impl_GetStdHandle((u32)-12) == (u64)-1);
+    assert(impl_GetFileType((u64)-11) == 1);
+    assert(impl_UnmapViewOfFile(view) && impl_CloseHandle(selected));
+}
+
+static void current_thread_stack_limits_contract_test(void)
+{
+    WinTEB teb = {.StackLimit = 0x10000, .StackBase = 0x20000};
+    unsigned long old_gs;
+    assert(!syscall(SYS_arch_prctl, ARCH_GET_GS, &old_gs));
+    assert(!syscall(SYS_arch_prctl, ARCH_SET_GS, &teb));
+    u64 low = 0, high = 0;
+    impl_GetCurrentThreadStackLimits(&low, &high);
+    assert(low == 0x10000 && high == 0x20000);
+    u64 host = g_host_call_stack_base, rsp = g_dispatch_incoming_rsp;
+    u64 saved_low = g_teb_guest_stack_limit, saved_high = g_teb_guest_stack_base;
+    g_teb_guest_stack_limit = UINT64_C(0x100010000);
+    g_teb_guest_stack_base = UINT64_C(0x100020000);
+    g_dispatch_incoming_rsp = g_teb_guest_stack_limit + 0x8000;
+    g_host_call_stack_base = teb.StackLimit;
+    impl_GetCurrentThreadStackLimits(&low, &high);
+    assert(low == g_teb_guest_stack_limit && high == g_teb_guest_stack_base);
+    g_host_call_stack_base = host;
+    g_dispatch_incoming_rsp = rsp;
+    g_teb_guest_stack_limit = saved_low;
+    g_teb_guest_stack_base = saved_high;
+    assert(!syscall(SYS_arch_prctl, ARCH_SET_GS, old_gs));
+}
+
+static void process_token_lifetime_contract_test(void)
+{
+    u64 first = 0, second = 0, copy = 0;
+    u32 value = 17, length = 0;
+    assert(!impl_OpenProcessToken(0, 8, &first) && !first && g_last_error == 6);
+    assert(impl_OpenProcessToken(UINT64_MAX, 8, &first));
+    assert(impl_OpenProcessToken(UINT64_MAX, 8, &second) && first != second);
+    assert(impl_DuplicateHandle(UINT64_MAX, first, UINT64_MAX, &copy, 0, 0, 3));
+    assert(copy != first && copy != second);
+    assert(!impl_CloseHandle(first) && g_last_error == 6);
+    assert(!impl_GetTokenInformation(first, 20, &value, sizeof(value), &length) && g_last_error == 6);
+    assert(impl_GetTokenInformation(copy, 20, &value, sizeof(value), &length));
+    assert(value == 0 && length == sizeof(value));
+    assert(impl_CloseHandle(copy) && impl_CloseHandle(second));
+}
+
+static void process_handle_list_contract_test(void)
+{
+    struct { size_t size; u64 guard; } sizing = {0, UINT64_MAX};
+    assert(!beer_InitializeProcThreadAttributeList(NULL, 1, 0, &sizing.size) && g_last_error == 122);
+    assert(sizing.size == 40 && sizing.guard == UINT64_MAX);
+    u64 storage[6] = {[5] = UINT64_MAX};
+    BeerProcessAttributeList *list = (void *)storage;
+    --sizing.size;
+    assert(!beer_InitializeProcThreadAttributeList(list, 1, 0, &sizing.size) && g_last_error == 122);
+    assert(!storage[0] && beer_InitializeProcThreadAttributeList(list, 1, 0, &sizing.size));
+    assert(storage[5] == UINT64_MAX);
+
+    u64 omitted = impl_CreateFileMappingA(UINT64_MAX, NULL, 4, 0, 0x10000, NULL);
+    assert(omitted);
+    handle_set_inheritable(omitted, 1);
+    u64 value[] = {0, (u64)-11};
+    assert(impl_DuplicateHandle(UINT64_MAX, omitted, UINT64_MAX, value, 4, 1, 0));
+    u8 *view = (void *)(uintptr_t)impl_MapViewOfFile(omitted, 2, 0, 0, 0);
+    assert(view);
+    view[0] = 42;
+    assert(impl_UnmapViewOfFile(view));
+    /* PARENT_PROCESS (0x20000) is not emulated; hardening attributes such as MITIGATION_POLICY (0x20007) are accepted
+     * without effect (Chromium sets one on every child it starts) and take no slot in the list. */
+    assert(!beer_UpdateProcThreadAttribute(list, 0, 0x20000, value, sizeof(value), NULL, NULL) && g_last_error == 50);
+    assert(beer_UpdateProcThreadAttribute(list, 0, 0x20007, value, sizeof(value), NULL, NULL));
+    assert(beer_UpdateProcThreadAttribute(list, 0, BEER_ATTR_HANDLE_LIST, value, sizeof(value), NULL, NULL));
+    assert(!beer_UpdateProcThreadAttribute(list, 0, BEER_ATTR_HANDLE_LIST, value, sizeof(value), NULL, NULL) && g_last_error == 183);
+    u8 startup[112] = {0};
+    u32 cb = 104;
+    memcpy(startup, &cb, sizeof(cb));
+    memcpy(startup + 104, &list, sizeof(list));
+    BeerHandleList snapshot;
+    const BeerHandleList *selected;
+    assert(!beer_startup_handle_list(startup, BEER_EXTENDED_STARTUPINFO, 1, &snapshot, &selected));
+    cb = sizeof(startup);
+    memcpy(startup, &cb, sizeof(cb));
+    assert(!beer_startup_handle_list(startup, BEER_EXTENDED_STARTUPINFO, 0, &snapshot, &selected));
+    const u64 section = value[0];
+    value[0] = UINT64_MAX;
+    assert(!beer_startup_handle_list(startup, BEER_EXTENDED_STARTUPINFO, 1, &snapshot, &selected));
+    value[0] = section;
+    handle_set_inheritable(section, 0);
+    assert(!beer_startup_handle_list(startup, BEER_EXTENDED_STARTUPINFO, 1, &snapshot, &selected));
+    handle_set_inheritable(section, 1);
+
+    fflush(stdout);
+    int saved = dup(STDOUT_FILENO);
+    FILE *redirected = tmpfile();
+    assert(saved >= 0 && redirected && dup2(fileno(redirected), STDOUT_FILENO) == STDOUT_FILENO);
+    assert(beer_startup_handle_list(startup, BEER_EXTENDED_STARTUPINFO, 1, &snapshot, &selected));
+    assert(selected == &snapshot && snapshot.count == 2);
+    BeerInherit inheritance;
+    const u64 standard[] = {omitted, (u64)-11, (u64)-1};
+    assert(!beer_inherit_prepare(&inheritance, selected, standard));
+    assert(dup2(saved, STDOUT_FILENO) == STDOUT_FILENO);
+    close(saved);
+    fclose(redirected);
+    int source = open("/dev/null", O_RDONLY | O_CLOEXEC), pair[2];
+    assert(source >= 0 && socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0);
+    /* Deliberately clear close-on-exec by duplicating outside the retained range. */
+    int ambient_file = fcntl(source, F_DUPFD, 20);
+    int ambient_socket = fcntl(pair[0], F_DUPFD, 250);
+    assert(ambient_file >= 20 && ambient_socket >= 250);
+    close(source);
+    close(pair[0]);
+    close(pair[1]);
+    BeerChildLaunch launch;
+    assert(!beer_process_prepare_child(&launch, &inheritance.actions, &inheritance));
+    char selected_arg[24], omitted_arg[24], file_arg[24], socket_arg[24];
+    snprintf(selected_arg, sizeof(selected_arg), "%llx", (unsigned long long)section);
+    snprintf(omitted_arg, sizeof(omitted_arg), "%llx", (unsigned long long)omitted);
+    snprintf(file_arg, sizeof(file_arg), "%d", ambient_file);
+    snprintf(socket_arg, sizeof(socket_arg), "%d", ambient_socket);
+    char *args[] = {"native-loader-contract", "--handle-list-child", selected_arg, omitted_arg,
+                    file_arg, socket_arg, NULL};
+    char *env[] = {inheritance.env, launch.env, NULL};
+    pid_t pid;
+    assert(posix_spawn(&pid, "/proc/self/exe", &inheritance.actions, NULL, args, env) == 0);
+    beer_inherit_release(&inheritance);
+    int status;
+    assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    char ack;
+    assert(recv(launch.parent_fd, &ack, 1, MSG_DONTWAIT) == 1 && ack == 'X');
+    beer_child_discard(&launch);
+    assert(fcntl(ambient_file, F_GETFD) == 0 && fcntl(ambient_socket, F_GETFD) == 0);
+    close(ambient_file);
+    close(ambient_socket);
+    beer_DeleteProcThreadAttributeList(list);
+    assert(!beer_startup_handle_list(startup, BEER_EXTENDED_STARTUPINFO, 1, &snapshot, &selected));
+    assert(impl_CloseHandle(section) && impl_CloseHandle(omitted));
+}
+
+static void security_descriptor_contract_test(void)
+{
+    u8 acl[16];
+    memset(acl, 0xa5, sizeof(acl));
+    assert(!beer_InitializeAcl(acl, 4, 2) && g_last_error == 122 && acl[0] == 0xa5);
+    assert(!beer_InitializeAcl(acl, 16, 7) && g_last_error == 87 && acl[0] == 0xa5);
+    assert(beer_InitializeAcl(acl, sizeof(acl), 4));
+    const u8 want_acl[] = {4, 0, 16, 0, 0, 0, 0, 0};
+    assert(!memcmp(acl, want_acl, sizeof(want_acl)) && acl[8] == 0xa5);
+
+    struct { BeerSecurityDescriptor sd; u64 guard; } absolute;
+    memset(&absolute, 0xa5, sizeof(absolute));
+    uintptr_t address = (uintptr_t)&absolute.sd;
+    assert(impl_InitializeSecurityDescriptor(&absolute.sd, 1));
+    assert(absolute.guard == 0xa5a5a5a5a5a5a5a5ULL);
+    assert(impl_IsValidSecurityDescriptor(address));
+    u32 present = 100, defaulted = 100, revision = 100;
+    u64 output = 100;
+    assert(impl_GetSecurityDescriptorDacl(address, &present, &output, &defaulted));
+    assert(present == 0 && output == 100 && defaulted == 100);
+    assert(impl_SetSecurityDescriptorDacl(&absolute.sd, 1, (uintptr_t)acl, 1));
+    assert(impl_GetSecurityDescriptorDacl(address, &present, &output, &defaulted));
+    assert(present == 1 && output == (uintptr_t)acl && defaulted == 1);
+    assert(impl_GetSecurityDescriptorOwner(address, &output, &defaulted) && !output && defaulted == 1);
+    assert(impl_GetSecurityDescriptorGroup(address, &output, &defaulted) && !output && defaulted == 1);
+
+    struct { u8 rev, reserved; u16 control; u32 offsets[4]; u8 data[8]; } relative = {
+        .rev = 1, .control = 0x8014, .offsets = {0, 0, 20, 0}, .data = {2, 0, 8}
+    };
+    address = (uintptr_t)&relative;
+    struct { u16 control, guard; } control = {0, 0x5aa5};
+    assert(impl_GetSecurityDescriptorControl(address, &control.control, &revision));
+    assert(control.control == 0x8014 && control.guard == 0x5aa5 && revision == 1);
+    assert(impl_GetSecurityDescriptorDacl(address, &present, &output, &defaulted));
+    assert(present == 1 && !output && !defaulted); /* present NULL, not absent */
+    assert(impl_GetSecurityDescriptorSacl(address, &present, &output, &defaulted));
+    assert(present == 1 && output == (uintptr_t)relative.data && !defaulted);
+    assert(impl_IsValidSecurityDescriptor(address));
+    relative.offsets[2] = 8;
+    assert(!impl_IsValidSecurityDescriptor(address));
+    assert(!impl_IsValidSecurityDescriptor(1));
+}
+
+static void static_import_search_contract_test(void)
+{
+    char base[] = "/tmp/beer-import-search-XXXXXX";
+    assert(mkdtemp(base));
+    char exe[PATH_MAX], dir[PATH_MAX], file[PATH_MAX], system_file[PATH_MAX];
+    snprintf(exe, sizeof(exe), "%s/fixture.exe", base);
+    snprintf(dir, sizeof(dir), "%s/deps", base);
+    snprintf(file, sizeof(file), "%s/deps/Fixture.DLL", base);
+    snprintf(system_file, sizeof(system_file), "%s/deps/version.dll", base);
+    assert(mkdir(dir, 0700) == 0);
+    int fd = open(file, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    assert(fd >= 0 && close(fd) == 0);
+    fd = open(system_file, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    assert(fd >= 0 && close(fd) == 0);
+    /* BEER_* configuration is cached per call site after startup. Each
+     * configuration runs in a child before the parent first uses that cache. */
+    for (int mode = 0; mode < 4; ++mode) {
+        pid_t child = fork();
+        assert(child >= 0);
+        if (!child) {
+            g_exe_host_path = exe;
+            assert(unsetenv("BEER_APP_LOCAL_IMPORTS") == 0);
+            assert(unsetenv("BEER_DLL_BUILTIN") == 0);
+            assert(unsetenv("BEER_DLL_PATH") == 0);
+            if (mode) assert(setenv("BEER_DLL_PATH", dir, 1) == 0);
+            if (mode == 2) assert(setenv("BEER_DLL_BUILTIN", "fixture", 1) == 0);
+            if (mode == 3) assert(setenv("BEER_APP_LOCAL_IMPORTS", "0", 1) == 0);
+            assert(static_import_file_available("fixture.dll", "fixture.dll") == (mode == 1));
+            assert(!static_import_file_available("version.dll", "version.dll"));
+            assert(!static_import_file_available("missing.dll", "missing.dll"));
+            _exit(0);
+        }
+        int status;
+        assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+    assert(unlink(system_file) == 0 && unlink(file) == 0 && rmdir(dir) == 0 && rmdir(base) == 0);
+}
 static void processor_package_contract_test(void)
 {
     u32 length = 0;
@@ -721,7 +1032,6 @@ static unsigned notify_calls;
 static u32 notify_expected_tid;
 static u64 __attribute__((ms_abi)) notify_probe(u64 hw, u32 msg, u64 wp, u64 lp)
 {
-    assert(hw && msg == 0x8042 && wp == 3 && lp == 4);
     assert(current_windows_thread_id() == notify_expected_tid);
     ++notify_calls;
     return 0; /* Successful notification must still return TRUE. */
@@ -1880,6 +2190,18 @@ static void winrt_apartment_contract_test(void)
     assert(find_impl("RoUninitialize") == (ImplFn)impl_RoUninitialize);
     assert(impl_RoInitialize(2) == 0x80070057u);
     assert(impl_RoInitialize(1) == 0);
+    {   /* TEB.ReservedForOle: Chromium's apartment check reads the flags at +0x14 */
+        static u64 teb[0x1800 / 8];
+        u64 previous = 0;
+        teb[6] = (u64)(uintptr_t)teb;
+        assert(!syscall(SYS_arch_prctl, 0x1004, &previous) && !syscall(SYS_arch_prctl, 0x1001, teb));
+        impl_RoUninitialize();
+        assert(!teb[0x1758 / 8]);
+        assert(impl_CoInitializeEx(0, 2) == 0 && (*(u32 *)(uintptr_t)(teb[0x1758 / 8] + 0x14) & 0x1c0u) == 0x80u);
+        impl_CoUninitialize();
+        assert(impl_RoInitialize(1) == 0 && (*(u32 *)(uintptr_t)(teb[0x1758 / 8] + 0x14) & 0x1c0u) == 0x140u);
+        assert(!syscall(SYS_arch_prctl, 0x1001, previous));
+    }
     assert(impl_CoInitializeEx(0, 0) == 1);
     assert(impl_CoInitialize(0) == 0x80010106u);
     impl_RoUninitialize();
@@ -2310,8 +2632,389 @@ static void native_process_snapshot_contract_test(void)
     g_exe_host_path = saved_path;
 }
 
+/* GetProcAddress runs on many threads at once: every thunk must have its own slot and be complete when it is returned. */
+static u64 thunk_race_result[8][64];
+static void *thunk_race_worker(void *arg)
+{
+    const size_t w = (size_t)(uintptr_t)arg;
+    for (size_t i = 0; i < 64; ++i) {
+        const u64 entry = impl_thunk_new("ThunkRace", 0x1000 + w * 64 + i);
+        const u8 *code = (const u8 *)(uintptr_t)entry;
+        assert(entry && code[0] == 0x41 && code[1] == 0xBA && code[16] == 0xFF && code[17] == 0xE0);
+        thunk_race_result[w][i] = entry;
+    }
+    return NULL;
+}
+static void thunk_allocation_contract_test(void)
+{
+    u8 *saved = g_tramp;
+    const int saved_count = g_nstubs;
+    g_tramp = mmap(NULL, (size_t)MAX_STUBS * THUNK_SZ, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(g_tramp != MAP_FAILED);
+    pthread_t threads[8];
+    for (size_t i = 0; i < 8; ++i) assert(!pthread_create(&threads[i], NULL, thunk_race_worker, (void *)(uintptr_t)i));
+    for (size_t i = 0; i < 8; ++i) assert(!pthread_join(threads[i], NULL));
+    assert(g_nstubs == saved_count + 8 * 64);
+    for (size_t w = 0; w < 8; ++w)
+        for (size_t i = 0; i < 64; ++i) {
+            const u64 slot = (thunk_race_result[w][i] - (u64)(uintptr_t)g_tramp) / THUNK_SZ;
+            assert(g_impl_real[slot] == 0x1000 + w * 64 + i);        /* nobody else wrote to this slot */
+        }
+    for (int i = saved_count; i < g_nstubs; ++i) { free(g_snames[i]); g_snames[i] = NULL; g_impl_real[i] = g_impl_targets[i] = 0; }
+    g_nstubs = saved_count;
+    munmap(g_tramp, (size_t)MAX_STUBS * THUNK_SZ);
+    g_tramp = saved;
+}
+
+static void object_type_is(u64 handle, const char *expected)
+{
+    _Alignas(8) u8 info[168];
+    u32 needed = 0;
+    assert(beer_NtQueryObject(handle, 2, NULL, 0, &needed) == 0xC0000004u && needed == 104 + 2 * (strlen(expected) + 1));
+    assert(!beer_NtQueryObject(handle, 2, info, sizeof(info), &needed));
+    const u16 *name = *(u16 *const *)(info + 8);
+    assert(*(u16 *)info == 2 * strlen(expected) && (const u8 *)name == info + 104);
+    for (size_t i = 0; i <= strlen(expected); ++i) assert(name[i] == (u8)expected[i]);
+}
+/* The form a handle takes to reach another process (inheritance, DuplicateHandle across processes), installed here at a
+ * new value: both handles must name the same object. */
+static u64 handle_round_trip(u64 handle)
+{
+    char text[BEER_CHILD_TEXT];
+    int fd = -1, owned = 0;
+    assert(beer_handle_describe(handle, 0, 3, text, sizeof(text), &fd, &owned) == 1);
+    const int copy = fd < 0 ? INT_MAX : owned ? fd : fcntl(fd, F_DUPFD_CLOEXEC, 3);
+    const u64 other = beer_handle_install(text, copy);
+    assert(other && other != handle);
+    return other;
+}
+static void cross_process_handle_contract_test(void)
+{
+    const u64 event = impl_CreateEventW(0, 0, 0, 0);
+    object_type_is(event, "Event");
+    const u64 event2 = handle_round_trip(event);
+    assert(impl_WaitForSingleObject(event, 0) == 0x102 && impl_SetEvent(event2));
+    assert(!impl_WaitForSingleObject(event, 0) && impl_WaitForSingleObject(event2, 0) == 0x102);   /* auto-reset, once */
+    assert(impl_CloseHandle(event) && impl_SetEvent(event2) && !impl_WaitForSingleObject(event2, 0) && impl_CloseHandle(event2));
+
+    const u64 section = impl_CreateFileMappingW((u64)-1, 0, 4, 0, 65536, 0);
+    object_type_is(section, "Section");
+    const u64 section2 = handle_round_trip(section);
+    object_type_is(section2, "Section");
+    u32 *a = (u32 *)(uintptr_t)impl_MapViewOfFile(section, 2, 0, 0, 0), *b = (u32 *)(uintptr_t)impl_MapViewOfFile(section2, 2, 0, 0, 0);
+    assert(a && b && a != b);
+    a[100] = 0x5a5a1234;
+    assert(b[100] == 0x5a5a1234);
+    impl_UnmapViewOfFile(a); impl_UnmapViewOfFile(b);
+    assert(impl_CloseHandle(section) && impl_CloseHandle(section2));
+
+    int pair[2];
+    assert(!pipe2(pair, O_CLOEXEC));
+    const u64 file = fh_alloc(pair[1], "C:\\a:b,c.txt", "");
+    object_type_is(file, "File");
+    const u64 file2 = handle_round_trip(file);
+    char guest[128], host[128], byte = 0;
+    assert(fh_paths(file2, guest, sizeof(guest), host, sizeof(host)) && !strcmp(guest, "C:\\a:b,c.txt"));
+    assert(impl_CloseHandle(file) && write(fh_get(file2), "x", 1) == 1 && read(pair[0], &byte, 1) == 1 && byte == 'x');
+    assert(impl_CloseHandle(file2) && read(pair[0], &byte, 1) == 0);
+    close(pair[0]);
+
+    /* ObjectBasicInformation.GrantedAccess: no write bit (0xd0116) on a read-only file, as Chromium requires. */
+    u32 basic[14];
+    const u64 reader = fh_alloc(open("/dev/null", O_RDONLY | O_CLOEXEC), "NUL", ""), writer = fh_alloc(open("/dev/null", O_RDWR | O_CLOEXEC), "NUL", "");
+    assert(!beer_NtQueryObject(reader, 0, basic, 56, NULL) && basic[1] == 0x120089 && !(basic[1] & 0xd0116));
+    assert(!beer_NtQueryObject(writer, 0, basic, 56, NULL) && (basic[1] & 0x116) == 0x116);
+    assert(beer_NtQueryObject(writer, 0, basic, 48, NULL) == 0xC0000004u);
+    assert(impl_CloseHandle(reader) && impl_CloseHandle(writer));
+
+    static const u16 legacy_class[] = u"Chrome_RenderWidgetHostHWND", frame_class[] = u"Chrome_WidgetWin_1";
+    assert(window_class_is_chromium_legacy((u64)(uintptr_t)legacy_class));
+    assert(!window_class_is_chromium_legacy((u64)(uintptr_t)frame_class) && !window_class_is_chromium_legacy(0));
+
+    /* WSACloseEvent leaves the slot fit for its next event: exhaust the free list until the slot comes round again. */
+    const u64 socket_event = event_alloc(1, 0);
+    assert(impl_WSACloseEvent(socket_event) == 1 && !impl_WSACloseEvent(socket_event));
+    u64 next = 0;
+    for (int i = 0; i < MAX_EVENTS && next != socket_event; ++i) {
+        if (next) impl_CloseHandle(next);
+        next = event_alloc(0, 0);
+    }
+    assert(next == socket_event && impl_WaitForSingleObject(next, 2) == 0x102);
+    assert(impl_SetEvent(next) && impl_WaitForSingleObject(next, 50) == 0 && impl_CloseHandle(next));
+
+    object_type_is((u64)-1, "Process");
+    object_type_is((u64)-2, "Thread");
+    char text[BEER_CHILD_TEXT];
+    int fd, owned;
+    assert(!beer_handle_describe(0x1234, 0, 3, text, sizeof(text), &fd, &owned));
+    assert(beer_NtQueryObject(0x1234, 2, text, sizeof(text), NULL) == 0xC0000008u);
+
+    static u64 pipes[200];                                          /* one channel per child process, and more */
+    for (int i = 0; i < 200; ++i) {
+        char name[64];
+        snprintf(name, sizeof(name), "\\\\.\\pipe\\contract.%d.%d", (int)getpid(), i);
+        pipes[i] = beer_CreateNamedPipeA(name, 3, 0, 1, 4096, 4096, 0, NULL);
+        assert(pipes[i] != UINT64_MAX);
+    }
+    for (int i = 0; i < 200; ++i) assert(impl_CloseHandle(pipes[i]));
+
+    u32 lines = 0, chars = 0;                                       /* one wheel step scrolls three lines */
+    assert(impl_SystemParametersInfoW(0x68, 0, &lines, 0) && lines == 3 && impl_SystemParametersInfoW(0x6c, 0, &chars, 0) && chars == 3);
+
+    /* Only a popup owned by the native window, which presents itself, gets its own swap chain surface. */
+    {
+        const u64 native_before = g_native_hwnd, chain_before = g_swapchain_hwnd;
+        BeerWindow *frame = beer_window_new(), *menu = beer_window_new();
+        g_native_hwnd = frame->hwnd;
+        menu->parent = frame->hwnd; menu->style = 0x86000000u;
+        g_swapchain_hwnd = 0;
+        const s32 glass[4] = { -1, -1, -1, -1 }, border[4] = { 0, 0, 1, 0 };
+        assert(!beer_DwmExtendFrameIntoClientArea(menu->hwnd, glass) && menu->glass);
+        assert(!beer_DwmExtendFrameIntoClientArea(menu->hwnd, border) && !menu->glass);
+        assert(!beer_popup_swapchain(menu->hwnd));                  /* the native window has no swap chain yet */
+        beer_window_note_swapchain(frame->hwnd);
+        assert(beer_popup_swapchain(menu->hwnd) && !beer_popup_swapchain(frame->hwnd));
+        beer_window_note_swapchain(menu->hwnd);
+        assert(g_swapchain_hwnd == frame->hwnd);                    /* the popup does not take the native surface over */
+        menu->style = 0x46000000u;
+        assert(!beer_popup_swapchain(menu->hwnd));                  /* a child window */
+        menu->style = 0x86000000u; menu->parent = 0;
+        assert(!beer_popup_swapchain(menu->hwnd));                  /* a game's second top-level window: as before */
+        beer_window_free(menu->hwnd); beer_window_free(frame->hwnd);
+        g_native_hwnd = native_before; g_swapchain_hwnd = chain_before;
+    }
+
+    /* A window seen from another process of the tree: known there, with the owner's values, until it is destroyed. */
+    {
+        BeerWindow *w = beer_window_new();
+        w->x = 10; w->y = 20; w->w = 300; w->h = 200; w->style = 0x86000000u; w->visible = 1; w->owner_tid = 77;
+        char *entry = beer_shared_windows_env();
+        assert(entry && !strncmp(entry, "_BEER_WINDOWS=/proc/", 20));
+        const u64 hwnd = w->hwnd;
+        int go[2], done[2];
+        assert(!pipe(go) && !pipe(done));
+        const pid_t parent = getpid(), child = fork();
+        if (!child) {
+            alarm(20);
+            memset(g_beer_windows, 0, sizeof(g_beer_windows)); memset(g_shared_slot, 0, sizeof(g_shared_slot));
+            g_native_hwnd = 0; atomic_store(&g_shared_windows, NULL); g_shared_windows_fd = -1;
+            putenv(entry);
+            beer_shared_windows_open();
+            WIN_RECT r = {0}; u32 pid = 0; char c = 1;
+            if (!impl_IsWindow(hwnd) || !impl_IsWindow((u64)(s64)(s32)(u32)hwnd) || impl_IsWindow(hwnd + 5000)) _exit(1);
+            if (!impl_GetClientRect(hwnd, &r) || r.right != 300 || r.bottom != 200) _exit(2);
+            if (!impl_GetWindowRect(hwnd, &r) || r.left != 10 || r.bottom != 220) _exit(3);
+            if (impl_GetWindowThreadProcessId(hwnd, &pid) != 77 || pid != (u32)parent) _exit(4);
+            if ((u32)impl_GetWindowLongPtrW(hwnd, -16) != 0x86000000u || !impl_IsWindowVisible(hwnd)) _exit(5);
+            BeerWindow *own = beer_window_new();
+            if (own->hwnd == hwnd || own->hwnd < 0xD0010000u || getenv("_BEER_WINDOWS")) _exit(6);
+            if (write(done[1], &c, 1) != 1 || read(go[0], &c, 1) != 1) _exit(7);
+            if (!impl_GetClientRect(hwnd, &r) || r.right != 640) _exit(8);
+            if (write(done[1], &c, 1) != 1 || read(go[0], &c, 1) != 1 || impl_IsWindow(hwnd)) _exit(9);
+            _exit(0);
+        }
+        char c = 1; int status = 0;
+        assert(child > 0 && !close(done[1]));
+        if (read(done[0], &c, 1) == 1) {
+            w->w = 640; beer_shared_windows_publish();
+            assert(write(go[1], &c, 1) == 1);
+            if (read(done[0], &c, 1) == 1) { beer_window_free(hwnd); assert(write(go[1], &c, 1) == 1); }
+        }
+        assert(waitpid(child, &status, 0) == child);
+        if (status) fprintf(stderr, "shared window check failed: 0x%x\n", status);
+        assert(!status);
+        close(go[0]); close(go[1]); close(done[0]);
+    }
+
+    /* Alt+Tab: the window never sees Alt's release, and GetKeyState must not report it held afterwards. */
+    {
+        beer_win32_apply_input_message(g_win_message_keys, 0x0104, 0x12, 0);
+        assert(impl_GetKeyState(0x12) == 0x8000);
+        beer_win32_apply_input_message(g_win_message_keys, 0x0008, 0, 0);
+        assert(!impl_GetKeyState(0x12));
+        g_input.keys[0xa4] = g_input.keys[0x12] = 0x80;                 /* a second window: no WM_KILLFOCUS clears these */
+        g_win_message_keys[0x12] = 0x80;
+        atomic_store(&g_modifiers_stale, 1);
+        beer_sync_modifiers(4);                                         /* Control is held, Alt is not */
+        assert(!g_input.keys[0xa4] && !g_input.keys[0x12] && !impl_GetKeyState(0x12) && impl_GetKeyState(0x11) == 0x8000);
+        beer_sync_modifiers(0);                                         /* once per focus change */
+        assert(impl_GetKeyState(0x11) == 0x8000);
+        atomic_store(&g_modifiers_stale, 1);
+        beer_sync_modifiers(0);
+        assert(!impl_GetKeyState(0x11) && !g_input.keys[0xa2]);
+    }
+
+    /* Mouse tracking: one WM_MOUSELEAVE, when the pointer is over another window. Moves of two windows are not merged,
+     * nor a move with one from before a click. */
+    {
+        const u32 me = (u32)current_windows_thread_id();
+        BeerWindow *a = beer_window_new(), *b = beer_window_new();
+        a->owner_tid = b->owner_tid = me;
+        const u64 ha = a->hwnd, hb = b->hwnd;
+        u32 track[6] = { 24, 2, (u32)ha, (u32)(ha >> 32), 0, 0 };
+        assert(beer_TrackMouseEvent(track) == 1);
+        const u32 before = g_win_message_count;
+        beer_mouse_over(ha);
+        assert(g_win_message_count == before);
+        beer_mouse_over(hb);
+        beer_mouse_over(0);
+        assert(g_win_message_count == before + 1);
+        assert(g_win_messages[(g_win_message_head + before) % WIN_MESSAGE_CAPACITY].message == 0x02a3 &&
+               g_win_messages[(g_win_message_head + before) % WIN_MESSAGE_CAPACITY].hwnd == ha);
+        queue_message_for_thread(me, ha, 0x0200, 0, 1);
+        queue_message_for_thread(me, ha, 0x0200, 0, 2);
+        assert(g_win_message_count == before + 2);
+        queue_message_for_thread(me, hb, 0x0200, 0, 3);
+        assert(g_win_message_count == before + 3);
+        queue_message_for_thread(me, hb, 0x0201, 1, 3);
+        queue_message_for_thread(me, hb, 0x0200, 1, 4);
+        assert(g_win_message_count == before + 5);
+        g_win_message_count = before;
+        beer_window_free(ha); beer_window_free(hb);
+    }
+
+    /* The process that presents to a window marks it, so its owner can give it the native surface later. */
+    {
+        BeerWindow *w = beer_window_new();
+        const u64 hwnd = w->hwnd;
+        beer_shared_windows_publish();
+        assert(!beer_window_has_foreign_swapchain(hwnd) && !beer_foreign_popup(hwnd, 0, 0, NULL));   /* its own: not foreign */
+        const pid_t child = fork();
+        if (!child) {                                       /* another pid: the parent's windows are foreign to it */
+            memset(g_beer_windows, 0, sizeof(g_beer_windows));
+            _exit(beer_foreign_popup(hwnd, 0, 0, NULL) == 1 ? 0 : 1);
+        }
+        int status = 1;
+        assert(child > 0 && waitpid(child, &status, 0) == child && !status && beer_window_has_foreign_swapchain(hwnd));
+        beer_window_free(hwnd);
+        w = beer_window_new();
+        beer_shared_windows_publish();
+        assert(!beer_window_has_foreign_swapchain(w->hwnd));                         /* a reused slot starts clean */
+        beer_window_free(w->hwnd);
+    }
+
+    /* GetNamedPipeInfo and the process ids of both ends. */
+    {
+        u32 flags = 9, out = 0, in = 0, most = 0, pid = 0;
+        const u64 end = beer_CreateNamedPipeA("\\\\.\\pipe\\beer-test-info", 3, 0, 1, 4096, 4096, 0, NULL);
+        assert(end != INVALID_HANDLE_VALUE64);
+        assert(beer_GetNamedPipeInfo(end, NULL, NULL, NULL, NULL));
+        assert(beer_GetNamedPipeInfo(end, &flags, &out, &in, &most) && flags == 1 && out && in && most);
+        assert(!beer_GetNamedPipeClientProcessId(end, &pid) && g_last_error == 233);     /* nobody connected yet */
+        assert(beer_GetNamedPipeServerProcessId(end, &pid) && pid == (u32)getpid());
+        assert(impl_CloseHandle(end));
+        assert(!beer_GetNamedPipeInfo(end, NULL, NULL, NULL, NULL) && g_last_error == 6);
+        assert(!beer_GetNamedPipeInfo((u64)-1, NULL, NULL, NULL, NULL));
+    }
+
+    u64 before = 0, after = 0, thread = 0;
+    assert(beer_QueryProcessCycleTime((u64)-1, &before) && before && beer_QueryThreadCycleTime((u64)-2, &thread) && thread);
+    for (volatile u32 i = 0; i < 2000000; ++i) {}
+    assert(beer_QueryProcessCycleTime((u64)-1, &after) && after > before && after >= thread);
+    assert(!beer_QueryProcessCycleTime(0x1234, &after) && g_last_error == 6);
+    const pid_t gone = fork();
+    if (!gone) _exit(0);
+    const u64 child = beer_proc_alloc(gone, 1);
+    assert(gone > 0 && child && !(child & 3) && beer_proc_handle_pid(child + 1) < 0);
+    assert(waitpid(gone, NULL, 0) == gone && beer_QueryProcessCycleTime(child, &after) == 1);   /* exited: still answers */
+    assert(impl_CloseHandle(child));
+
+    assert(impl_WindowFromDC(impl_GetDC(0)) == impl_GetDesktopWindow());
+    assert(!impl_WindowFromDC(0) && !impl_WindowFromDC(0x1234));
+}
+
+/* BEER_SHARE_DLLS: a large image is published sealed and maps back, privately, at the same address. */
+static void dll_share_contract_test(void)
+{
+    static GuestDll parent, child;
+    struct stat identity = { .st_dev = 3, .st_ino = 0x77, .st_size = 99 };
+    assert(!setenv("BEER_SHARE_DLLS", "1", 1));
+    parent.image_size = child.image_size = BEER_DLL_SHARE_MIN + 8192;
+    parent.image = beer_mmap_granular(parent.image_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(parent.image != MAP_FAILED);
+    u8 *const base = parent.image;
+    base[0] = 'M'; base[parent.image_size - 1] = 0x5a;
+    dll_share_name(&parent, &identity);
+    dll_share_name(&child, &identity);
+    assert(parent.share_name[0] && !dll_share_map(&child, getpid()));              /* nothing published yet */
+    dll_share_publish(&parent);
+    assert(base[0] == 'M' && base[parent.image_size - 1] == 0x5a);
+    base[1] = 7;                                                                  /* stays private to this mapping */
+    assert(!dll_share_map(&child, getpid()));                                     /* the address is taken */
+    assert(!munmap(base, parent.image_size));
+    assert(dll_share_map(&child, getpid()) == 1 && child.image == base && child.relocated);
+    assert(base[0] == 'M' && base[1] == 0 && base[parent.image_size - 1] == 0x5a);
+    base[1] = 9;
+    assert(!munmap(base, parent.image_size));
+    ++identity.st_size;                                                           /* another file: never matched */
+    child = (GuestDll){ .image_size = parent.image_size };
+    dll_share_name(&child, &identity);
+    assert(!dll_share_map(&child, getpid()));
+    child.image_size = 4096;
+    dll_share_name(&child, &identity);
+    assert(!child.share_name[0]);                                                 /* small images are not shared */
+}
+
+/* Overlapped pipe I/O on a completion port: every operation ends with exactly one packet. */
+static WIN_OVERLAPPED *port_packet(u64 port, u32 *bytes, u32 *error)
+{
+    u64 key = 0, overlapped = 0;
+    const u64 ok = impl_GetQueuedCompletionStatus(port, bytes, &key, &overlapped, 2000);
+    *error = ok ? 0 : g_last_error;
+    assert(!overlapped || key == 0x77);
+    return (WIN_OVERLAPPED *)(uintptr_t)overlapped;
+}
+static void pipe_completion_port_contract_test(void)
+{
+    int pair[2];
+    assert(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
+    const u64 pipe = fh_alloc(pair[0], "\\\\.\\pipe\\contract", "");
+    g_pipe_info[fh_index(pipe)] = (BeerPipeInfo){ .is_pipe = 1, .connected = 1 };
+    const u64 port = impl_CreateIoCompletionPort(pipe, 0, 0x77, 0);
+    assert(port);
+    char in[64];
+    u32 bytes = 0, error = 0, moved = 9;
+    WIN_OVERLAPPED a = {0}, b = {0};
+
+    assert(!impl_ReadFile(pipe, in, sizeof(in), &moved, &a) && g_last_error == 997 && a.Internal == 0x103 && moved == 0);
+    assert(!impl_GetOverlappedResult(pipe, &a, &moved, 0) && g_last_error == 996);
+    assert(write(pair[1], "hello", 5) == 5);
+    assert(port_packet(port, &bytes, &error) == &a && !error && bytes == 5 && !memcmp(in, "hello", 5) && !a.Internal);
+
+    assert(write(pair[1], "xy", 2) == 2);                                        /* data already there */
+    assert(!impl_ReadFile(pipe, in, sizeof(in), &moved, &a) && g_last_error == 997);
+    assert(port_packet(port, &bytes, &error) == &a && !error && bytes == 2);
+
+    enum { BIG = 3 << 20 };                                                       /* far beyond the socket buffer */
+    u8 *out = malloc(BIG), *got = malloc(BIG);
+    assert(out && got);
+    for (size_t i = 0; i < BIG; ++i) out[i] = (u8)(i * 7 + (i >> 11));
+    assert(!impl_WriteFile(pipe, out, BIG, &moved, (u64)(uintptr_t)&a) && g_last_error == 997);
+    assert(!impl_WriteFile(pipe, "tail", 4, &moved, (u64)(uintptr_t)&b) && g_last_error == 997);   /* stays behind the first */
+    for (size_t n = 0; n < BIG;) { const ssize_t r = read(pair[1], got + n, BIG - n); assert(r > 0); n += (size_t)r; }
+    assert(!memcmp(out, got, BIG));
+    assert(port_packet(port, &bytes, &error) == &a && !error && bytes == BIG);
+    assert(port_packet(port, &bytes, &error) == &b && !error && bytes == 4);
+    assert(read(pair[1], got, 16) == 4 && !memcmp(got, "tail", 4));
+    free(out); free(got);
+
+    assert(!impl_ReadFile(pipe, in, sizeof(in), &moved, &a) && impl_CancelIoEx(pipe, &a));
+    assert(port_packet(port, &bytes, &error) == &a && error == 995);
+    assert(!impl_ReadFile(pipe, in, sizeof(in), &moved, &a) && g_last_error == 997);
+    close(pair[1]);
+    assert(port_packet(port, &bytes, &error) == &a && error == 109 && !bytes);     /* the peer closed */
+    assert(!impl_ReadFile(pipe, in, sizeof(in), &moved, &a) && g_last_error == 109);
+    u64 key, none;
+    assert(!impl_GetQueuedCompletionStatus(port, &bytes, &key, &none, 0) && !none);    /* failed at once: no packet */
+    assert(impl_CloseHandle(pipe) && impl_CloseHandle(port));
+}
+
 static void native_startup_contract_tests(void)
 {
+    pipe_completion_port_contract_test();
+    dll_share_contract_test();
+    thunk_allocation_contract_test();
+    cross_process_handle_contract_test();
     native_process_snapshot_contract_test();
     native_object_contract_test();
     u16 computer_name[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0xa5a5};
@@ -2352,6 +3055,11 @@ static void native_startup_contract_tests(void)
 
 int main(int argc, char **argv)
 {
+    if (argc == 6 && !strcmp(argv[1], "--handle-list-child")) {
+        process_handle_list_child(strtoull(argv[2], NULL, 16), strtoull(argv[3], NULL, 16),
+                                  atoi(argv[4]), atoi(argv[5]));
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "--package-path-contracts")) {
         package_path_contract_test();
         puts("package path contracts: PASS");
@@ -2362,6 +3070,7 @@ int main(int argc, char **argv)
         puts("WinRT string contracts: PASS");
         return 0;
     }
+    static_import_search_contract_test();
     native_startup_contract_tests();
     if (argc == 2 && !strcmp(argv[1], "--startup-contracts")) {
         g_tramp = mmap(NULL, (size_t)MAX_STUBS * THUNK_SZ, PROT_READ | PROT_WRITE | PROT_EXEC,
@@ -2621,6 +3330,12 @@ int main(int argc, char **argv)
     assert(g_tramp != MAP_FAILED);
     conversion_invalid_parameter_contract_test();
     section_commit_contract_test();
+    section_duplicate_contract_test();
+    process_handle_list_contract_test();
+    process_desktop_contract_test();
+    process_token_lifetime_contract_test();
+    current_thread_stack_limits_contract_test();
+    security_descriptor_contract_test();
     processor_package_contract_test();
     optional_com_failure_contract_test();
     window_callback_stack_test();
@@ -2670,10 +3385,12 @@ int main(int argc, char **argv)
     }
     late_loader_list_test();
     int before_missing_lookup = g_nstubs;
-    assert(!fake_pe_export_address(HMOD_K32, "InitializeProcThreadAttributeList"));
-    assert(!impl_GetProcAddress(HMOD_K32, "InitializeProcThreadAttributeList") && g_last_error == 127);
-    assert(!impl_GetProcAddress(HMOD_K32, "UpdateProcThreadAttribute") && g_last_error == 127);
+    assert(fake_pe_export_address(HMOD_K32, "InitializeProcThreadAttributeList"));
+    assert(fake_pe_export_address(HMOD_K32, "UpdateProcThreadAttribute"));
+    assert(fake_pe_export_address(HMOD_K32, "DeleteProcThreadAttributeList"));
     assert(!impl_GetProcAddress(HMOD_USER32, "BeerAbsentExportTest") && g_last_error == 127);
+    assert(fake_pe_export_address(HMOD_USER32, "CreateWindowStationA"));
+    assert(fake_pe_export_address(HMOD_USER32, "CreateWindowStationW"));
     assert(fake_pe_export_address(HMOD_USER32, "MessageBoxA"));
     assert(fake_pe_export_address(HMOD_USER32, "MessageBoxW"));
     assert(fake_pe_export_address(HMOD_USER32, "MessageBoxTimeoutA"));

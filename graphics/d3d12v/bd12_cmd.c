@@ -118,7 +118,9 @@ void bd12_state_sync(uint32_t state, int is_source,
             a |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
     }
     if (state & BD12_STATE_NON_PIXEL_SHADER_RESOURCE) {
-        s |= BD12_NON_PIXEL_STAGES | bd12_mesh_stages();
+        /* + ray-tracing stages: hit and miss shaders read these resources too (a transition to this state before
+         * DispatchRays did not make the pipeline wait for the writer). */
+        s |= BD12_NON_PIXEL_STAGES | bd12_mesh_stages() | bd12_rt_stages();
         a |= BD12_SHADER_READ;
     }
     if (state & BD12_STATE_PIXEL_SHADER_RESOURCE) {

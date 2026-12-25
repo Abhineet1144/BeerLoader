@@ -13,6 +13,8 @@ static uint32_t g_polls[BEER_PAD_PLAYERS];   /* racy by design: a diagnostic */
 static uint16_t g_vib[BEER_PAD_PLAYERS][2];
 static void (*g_vib_hooks[4])(int, uint16_t, uint16_t);
 
+static void (*g_device_hook)(void);
+
 static int valid_player(int player) { return player >= 0 && player < BEER_PAD_PLAYERS; }
 
 void beer_gamepad_update(int source, int connected, const BeerGamepadState *state)
@@ -22,10 +24,20 @@ void beer_gamepad_update(int source, int connected, const BeerGamepadState *stat
     BeerGamepadState next;
     if (connected && state) next = *state;
     else memset(&next, 0, sizeof(next));
-    if (g_connected[source] != (connected != 0) || memcmp(&g_sources[source], &next, sizeof(next)))
+    const int device_changed = g_connected[source] != (connected != 0);
+    void (*hook)(void) = g_device_hook;
+    if (device_changed || memcmp(&g_sources[source], &next, sizeof(next)))
         ++g_packet[g_player[source]];
     g_sources[source] = next;
     g_connected[source] = connected != 0;
+    pthread_mutex_unlock(&g_lock);
+    if (device_changed && hook) hook();
+}
+
+void beer_gamepad_set_device_hook(void (*hook)(void))
+{
+    pthread_mutex_lock(&g_lock);
+    g_device_hook = hook;
     pthread_mutex_unlock(&g_lock);
 }
 

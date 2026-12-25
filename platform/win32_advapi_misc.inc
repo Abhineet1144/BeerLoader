@@ -51,10 +51,14 @@ static u64 __attribute__((ms_abi)) impl_OpenThreadToken(u64 thread, u32 access, 
 static u64 __attribute__((ms_abi)) impl_ImpersonateSelf(u32 level) { (void)level; g_last_error = 0; return 1; }
 static u64 __attribute__((ms_abi)) impl_RevertToSelf(void) { g_last_error = 0; return 1; }
 static u64 __attribute__((ms_abi)) impl_SetThreadToken(u64 *thread, u64 token) { (void)thread; (void)token; g_last_error = 0; return 1; }
-static u64 __attribute__((ms_abi)) impl_DuplicateToken(u64 token, u32 level, u64 *out)
+static u64 __attribute__((ms_abi, target("sse2"))) impl_DuplicateToken(u64 token, u32 level, u64 *out)
 {
     (void)level;
     if (!out) { g_last_error = 87; return 0; }
+    if (beer_process_token_namespace(token)) {
+        *out = beer_process_token_new(token, 0);
+        return *out != 0;
+    }
     *out = token + 1;
     return 1;
 }
@@ -571,8 +575,10 @@ static u64 __attribute__((ms_abi)) impl_OpenFileMappingW(u32 access, u32 inherit
 }
 static u64 __attribute__((ms_abi)) impl_MapViewOfFileEx(u64 mapping, u32 access, u32 offset_high, u32 offset_low, u64 bytes, void *base)
 {
-    u32 protection = (access & 0x20u) ? 0x40u : ((access & 0x2u) || (access & 0xF001Fu) == 0xF001Fu) ? 0x04u
-                   : (access & 0x1u) ? 0x08u /* FILE_MAP_COPY */ : 0x02u;
+    const int write = (access & 0x2u) != 0; /* FILE_MAP_WRITE (also included in FILE_MAP_ALL_ACCESS) */
+    const int copy = !write && (access & 0x1u); /* FILE_MAP_COPY */
+    u32 protection = (access & 0x20u) ? (write ? 0x40u : copy ? 0x80u : 0x20u)
+                                      : (write ? 0x04u : copy ? 0x08u : 0x02u);
     s64 offset = (s64)(((u64)offset_high << 32) | offset_low);
     size_t size = (size_t)bytes;
     void *address = base;
@@ -580,7 +586,11 @@ static u64 __attribute__((ms_abi)) impl_MapViewOfFileEx(u64 mapping, u32 access,
     if (getenv("BEER_NT_SECTION_DIAGNOSTICS"))
         fprintf(stderr, "[MAPPING] MapViewOfFile handle=0x%llx access=0x%x offset=%lld size=%llu -> status=0x%x base=%p\n",
                 (unsigned long long)mapping, access, (long long)offset, (unsigned long long)bytes, status, address);
-    if (status) { g_last_error = status == BEER_STATUS_INVALID_HANDLE ? 6u : 8u; return 0; }
+    if (status) {
+        g_last_error = status == BEER_STATUS_INVALID_HANDLE ? 6u :
+                       status == BEER_STATUS_ACCESS_DENIED ? 5u : 8u;
+        return 0;
+    }
     g_last_error = 0;
     return (u64)(uintptr_t)address;
 }
