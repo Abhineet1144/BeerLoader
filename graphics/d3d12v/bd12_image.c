@@ -242,6 +242,7 @@ static VkImageCreateInfo image_create_info(const BD12ImageDesc *desc,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED
     };
+    BD12_SHARE(info);
     if (mutable_format && list) info.pNext = list;
     return info;
 }
@@ -380,6 +381,7 @@ static BD12Image *image_create(BD12Device *device, BD12Heap *heap,
     mon_add_image(image, requirements.size, t_bd12_mon_tag >= 0 ? t_bd12_mon_tag :
                   desc->allow_depth_stencil ? BD12_MON_DEPTH : desc->allow_render_target ? BD12_MON_RENDER_TARGET :
                   desc->allow_uav ? BD12_MON_STORAGE_IMAGE : BD12_MON_TEXTURE);
+    bd12_capture_volume_live(image, 1);
     return image;
 
 fail:
@@ -571,6 +573,7 @@ void bd12_image_destroy(BD12Image *image)
     if (image->owns_heap && !image->sparse) __atomic_sub_fetch(&g_bd12_mon_owned_bytes, image->heap->size, __ATOMIC_RELAXED);
     else if (!image->sparse) __atomic_sub_fetch(&g_bd12_mon_placed_bytes, image->mon_bytes, __ATOMIC_RELAXED);
     bd12_live_remove(image);
+    bd12_capture_volume_live(image, 0);
     bd12_mirror_forget_image(image);
     bd12_db_forget_image(image);
     for (uint32_t i = 0; i < image->view_count; ++i)
@@ -775,6 +778,15 @@ void bd12_cmd_transition_image(BD12CmdList *list, BD12Image *image,
         range = (VkImageSubresourceRange){ s.aspect, s.mip, 1, s.layer, 1 };
     }
     const int ds = image_is_ds(image);
+    if (g_bd12_rt_sync_live && image->desc.type == VK_IMAGE_TYPE_3D && image->desc.format == VK_FORMAT_R16_SFLOAT) {
+        static int shown;
+        if (shown < 12) {
+            ++shown;
+            fprintf(stderr, "[RT SYNC] %ux%ux%u %x->%x src %llx/%llx dst %llx/%llx\n", image->desc.width, image->desc.height,
+                    image->desc.depth_or_layers, before, after, (unsigned long long)src_stage, (unsigned long long)src_access,
+                    (unsigned long long)dst_stage, (unsigned long long)dst_access);
+        }
+    }
     image_barrier(list, image, &range, src_stage, src_access,
                   bd12_layout_for_state(before, ds), dst_stage, dst_access,
                   bd12_layout_for_state(after, ds));

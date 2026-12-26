@@ -250,6 +250,51 @@ void bd12_cbt_handle(const char *cmd, const char *request, char *out, size_t siz
         snprintf(out, size, "{\"ok\":true}\n");
         return;
     }
+    if (!strcmp(cmd, "gfx_sync_all")) {          /* diagnostic: full barrier before every draw and dispatch */
+        int32_t on = 0;
+        arg_milli(request, "on", &on);
+        g_bd12_sync_all_live = on != 0;
+        snprintf(out, size, "{\"ok\":true,\"on\":%d}\n", g_bd12_sync_all_live);
+        return;
+    }
+    if (!strcmp(cmd, "gfx_wait_opts")) {         /* diagnostic: merge barrier calls (defer 0/1), aliasing (0 full, 1 narrow, 2 none) */
+        int32_t v = 0;
+        if (arg_milli(request, "defer", &v)) g_bd12_defer_live = v / 1000;
+        if (arg_milli(request, "alias", &v)) g_bd12_alias_live = v / 1000;
+        snprintf(out, size, "{\"ok\":true,\"defer\":%d,\"alias\":%d}\n", g_bd12_defer_live, g_bd12_alias_live);
+        return;
+    }
+    if (!strcmp(cmd, "gfx_rt_sync")) {           /* diagnostic: extra wait after each DispatchRays (bd12_rtpipe.c) */
+        int32_t mode = 0;
+        arg_milli(request, "mode", &mode);
+        g_bd12_rt_sync_live = mode / 1000;
+        snprintf(out, size, "{\"ok\":true,\"mode\":%d}\n", g_bd12_rt_sync_live);
+        return;
+    }
+    if (!strcmp(cmd, "gfx_timeline")) {          /* diagnostic: {"on": 0/1} or {"path": "<file>"} */
+        char path[512] = "";
+        int32_t on = 0;
+        if (arg_milli(request, "on", &on)) {
+            g_bd12_timeline_live = on != 0;
+            snprintf(out, size, "{\"ok\":true,\"on\":%d}\n", g_bd12_timeline_live);
+            return;
+        }
+        beer_json_string(request, "path", path, sizeof(path));
+        const int n = bd12_timeline_write(path);
+        if (n < 0) { error_reply(out, size, "needs a path, after {\"on\":1}"); return; }
+        snprintf(out, size, "{\"ok\":true,\"submissions\":%d}\n", n);
+        return;
+    }
+    if (!strcmp(cmd, "gfx_dispatch_rec")) {      /* diagnostic: inputs and outputs of one compute shader's dispatches */
+        char dir[512] = "", hash[32] = "";
+        int32_t count = 1000;
+        beer_json_string(request, "dir", dir, sizeof(dir));
+        beer_json_string(request, "hash", hash, sizeof(hash));
+        arg_milli(request, "count", &count);
+        if (!bd12_dispatch_rec_request(dir, strtoull(hash, NULL, 16), count / 1000)) { error_reply(out, size, "needs dir, hash, count (or one is running)"); return; }
+        snprintf(out, size, "{\"ok\":true}\n");
+        return;
+    }
     if (!strcmp(cmd, "gfx_frame_capture_status")) {
         static const char *names[] = { "idle", "waiting", "done" };
         snprintf(out, size, "{\"ok\":true,\"state\":\"%s\"}\n", names[bd12_frame_capture_state() % 3]);

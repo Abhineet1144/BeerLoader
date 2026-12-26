@@ -291,6 +291,7 @@ typedef struct {
     u64 tls_raw_size;
     u32 tls_zero_size;
     u64 tls_callbacks;
+    u32 entry_rva;         /* cached at process attach; thread notifications avoid image headers */
     int entry_called;
     int initializing;
     int relocated;                 /* the image came from the parent already relocated (dll_share_map) */
@@ -3583,10 +3584,11 @@ static u64 fake_pe_header_init(u64 base, const char *name)
     *(u64 *)(opt + 24) = base;           /* ImageBase */
     *(u32 *)(opt + 32) = 0x1000;         /* SectionAlignment */
     *(u32 *)(opt + 36) = 0x200;          /* FileAlignment */
-    *(u16 *)(opt + 40) = 6; *(u16 *)(opt + 48) = 6;
+    *(u16 *)(opt + 40) = 10; *(u16 *)(opt + 44) = 10; *(u16 *)(opt + 48) = 10;   /* OS, image, subsystem version 10.0 */
     *(u32 *)(opt + 56) = FAKE_PE_SIZE;   /* SizeOfImage */
     *(u32 *)(opt + 60) = 0x400;          /* SizeOfHeaders */
     *(u16 *)(opt + 68) = 3;              /* console subsystem */
+    *(u16 *)(opt + 70) = 0x4160;         /* HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT | GUARD_CF, as Windows' own DLLs */
     *(u32 *)(opt + 108) = 16;            /* NumberOfRvaAndSizes */
 
     /* Keep raw offsets equal to RVAs. A data-file mapping and the loaded image
@@ -3594,7 +3596,7 @@ static u64 fake_pe_header_init(u64 base, const char *name)
      * Headers end at 0x400; section RVAs must begin at SectionAlignment (0x1000).
      * The previous overlapping .edata RVA 0x400 was not a valid PE image. */
     SecHdr *sections = (SecHdr *)(opt + 0xF0);
-    memcpy(sections[0].name, ".edata", 6);
+    memcpy(sections[0].name, ".rdata", 6);    /* Windows' system DLLs keep their export directory in .rdata */
     sections[0].vsz = sections[0].raw_sz = FAKE_PE_EDATA_SIZE;
     sections[0].vrva = sections[0].raw_off = FAKE_PE_EDATA_RVA;
     sections[0].chars = 0x40000040u;      /* initialized data | read */
@@ -3610,6 +3612,30 @@ static u64 fake_pe_header_init(u64 base, const char *name)
     strncpy((char *)p + FAKE_PE_EDATA_RVA + 0x100, name, 0x40);
     *(u32 *)(opt + 112) = FAKE_PE_EDATA_RVA;      /* DataDirectory[EXPORT].VirtualAddress */
     *(u32 *)(opt + 116) = 0x28;
+
+    if (base == HMOD_NTDLL) {
+        /* ntdll's read-write page is a section of its own (the exports builder makes it writable). */
+        *(u16 *)(nt + 6) = 4;
+        sections[1].vsz = sections[1].raw_sz = FAKE_PE_NTDLL_DATA_RVA - FAKE_PE_TEXT_RVA;
+        memcpy(sections[2].name, ".data", 5);
+        sections[2].vsz = sections[2].raw_sz = 0x1000;
+        sections[2].vrva = sections[2].raw_off = FAKE_PE_NTDLL_DATA_RVA;
+        sections[2].chars = 0xC0000040u;  /* initialized data | read | write */
+        memcpy(sections[3].name, "PAGE", 4);
+        sections[3].vsz = sections[3].raw_sz = FAKE_PE_SIZE - FAKE_PE_NTDLL_PRIVATE_RVA;
+        sections[3].vrva = sections[3].raw_off = FAKE_PE_NTDLL_PRIVATE_RVA;
+        sections[3].chars = 0x60000020u;
+    }
+
+    /* Exception directory: the export stubs are leaf functions, so one RUNTIME_FUNCTION with an empty UNWIND_INFO
+     * describes the whole of .text. Both sit between the module name and the export tables (+0x200). */
+    u32 *function = (u32 *)(p + FAKE_PE_EDATA_RVA + 0x1c0);
+    function[0] = FAKE_PE_TEXT_RVA;
+    function[1] = sections[1].vrva + sections[1].vsz;
+    function[2] = FAKE_PE_EDATA_RVA + 0x1d0;
+    p[FAKE_PE_EDATA_RVA + 0x1d0] = 1;             /* UNWIND_INFO version 1: no flags, prologue or codes */
+    *(u32 *)(opt + 112 + 3 * 8) = FAKE_PE_EDATA_RVA + 0x1c0;
+    *(u32 *)(opt + 112 + 3 * 8 + 4) = 12;
     return base;
 }
 static void fake_pe_exports_build(void);
@@ -15206,6 +15232,27 @@ static u64 __attribute__((ms_abi)) impl_OpenEventW(u32 access, u32 inherit, cons
 static _Atomic u32 g_wait_wake_seq;
 static _Atomic u32 g_wait_multi_waiters;
 
+/* The tail jump preserves the exact libc syscall arguments and return slot.
+ * Only traced shared waits use this entry; no logging or extra call on that stack. */
+static __thread u64 t_wait_syscall_slot __attribute__((used));
+static __thread u64 t_wait_syscall_words[4] __attribute__((used));
+extern long beer_trace_wait_syscall(long number, ...);
+__asm__(".pushsection .text\n"
+    ".type beer_trace_wait_syscall,@function\n"
+    "beer_trace_wait_syscall:\n"
+    "    mov (%rsp), %r11\n"
+    "    mov %r11, %fs:t_wait_syscall_words@tpoff\n"
+    "    mov 8(%rsp), %r11\n"
+    "    mov %r11, %fs:t_wait_syscall_words@tpoff+8\n"
+    "    mov 16(%rsp), %r11\n"
+    "    mov %r11, %fs:t_wait_syscall_words@tpoff+16\n"
+    "    mov 24(%rsp), %r11\n"
+    "    mov %r11, %fs:t_wait_syscall_words@tpoff+24\n"
+    "    mov %rsp, %fs:t_wait_syscall_slot@tpoff\n"
+    "    jmp syscall@PLT\n"
+    ".size beer_trace_wait_syscall, .-beer_trace_wait_syscall\n"
+    ".popsection\n");
+
 static void wait_multi_notify(void)
 {
     atomic_fetch_add(&g_wait_wake_seq, 1);
@@ -16418,6 +16465,8 @@ beer_wait_multiple_raw_inner(u32 n, const u64 *handles, u32 all, u32 ms)
     int traced = 0;
     /* Register on every event/semaphore (see wait_object_notify); anything else is polled every 1 ms. */
     const int global = wait_global_wake();
+    const char *const trace = global ? getenv("BEER_KERNEL_TRAP_TRACE") : NULL;
+    const int trace_global_wait = trace && !strcmp(trace, "1");
     WaitWord waiter = { 0 };
     WaitNode nodes[64];
     u32 registered = 0;
@@ -16487,7 +16536,10 @@ beer_wait_multiple_raw_inner(u32 n, const u64 *handles, u32 all, u32 ms)
         }
         if (global) {
             struct timespec delay = {0, 1000000L};
-            syscall(SYS_futex, (u32 *)&g_wait_wake_seq, FUTEX_WAIT_PRIVATE, seq, &delay, NULL, 0);
+            if (trace_global_wait)
+                beer_trace_wait_syscall(SYS_futex, (u32 *)&g_wait_wake_seq, FUTEX_WAIT_PRIVATE, seq, &delay, NULL, 0);
+            else
+                syscall(SYS_futex, (u32 *)&g_wait_wake_seq, FUTEX_WAIT_PRIVATE, seq, &delay, NULL, 0);
         } else {
             /* Sleep until a registered object is signalled, the timeout, the 1 ms poll of other handle kinds, or a
              * 4 ms safety re-check (BEER_WAIT_DIAGNOSTICS reports objects found signalled without a wake-up). */
@@ -39486,15 +39538,14 @@ static void guest_dll_notify_thread(u32 reason)
     for (int i = 0; i < g_guest_dll_count; ++i) {
         GuestDll *dll = &g_guest_dlls[i];
         if (!dll->entry_called || !dll->image) continue;
-        NtHdrs64 *nt = (NtHdrs64 *)(dll->image + ((DosHdr *)dll->image)->lfanew);
         if (dll->tls_callbacks) {
             u64 *callbacks = (u64 *)(uintptr_t)dll->tls_callbacks;
             for (size_t n = 0; n < 64 && callbacks[n]; ++n)
                 beer_call_init_routine((void *)(uintptr_t)callbacks[n], dll->image, reason,
                                        (u64)(uintptr_t)&callbacks[n]);
         }
-        if (nt->opt.entry_rva) {
-            void *entry = dll->image + nt->opt.entry_rva;
+        if (dll->entry_rva) {
+            void *entry = dll->image + dll->entry_rva;
             beer_call_init_routine(entry, dll->image, reason, (u64)(uintptr_t)entry);
         }
     }
@@ -39593,7 +39644,8 @@ static void guest_dll_initialize_one(GuestDll *dll)
     dll->initializing = 1;
     guest_dll_initialize_dependencies(dll);
     guest_dll_notify_loaded(dll);
-    if (!nt->opt.entry_rva) {
+    dll->entry_rva = nt->opt.entry_rva;
+    if (!dll->entry_rva) {
         dll->entry_called = 1;
         dll->initializing = 0;
         impl_LeaveCriticalSection(g_loader_critical_section);
@@ -39638,7 +39690,7 @@ static void guest_dll_initialize_one(GuestDll *dll)
             }
         }
         typedef int __attribute__((ms_abi)) (*DllEntry)(void *, u32, void *);
-        DllEntry entry = (DllEntry)(dll->image + nt->opt.entry_rva);
+        DllEntry entry = (DllEntry)(dll->image + dll->entry_rva);
         if (getenv("BEER_DLL_DIAGNOSTICS"))
             fprintf(stderr, "[PE DLL] %s calling DllMain %p\n", dll->name, (void *)entry);
         result = entry(dll->image, 1 /* DLL_PROCESS_ATTACH */, NULL);
@@ -40351,6 +40403,53 @@ static u64 beer_nt_probe_for_write(const void *address, u64 size, u32 alignment)
     return 0;
 }
 
+/* The classes whose record is not a plain fixed-size one. Returns 1 when it answered. */
+static int beer_nt_query_process_variable(u32 info_class, void *buffer, u32 length, u32 *returned, u64 *status)
+{
+    if (info_class == 27 || info_class == 43) {   /* ProcessImageFileName (device path), ProcessImageFileNameWin32 */
+        u16 path[1024];
+        u32 count = 1024;
+        if (info_class == 27) count = (u32)beer_K32GetProcessImageFileNameW((u64)-1, path, 1024);
+        else if (!beer_QueryFullProcessImageNameW((u64)-1, 0, path, &count)) count = 0;
+        const u32 bytes = count * 2, needed = 16 + bytes + 2;   /* UNICODE_STRING, then its text */
+        if (returned) *returned = needed;
+        if (length < needed) { *status = 0xC0000004u; return 1; }
+        u8 *out = buffer;
+        memset(out, 0, 16);
+        *(u16 *)out = (u16)bytes;
+        *(u16 *)(out + 2) = (u16)(bytes + 2);
+        *(u64 *)(out + 8) = (u64)(uintptr_t)(out + 16);
+        memcpy(out + 16, path, bytes);
+        *(u16 *)(out + 16 + bytes) = 0;
+        *status = 0;
+        return 1;
+    }
+    if (info_class == 3) {   /* VM_COUNTERS, _EX (+PrivateUsage), _EX2 (+PrivateWorkingSetSize, SharedCommitUsage) */
+        if (length != 88 && length != 96 && length != 112) {
+            if (returned) *returned = 112;
+            *status = 0xC0000004u;
+            return 1;
+        }
+        u64 vm[14] = {0};
+        FILE *file = fopen("/proc/self/status", "r");
+        char line[128];
+        unsigned long long kb;
+        while (file && fgets(line, sizeof(line), file)) {
+            if (sscanf(line, "VmPeak: %llu", &kb) == 1) vm[0] = kb * 1024;        /* PeakVirtualSize */
+            else if (sscanf(line, "VmSize: %llu", &kb) == 1) vm[1] = kb * 1024;   /* VirtualSize */
+            else if (sscanf(line, "VmHWM: %llu", &kb) == 1) vm[3] = kb * 1024;    /* PeakWorkingSetSize */
+            else if (sscanf(line, "VmRSS: %llu", &kb) == 1) vm[4] = kb * 1024;    /* WorkingSetSize */
+            else if (sscanf(line, "RssAnon: %llu", &kb) == 1) vm[9] = vm[10] = vm[11] = vm[12] = kb * 1024;
+        }
+        if (file) fclose(file);
+        memcpy(buffer, vm, length);
+        if (returned) *returned = length;
+        *status = 0;
+        return 1;
+    }
+    return 0;
+}
+
 static u64 beer_nt_query_information_process(u64 process, u32 info_class, void *buffer, u32 length, u32 *returned)
 {
     u64 probe = beer_nt_probe_for_write(buffer, length, sizeof(u32));
@@ -40358,7 +40457,12 @@ static u64 beer_nt_query_information_process(u64 process, u32 info_class, void *
     if (probe) return probe;
     if (!native_is_current_process(process)) return 0xC0000008u;    /* STATUS_INVALID_HANDLE */
     u32 needed = 0;
+    u64 variable_status;
+    if (beer_nt_query_process_variable(info_class, buffer, length, returned, &variable_status)) return variable_status;
     switch (info_class) {
+    case 1:  needed = 48; break;                 /* ProcessIoCounters */
+    case 20: needed = 4;  break;                 /* ProcessHandleCount */
+    case 24: needed = 4;  break;                 /* ProcessSessionInformation */
     case 29: needed = 4;  break;                 /* ProcessBreakOnTermination */
     case 36: needed = 4;  break;                 /* ProcessCookie */
     case 0:  needed = 48; break;                 /* ProcessBasicInformation */
@@ -40366,14 +40470,13 @@ static u64 beer_nt_query_information_process(u64 process, u32 info_class, void *
     case 26: needed = 8;  break;                 /* ProcessWow64Information */
     case 30: needed = 8;  break;                 /* ProcessDebugObjectHandle */
     case 31: needed = 4;  break;                 /* ProcessDebugFlags */
-    case 3:  needed = 112; break;                /* ProcessVmCounters (VM_COUNTERS) */
     case 12: needed = 4;  break;                 /* ProcessDefaultHardErrorMode */
     case 21: needed = 8;  break;                 /* ProcessAffinityMask */
     case 37: needed = 64; break;                 /* ProcessImageInformation (SECTION_IMAGE_INFORMATION) */
-    case 43: needed = 4;  break;                 /* ProcessTokenVirtualizationEnabled */
+    case 48: needed = 4;  break;                 /* ProcessTokenVirtualizationEnabled */
     default: return STATUS_INVALID_INFO_CLASS;
     }
-    if (length < needed || !buffer) {
+    if (length != needed || !buffer) {           /* Windows refuses a buffer that is too large as well */
         if (returned) *returned = needed;
         return STATUS_INFO_LENGTH_MISMATCH;
     }
@@ -40392,20 +40495,9 @@ static u64 beer_nt_query_information_process(u64 process, u32 info_class, void *
         pbi[5] = (u64)getppid();
         break;
     }
-    case 3: {   /* VM_COUNTERS from the process's real figures (/proc/self/status, kB) */
-        u64 *vm = buffer;
-        FILE *status = fopen("/proc/self/status", "r");
-        char line[128];
-        unsigned long long kb;
-        while (status && fgets(line, sizeof(line), status)) {
-            if (sscanf(line, "VmPeak: %llu", &kb) == 1) vm[0] = kb * 1024;     /* PeakVirtualSize */
-            else if (sscanf(line, "VmSize: %llu", &kb) == 1) vm[1] = kb * 1024; /* VirtualSize */
-            else if (sscanf(line, "VmHWM: %llu", &kb) == 1) vm[3] = kb * 1024;  /* PeakWorkingSetSize */
-            else if (sscanf(line, "VmRSS: %llu", &kb) == 1) vm[4] = kb * 1024;  /* WorkingSetSize */
-        }
-        if (status) fclose(status);
-        break;
-    }
+    case 1: beer_GetProcessIoCounters((u64)-1, buffer); break;
+    case 20: beer_GetProcessHandleCount((u64)-1, buffer); break;
+    case 24: *(u32 *)buffer = 1; break;           /* the interactive session, as ProcessIdToSessionId */
     case 12: *(u32 *)buffer = atomic_load(&g_process_hard_error_mode); break;
     case 36: {                                    /* a per-process random value, stable for its lifetime */
         static u32 cookie;
@@ -41383,6 +41475,9 @@ static void apply_section_perms(void)
 {
     NtHdrs64 *nt   = (NtHdrs64 *)(g_img + ((DosHdr *)g_img)->lfanew);
     SecHdr   *secs = (SecHdr *)((u8 *)&nt->opt + nt->file.opthdr_sz);
+    /* The header pages belong to no section; Windows maps them read-only. */
+    if (nt->file.nsections && secs[0].vrva >= 0x1000 && mprotect(g_img, 0x1000, PROT_READ) < 0)
+        fprintf(stderr, "[WARN] mprotect(headers): %s\n", strerror(errno));
     for (u16 i = 0; i < nt->file.nsections; i++) {
         SecHdr *s = &secs[i];
         if (!s->vsz) continue;
@@ -43237,6 +43332,8 @@ static void beer_context_from_ucontext(u8 *context, const ucontext_t *uc)
 {
     memset(context, 0, 0x4d0);
     *(u32 *)(context + 0x30) = 0x00100017u; /* AMD64 | CONTROL | INTEGER | SEGMENTS | DEBUG_REGISTERS */
+    static const u16 segments[6] = { 0x33, 0x2b, 0x2b, 0x53, 0x2b, 0x2b };   /* Cs Ds Es Fs Gs Ss of a Win64 thread */
+    memcpy(context + 0x38, segments, sizeof(segments));
     if (uc->uc_mcontext.fpregs) {
         /* Copy the x87, MXCSR and XMM state, not the Linux xstate metadata. */
         memcpy(context + 0x100, uc->uc_mcontext.fpregs, 416);
@@ -43334,6 +43431,73 @@ static int beer_decode_int_trap(const ucontext_t *uc, const siginfo_t *si, u32 *
     return 0;
 }
 
+/* Instructions user mode may not execute raise a general-protection fault, which Linux reports as SIGSEGV. Windows
+ * decodes them and reports STATUS_PRIVILEGED_INSTRUCTION instead of an access violation. */
+static int beer_is_privileged_instruction(const ucontext_t *uc, const siginfo_t *si)
+{
+    if (si->si_signo != SIGSEGV || si->si_code != SI_KERNEL) return 0;
+    u8 code[16] = {0};
+    const u64 rip = (u64)uc->uc_mcontext.gregs[REG_RIP];
+    for (int i = 0; i < 16; ++i) {                          /* the instruction may end at the last mapped page */
+        struct iovec local = { code + i, 1 }, remote = { (void *)(uintptr_t)(rip + (u64)i), 1 };
+        if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) != 1) break;
+    }
+    int i = 0;
+    while (i < 14 && (code[i] == 0x66 || code[i] == 0x67 || code[i] == 0xf2 || code[i] == 0xf3 || code[i] == 0x2e ||
+                      code[i] == 0x36 || code[i] == 0x3e || code[i] == 0x26 || code[i] == 0x64 || code[i] == 0x65 ||
+                      (code[i] & 0xf0) == 0x40)) ++i;
+    switch (code[i]) {
+    case 0xf4: case 0xfa: case 0xfb:                        /* hlt cli sti */
+    case 0xe4: case 0xe5: case 0xe6: case 0xe7: case 0xec: case 0xed: case 0xee: case 0xef:   /* in out */
+    case 0x6c: case 0x6d: case 0x6e: case 0x6f: return 1;   /* ins outs */
+    case 0x0f:
+        switch (code[i + 1]) {
+        case 0x06: case 0x08: case 0x09:                    /* clts invd wbinvd */
+        case 0x20: case 0x21: case 0x22: case 0x23:         /* mov cr/dr */
+        case 0x30: case 0x32: case 0x33: return 1;          /* wrmsr rdmsr rdpmc */
+        case 0x00: return ((code[i + 2] >> 3) & 7) == 2 || ((code[i + 2] >> 3) & 7) == 3;   /* lldt ltr */
+        case 0x01: { const int reg = (code[i + 2] >> 3) & 7, mem = (code[i + 2] >> 6) != 3;
+                     return (mem && (reg == 2 || reg == 3 || reg == 7)) || reg == 6; }     /* lgdt lidt invlpg lmsw */
+        default: return 0;
+        }
+    default: return 0;
+    }
+}
+
+/* Fills the EXCEPTION_RECORD for a fault in guest code and moves the signal frame's RIP to where Windows' CONTEXT
+ * points. The caller restores RIP when nobody handles the exception.
+ *  - int3: the exception address and Rip are the breakpoint itself (Linux stops after it); one parameter, 0.
+ *  - int 2dh: Rip is after the instruction, the exception address one byte further (the kernel steps over a byte and
+ *    takes it back in the CONTEXT only); one parameter, 0.
+ *  - trap flag, int1: STATUS_SINGLE_STEP, the trap flag cleared in the CONTEXT. */
+static void beer_fault_to_exception(int sig, const siginfo_t *si, ucontext_t *uc, BeerExceptionRecord64 *record)
+{
+    greg_t *regs = uc->uc_mcontext.gregs;
+    u32 trap_code = 0;
+    record->code = beer_signal_exception_code(sig);
+    if (sig == SIGSEGV && beer_decode_int_trap(uc, si, &trap_code)) {
+        record->code = trap_code;
+        regs[REG_RIP] += 2;                                 /* the context points past "int 2dh" */
+        record->address = (u64)regs[REG_RIP];
+        if (trap_code == 0x80000003u) { record->address += 1; record->parameter_count = 1; }
+        return;
+    }
+    if (sig == SIGTRAP && !t_exception_code_override) {
+        if (si->si_code == SI_KERNEL) {                     /* int3 */
+            regs[REG_RIP] -= 1;
+            record->parameter_count = 1;
+        } else if (si->si_code == TRAP_TRACE || si->si_code == TRAP_BRKPT) {
+            record->code = 0x80000004u;                     /* STATUS_SINGLE_STEP */
+            regs[REG_EFL] &= ~(greg_t)0x100;
+        }
+    }
+    record->address = (u64)regs[REG_RIP];
+    if (sig != SIGSEGV && sig != SIGBUS) return;
+    if (beer_is_privileged_instruction(uc, si)) { record->code = 0xC0000096u; return; }
+    record->parameter_count = 2;
+    beer_access_violation_info(si, uc, record->address, record->information);
+}
+
 /* A guest that hooks ntdll!KiUserExceptionDispatcher (hooking libraries, protectors that decrypt code
  * on demand from their exception hook) expects every exception to enter user mode there. While the
  * entry is unmodified and Wow64PrepareForException is unset, Beer dispatches from the signal handler
@@ -43413,24 +43577,14 @@ static int beer_dispatch_signal_to_ki_hook(int sig, siginfo_t *si, ucontext_t *u
 
     BeerExceptionRecord64 record;
     memset(&record, 0, sizeof(record));
-    record.code = beer_signal_exception_code(sig);
-    u32 trap_code = 0;
-    const greg_t original_rip = uc->uc_mcontext.gregs[REG_RIP];
-    const int is_int_trap = sig == SIGSEGV && beer_decode_int_trap(uc, si, &trap_code);
-    if (is_int_trap) {
-        record.code = trap_code;
-        uc->uc_mcontext.gregs[REG_RIP] += 2;               /* the context points past "int 2dh" */
-    }
-    record.address = (u64)uc->uc_mcontext.gregs[REG_RIP];
-    if (!is_int_trap && (sig == SIGSEGV || sig == SIGBUS)) {
-        record.parameter_count = 2;
-        beer_access_violation_info(si, uc, record.address, record.information);
-    }
+    const greg_t original_rip = uc->uc_mcontext.gregs[REG_RIP], original_flags = uc->uc_mcontext.gregs[REG_EFL];
+    beer_fault_to_exception(sig, si, uc, &record);
 
     enum { MACHINE_FRAME = 0x28 };
     u64 frame = (rsp - (BEER_KI_EXCEPTION_RECORD_OFFSET + sizeof(record) + MACHINE_FRAME) - 0x80) & ~(u64)15;
     if (on_host_call_stack ? !is_current_host_call_stack_rsp(frame) : !is_guest_stack_rsp(frame)) {
         uc->uc_mcontext.gregs[REG_RIP] = original_rip;
+        uc->uc_mcontext.gregs[REG_EFL] = original_flags;
         return 0;
     }
     u8 *base = (u8 *)(uintptr_t)frame;
@@ -43438,7 +43592,7 @@ static int beer_dispatch_signal_to_ki_hook(int sig, siginfo_t *si, ucontext_t *u
     beer_context_from_ucontext(base, uc);
     memcpy(base + BEER_KI_EXCEPTION_RECORD_OFFSET, &record, sizeof(record));
     u64 *machine = (u64 *)(base + BEER_KI_EXCEPTION_RECORD_OFFSET + sizeof(record));
-    machine[0] = record.address;                           /* Rip */
+    machine[0] = (u64)uc->uc_mcontext.gregs[REG_RIP];      /* Rip */
     machine[1] = 0x33;                                     /* SegCs */
     machine[2] = (u64)uc->uc_mcontext.gregs[REG_EFL];      /* EFlags */
     machine[3] = rsp;                                      /* Rsp */
@@ -43507,19 +43661,8 @@ static int beer_dispatch_signal_to_veh(int sig, siginfo_t *si, ucontext_t *uc)
 
     BeerExceptionRecord64 record;
     memset(&record, 0, sizeof(record));
-    record.code = beer_signal_exception_code(sig);
-    const greg_t original_rip = uc->uc_mcontext.gregs[REG_RIP];
-    u32 trap_code = 0;
-    const int is_int_trap = sig == SIGSEGV && beer_decode_int_trap(uc, si, &trap_code);
-    if (is_int_trap) {
-        record.code = trap_code;
-        uc->uc_mcontext.gregs[REG_RIP] += 2;               /* the context points past "int 2dh" */
-    }
-    record.address = (u64)uc->uc_mcontext.gregs[REG_RIP];
-    if (!is_int_trap && (sig == SIGSEGV || sig == SIGBUS)) {
-        record.parameter_count = 2;
-        beer_access_violation_info(si, uc, record.address, record.information);
-    }
+    const greg_t original_rip = uc->uc_mcontext.gregs[REG_RIP], original_flags = uc->uc_mcontext.gregs[REG_EFL];
+    beer_fault_to_exception(sig, si, uc, &record);
 
     u8 context[0x4d0] __attribute__((aligned(16)));
     beer_context_from_ucontext(context, uc);
@@ -43574,7 +43717,11 @@ static int beer_dispatch_signal_to_veh(int sig, siginfo_t *si, ucontext_t *uc)
             }
         }
     }
-    if (!handled) { uc->uc_mcontext.gregs[REG_RIP] = original_rip; return 0; }
+    if (!handled) {
+        uc->uc_mcontext.gregs[REG_RIP] = original_rip;
+        uc->uc_mcontext.gregs[REG_EFL] = original_flags;
+        return 0;
+    }
 
     beer_context_to_ucontext(uc, context);
     g_cycle_hist_n = 0;
@@ -43604,19 +43751,8 @@ static int beer_dispatch_signal_to_seh(int sig, siginfo_t *si, ucontext_t *uc)
 
     BeerExceptionRecord64 *record_ptr = beer_exception_record_alloc();
     memset(record_ptr, 0, sizeof(*record_ptr));
-    (*record_ptr).code = beer_signal_exception_code(sig);
-    const greg_t original_rip = uc->uc_mcontext.gregs[REG_RIP];
-    u32 trap_code = 0;
-    const int is_int_trap = sig == SIGSEGV && beer_decode_int_trap(uc, si, &trap_code);
-    if (is_int_trap) {
-        (*record_ptr).code = trap_code;
-        uc->uc_mcontext.gregs[REG_RIP] += 2;               /* the context points past "int 2dh" */
-    }
-    (*record_ptr).address = (u64)uc->uc_mcontext.gregs[REG_RIP];
-    if (!is_int_trap && (sig == SIGSEGV || sig == SIGBUS)) {
-        (*record_ptr).parameter_count = 2;
-        beer_access_violation_info(si, uc, (*record_ptr).address, (*record_ptr).information);
-    }
+    const greg_t original_rip = uc->uc_mcontext.gregs[REG_RIP], original_flags = uc->uc_mcontext.gregs[REG_EFL];
+    beer_fault_to_exception(sig, si, uc, record_ptr);
 
     u8 context[0x4d0] __attribute__((aligned(16)));
     beer_context_from_ucontext(context, uc);
@@ -43744,7 +43880,11 @@ static int beer_dispatch_signal_to_seh(int sig, siginfo_t *si, ucontext_t *uc)
             }
         }
     }
-    if (!handled) { uc->uc_mcontext.gregs[REG_RIP] = original_rip; return 0; }
+    if (!handled) {
+        uc->uc_mcontext.gregs[REG_RIP] = original_rip;
+        uc->uc_mcontext.gregs[REG_EFL] = original_flags;
+        return 0;
+    }
 
     beer_context_to_ucontext(uc, context);
     g_cycle_hist_n = 0;
@@ -43761,12 +43901,8 @@ static int beer_dispatch_signal_to_top_level_filter(int sig, siginfo_t *si, ucon
 
     BeerExceptionRecord64 record;
     memset(&record, 0, sizeof(record));
-    record.code = beer_signal_exception_code(sig);
-    record.address = (u64)uc->uc_mcontext.gregs[REG_RIP];
-    if (sig == SIGSEGV || sig == SIGBUS) {
-        record.parameter_count = 2;
-        beer_access_violation_info(si, uc, record.address, record.information);
-    }
+    const greg_t original_rip = uc->uc_mcontext.gregs[REG_RIP], original_flags = uc->uc_mcontext.gregs[REG_EFL];
+    beer_fault_to_exception(sig, si, uc, &record);
     u8 context[0x4d0] __attribute__((aligned(16)));
     beer_context_from_ucontext(context, uc);
     BeerExceptionPointers64 pointers = { &record, context };
@@ -43787,7 +43923,11 @@ static int beer_dispatch_signal_to_top_level_filter(int sig, siginfo_t *si, ucon
     if (getenv("BEER_EXCEPTION_DIAGNOSTICS"))
         fprintf(stderr, "[UEF] top-level filter 0x%llx code=0x%08x RIP=0x%llx -> %d\n",
                 (unsigned long long)filter, record.code, (unsigned long long)record.address, result);
-    if (result != BEER_EXCEPTION_CONTINUE_EXECUTION) return 0;
+    if (result != BEER_EXCEPTION_CONTINUE_EXECUTION) {
+        uc->uc_mcontext.gregs[REG_RIP] = original_rip;
+        uc->uc_mcontext.gregs[REG_EFL] = original_flags;
+        return 0;
+    }
     beer_context_to_ucontext(uc, context);
     g_cycle_hist_n = 0;
     return 1;
@@ -44509,6 +44649,75 @@ static void on_crash_impl(int sig, siginfo_t *si, void *uctx)
     u64 faultaddr = (u64)si->si_addr;
     u64 rsp0 = (u64)uc->uc_mcontext.gregs[REG_RSP];
     u64 rcx0 = (u64)uc->uc_mcontext.gregs[REG_RCX];
+
+    /* Capture kernel-generated SIGSEGV metadata before guest dispatch translates it.
+     * Separate from the general exception diagnostics, which also unwind host frames. */
+    if (sig == SIGSEGV && si->si_code == SI_KERNEL) {
+        static _Atomic unsigned trap_reports;
+        const char *trace = getenv("BEER_KERNEL_TRAP_TRACE");
+        if (trace && !strcmp(trace, "1") && atomic_fetch_add(&trap_reports, 1) < 32) {
+            const int saved_errno = errno;
+            const greg_t *regs = uc->uc_mcontext.gregs;
+            u8 opcode = 0;
+            u64 target = 0;
+            struct iovec local[] = {{&opcode, sizeof(opcode)}, {&target, sizeof(target)}};
+            struct iovec remote[] = {{(void *)(uintptr_t)rip, sizeof(opcode)},
+                                     {(void *)(uintptr_t)rsp0, sizeof(target)}};
+            /* Probe through the kernel: neither interrupted address can be dereferenced safely. */
+            const ssize_t got = process_vm_readv(getpid(), local, 2, remote, 2, 0);
+            const char *slot = "not-ret";
+            if (got < 1) slot = "opcode-unreadable";
+            else if (opcode == 0xc3) {
+                if (got != (ssize_t)(sizeof(opcode) + sizeof(target))) slot = "unreadable";
+                else if (target == 0 || target == UINT64_MAX) slot = "sentinel";
+                else if ((target >> 56) != 0 && (target >> 56) != 0xff) slot = "noncanonical57";
+                else if ((target >> 47) != 0 && (target >> 47) != 0x1ffff) slot = "noncanonical48";
+                else slot = "canonical48";
+            }
+            const int wait_global = (uintptr_t)regs[REG_RDI] == (uintptr_t)&g_wait_wake_seq;
+            const char *entry = "unavailable";
+            const char *replacement = "unavailable";
+            unsigned changed_words = 0, compared_words = 0;
+            if (wait_global && regs[REG_RSI] == FUTEX_WAIT_PRIVATE && opcode == 0xc3 &&
+                got == (ssize_t)(sizeof(opcode) + sizeof(target)) && rsp0 == t_wait_syscall_slot) {
+                const u64 before = t_wait_syscall_words[0];
+                if ((before >> 47) == 0 && before != 0)
+                    entry = before == target ? "same" : "changed-from-canonical";
+                else
+                    entry = "unexpected-entry";
+                changed_words = before != target;
+                compared_words = 1;
+                u64 neighbors[3];
+                struct iovec nearby_local = {neighbors, sizeof(neighbors)};
+                struct iovec nearby_remote = {(void *)(uintptr_t)(rsp0 + sizeof(target)), sizeof(neighbors)};
+                if (process_vm_readv(getpid(), &nearby_local, 1, &nearby_remote, 1, 0) == (ssize_t)sizeof(neighbors)) {
+                    for (unsigned i = 0; i < 3; ++i)
+                        if (neighbors[i] != t_wait_syscall_words[i + 1]) changed_words |= 1u << (i + 1);
+                    compared_words = 4;
+                    if (changed_words == 0xf) {
+                        /* Compare replacement patterns across workers without printing stack data. */
+                        static _Atomic u64 first_replacement;
+                        u64 fingerprint = (14695981039346656037ull ^ target) * 1099511628211ull;
+                        for (unsigned i = 0; i < 3; ++i)
+                            fingerprint = (fingerprint ^ neighbors[i]) * 1099511628211ull;
+                        if (!fingerprint) fingerprint = 1;
+                        u64 first = 0;
+                        if (atomic_compare_exchange_strong(&first_replacement, &first, fingerprint))
+                            replacement = "first";
+                        else
+                            replacement = first == fingerprint ? "matches-first" : "differs-from-first";
+                    }
+                }
+            }
+            const int on_host_stack = g_host_call_stack_base && rsp0 >= g_host_call_stack_base &&
+                                       rsp0 - g_host_call_stack_base < HOST_CALL_STACK_SIZE;
+            fprintf(stderr, "[KERNEL-TRAP] rip=0x%llx si_code=%d trap=%lld error=0x%llx ret_slot=%s wait_global=%d entry=%s host_stack=%d words=%u changed=0x%x replacement=%s\n",
+                    (unsigned long long)rip, si->si_code,
+                    (long long)regs[REG_TRAPNO], (unsigned long long)regs[REG_ERR], slot,
+                    wait_global, entry, on_host_stack, compared_words, changed_words, replacement);
+            errno = saved_errno;
+        }
+    }
 
     if (rip == beer_win32_syscall_handler_entry()) {
         static _Atomic(int) entry_logged;

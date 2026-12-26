@@ -67,7 +67,9 @@ void bd12_rt_load(BD12Device *device)
         device->rt_max_stride = rt.maxShaderGroupStride ? rt.maxShaderGroupStride : 4096;
         {   /* BEER_BD12_RT_HANDLE_REPLAY=1: the feature was enabled on the shared device (vulkan_context.c) */
             extern uint32_t g_bd12_rt_replay_size;
+            extern int g_bd12_rt_libraries;
             const BeerVulkanModern *modern = beer_vulkan_modern();
+            if (modern) g_bd12_rt_libraries = modern->rt_libraries;
             if (modern && modern->rt_handle_replay && rt.shaderGroupHandleCaptureReplaySize &&
                 rt.shaderGroupHandleCaptureReplaySize <= 64) {
                 g_bd12_rt_replay_size = rt.shaderGroupHandleCaptureReplaySize;

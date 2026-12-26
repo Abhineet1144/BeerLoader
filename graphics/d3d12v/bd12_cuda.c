@@ -167,7 +167,7 @@ static void full_barrier(BD12CmdList *list)
     const VkDependencyInfo dependency = {
         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &barrier,
     };
-    list->device->vk.CmdPipelineBarrier2(list->command_buffer, &dependency);
+    bd12_cmd_pipeline_barrier(list, &dependency);
 }
 
 int bd12_cuda_launch(void *command_list, uint64_t shader, uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,

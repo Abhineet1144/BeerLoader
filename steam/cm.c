@@ -52,7 +52,7 @@ struct Cm {
     Job *jobs;
     uint64_t next_job;
     /* Session state set by the logon response. */
-    int logon_pending, logon_result;
+    int logon_pending, logon_result, logon_extended_result;
     int logged_on;
     uint64_t steamid;
     int32_t session_id;
@@ -273,6 +273,8 @@ static void dispatch(Cm *cm, const uint8_t *packet, size_t len)
         PbField f;
         int eresult = pb_find(body, body_len, 1, &f) ? (int)(int32_t)f.value : ERESULT_FAIL;
         cm->logon_result = eresult;
+        cm->logon_extended_result = pb_find(body, body_len, 10, &f) && f.type == PB_VARINT
+                                  ? (int)(int32_t)f.value : 0;
         cm->logon_pending = 0;
         if (eresult == ERESULT_OK) {
             cm->logged_on = 1;
@@ -520,8 +522,9 @@ int cm_request_routed(Cm *cm, uint32_t emsg, const PbBuf *body, uint32_t routing
     return done;
 }
 
-int cm_logon(Cm *cm, const char *account, const char *refresh_token, int timeout_ms)
+int cm_logon(Cm *cm, const char *account, const char *refresh_token, int timeout_ms, int *extended_result)
 {
+    if (extended_result) *extended_result = 0;
     char machine[256] = "Beer";
     gethostname(machine, sizeof(machine) - 1);
     PbBuf logon = {0};
@@ -549,6 +552,7 @@ int cm_logon(Cm *cm, const char *account, const char *refresh_token, int timeout
     while (cm->logon_pending && cm->connected)
         if (pthread_cond_timedwait(&cm->changed, &cm->lock, &deadline) == ETIMEDOUT) break;
     int result = cm->logon_pending ? (cm->connected ? ERESULT_TIMEOUT : ERESULT_NO_CONNECTION) : cm->logon_result;
+    if (extended_result && !cm->logon_pending) *extended_result = cm->logon_extended_result;
     cm->logon_pending = 0;
     pthread_mutex_unlock(&cm->lock);
     return result;

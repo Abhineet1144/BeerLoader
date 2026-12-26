@@ -586,7 +586,11 @@ test-d3d12v: $(filter-out loader.o,$(OBJS))
 	$(CC) $(D3D12V_CFLAGS) graphics/d3d12v/bd12_m3_test.c $(BD12_TEST_LINK) -o /tmp/bd12-m3-test
 	$(CC) $(D3D12V_CFLAGS) graphics/d3d12v/bd12_m4_test.c $(BD12_TEST_LINK) -o /tmp/bd12-m4-test
 	$(CC) $(D3D12V_CFLAGS) graphics/d3d12v/bd12_com_test.c $(BD12_TEST_LINK) -o /tmp/bd12-com-test
+	$(CC) $(D3D12V_CFLAGS) graphics/d3d12v/bd12_copyq_test.c $(BD12_TEST_LINK) -o /tmp/bd12-copyq-test
 	/tmp/bd12-m1-test /tmp/bd12-m1.spv
+	/tmp/bd12-copyq-test
+	BEER_BD12_ASYNC_COPY=0 /tmp/bd12-copyq-test
+	BEER_BD12_ASYNC_COMPUTE=1 BEER_BD12_ASYNC_COPY=1 /tmp/bd12-copyq-test
 	/tmp/bd12-m2-test /tmp/bd12-m2.spv
 	/tmp/bd12-m3-test /tmp/bd12-m3.spv
 	/tmp/bd12-m4-test /tmp/bd12-m4.vert.spv /tmp/bd12-m4.frag.spv

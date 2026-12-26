@@ -74,7 +74,7 @@ static void __attribute__((noinline)) global_barrier_at(BD12CmdList *list, VkPip
         .pMemoryBarriers = &barrier
     };
     g_bd12_cmd_counts[BD12_COUNT_BARRIER]++;
-    list->device->vk.CmdPipelineBarrier2(list->command_buffer, &dependency);
+    bd12_cmd_pipeline_barrier(list, &dependency);
 }
 #define global_barrier(list, ss, sa, ds, da) global_barrier_at((list), (ss), (sa), (ds), (da), __builtin_return_address(0))
 
@@ -119,11 +119,12 @@ int bd12_trace_active(void)
     return g_trace_target >= 0 && g_trace_frame == g_trace_target;
 }
 
+int g_bd12_sync_all_live;   /* the same, switched while the game runs (control command gfx_sync_all) */
 int bd12_debug_sync_all(void)
 {
     static int value = -1;
     if (value < 0) value = getenv("BEER_BD12_SYNC_ALL") != NULL;
-    return value;
+    return value || g_bd12_sync_all_live;
 }
 
 uint64_t g_bd12_alias_barriers[2];   /* [0] issued, [1] skipped (a committed resource cannot alias): BEER_BD12_FULL_SITES */
@@ -348,7 +349,9 @@ void bd12_cmd_write_timestamp(BD12CmdList *list, VkQueryPool pool, uint32_t inde
     static int no_reset = -1, writes;   /* BEER_BD12_TS_NORESET=1 (experiment): no per-timestamp pool reset */
     if (no_reset < 0) no_reset = getenv("BEER_BD12_TS_NORESET") != NULL;
     if (getenv("BEER_BD12_TS_COUNT") && !(++writes % 10000)) fprintf(stderr, "[BD12] timestamps written: %d\n", writes);
-    if (!no_reset) list->device->vk.CmdResetQueryPool(list->command_buffer, pool, index, 1);
+    if (list->allocator && list->allocator->family == BD12_FAMILY_COPY)   /* no vkCmdResetQueryPool on a copy queue */
+        list->device->vk.ResetQueryPool(list->device->device, pool, index, 1);
+    else if (!no_reset) list->device->vk.CmdResetQueryPool(list->command_buffer, pool, index, 1);
     list->device->vk.CmdWriteTimestamp2(list->command_buffer,
                                         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                                         pool, index);

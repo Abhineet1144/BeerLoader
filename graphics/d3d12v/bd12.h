@@ -119,6 +119,7 @@ struct BD12Device {
     VkDevice device;
     VkQueue queue;
     uint32_t queue_family;
+    uint32_t compute_family, copy_family;
     VkPipelineCache pipeline_cache;      /* persisted under ~/.cache/beer between runs */
     char pipeline_cache_path[512];
     /* What compiled pipelines depend on: vendorID, deviceID, driverVersion and the Vulkan pipelineCacheUUID.
@@ -178,8 +179,8 @@ struct BD12Device {
     VkCommandPool zero_pool;
     /* BD12_LIST_BARRIER_SUBMIT: one prebuilt full barrier appended to every queue submission. */
     pthread_mutex_t submit_barrier_lock;
-    VkCommandPool submit_barrier_pool;
-    VkCommandBuffer submit_barrier_cb;
+    VkCommandPool submit_barrier_pool[3];     /* per queue family: graphics, compute-only, copy */
+    VkCommandBuffer submit_barrier_cb[3];
     VkCommandBuffer zero_cb;       /* batch being recorded */
     VkSemaphore zero_sem;          /* timeline: value of the newest submitted batch */
     uint64_t zero_recorded, zero_submitted;
@@ -590,6 +591,7 @@ typedef struct {
     uint32_t scratch_current;
     VkDeviceSize scratch_offset;
     struct BD12SetCache *set_cache;   /* descriptor sets written so far, reused for identical contents */
+    int family;    /* BD12_FAMILY_*: the queue family its lists run on */
 } BD12CmdAllocator;
 
 /* Graphics pipelines (M4) -------------------------------------------------- */
@@ -803,6 +805,7 @@ typedef struct BD12CmdList {
     uint32_t pass_query_count;
     uint32_t batch_image_count;
     VkImageMemoryBarrier2 batch_images[32];
+    int rt_writes;   /* DispatchRays since the last barrier that covered its writes (bd12_cmd_cover_rt_writes) */
     VkMemoryBarrier2 batch_memory;            /* buffer and UAV barriers merged; srcStageMask 0 = none */
     uint32_t resolve_cache_next[2];
     /* Optional descriptor-set resolver (BD11): when set, draws and dispatches ask it for the
@@ -885,6 +888,21 @@ VkResult bd12_queue_submit(BD12Queue *queue, BD12CmdList *const *lists,
 
 /* Command recording ----------------------------------------------------- */
 BD12CmdAllocator *bd12_cmd_allocator_create(BD12Device *device);
+/* For lists of one D3D12 type; falls back to the graphics family when that kind has no family of its own. */
+enum { BD12_FAMILY_GRAPHICS, BD12_FAMILY_COMPUTE, BD12_FAMILY_COPY };
+BD12CmdAllocator *bd12_cmd_allocator_create_for(BD12Device *device, int family);
+/* vkCmdPipelineBarrier2 for a list: drops the stages a compute-only or copy queue does not have. */
+void bd12_cmd_pipeline_barrier(BD12CmdList *list, const VkDependencyInfo *dependency);
+/* Resources used by both queue families are created for concurrent use (no ownership transfers in D3D12). */
+#define BD12_SHARE(info) do { if (bd12_family_count() > 1) { (info).sharingMode = VK_SHARING_MODE_CONCURRENT; \
+        (info).queueFamilyIndexCount = bd12_family_count(); (info).pQueueFamilyIndices = bd12_families(); } } while (0)
+uint32_t bd12_family_count(void);
+const uint32_t *bd12_families(void);
+/* BEER_BD12_TIMELINE=1: GPU start and end of every queue submission; gfx_timeline writes the newest ones to a file. */
+int bd12_timeline_wrap(BD12Queue *queue, uint32_t lists, const BD12FenceOp *waits, uint32_t wait_count,
+                       const BD12FenceOp *signals, uint32_t signal_count, VkCommandBuffer *begin, VkCommandBuffer *end);
+int bd12_timeline_write(const char *path);
+extern int g_bd12_timeline_live;
 void bd12_cmd_allocator_destroy(BD12CmdAllocator *allocator);
 int bd12_cmd_allocator_reset(BD12CmdAllocator *allocator);
 
@@ -1268,6 +1286,10 @@ void bd12_cmd_global_barrier(BD12CmdList *list);
  * activated no visibility is needed (its first use initialises it). */
 void bd12_cmd_alias_barrier(BD12CmdList *list, int after_is_image);
 int bd12_debug_sync_all(void);
+extern int g_bd12_sync_all_live;
+extern int g_bd12_rt_sync_live;
+extern int g_bd12_defer_live, g_bd12_alias_live;   /* control command gfx_wait_opts; -1 = the environment decides */
+int bd12_dispatch_rec_request(const char *dir, uint64_t hash, int count);
 void bd12_trace_frame_advance(void);
 int bd12_trace_active(void);
 void bd12_trace_request(void);
@@ -1557,6 +1579,8 @@ void bd12_capture_flush(void);
  * writes dir/done. Returns 0 while an earlier request is still running. */
 int bd12_frame_capture_request(const char *dir, int mode);   /* 0 passes, 1 + compute, 2 every draw/dispatch */
 void bd12_capture_dispatch_step(BD12CmdList *list, const BD12BindState *state, uint64_t hash);
+void bd12_capture_rays_step(BD12CmdList *list, const uint32_t dims[3]);   /* after a DispatchRays */
+void bd12_capture_volume_live(BD12Image *image, int live);                /* 3D UAV images, for the above */
 void bd12_capture_draw_step(BD12CmdList *list);
 int bd12_frame_capture_state(void);       /* 0 idle, 1 waiting for the frame, 2 written */
 int bd12_capture_pending(void);

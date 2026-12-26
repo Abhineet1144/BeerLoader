@@ -69,6 +69,11 @@ static u64 __attribute__((ms_abi)) beer_GetThreadContext(u64 thread, u8 *context
     if (beer_suspended_context(thread, context, 0)) return 1;       /* a suspended running thread: its registers */
     const u32 flags = *(u32 *)(context + 0x30);
     if ((flags & 0x100010u) == 0x100010u) memset(context + 0x48, 0, 0x30);
+    if ((flags & 0x100001u) == 0x100001u) { *(u16 *)(context + 0x38) = 0x33; *(u16 *)(context + 0x42) = 0x2b; }   /* Cs, Ss */
+    if ((flags & 0x100004u) == 0x100004u) {                                                                       /* Ds Es Fs Gs */
+        static const u16 segments[4] = { 0x2b, 0x2b, 0x53, 0x2b };
+        memcpy(context + 0x3a, segments, sizeof(segments));
+    }
     return 1;
 }
 static u64 __attribute__((ms_abi)) stub_GlobalDeleteAtom(void){ return 0; }

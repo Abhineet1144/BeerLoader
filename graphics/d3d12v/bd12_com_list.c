@@ -565,7 +565,8 @@ HR com_create_allocator(ComDevice *dev, uint32_t type, const uint8_t *riid,
         return HR_E_NOINTERFACE;
     ComAllocator *a = calloc(1, sizeof(*a));
     if (!a) return HR_E_OUTOFMEMORY;
-    a->a = bd12_cmd_allocator_create(dev->bd);
+    a->a = bd12_cmd_allocator_create_for(dev->bd, type == 2 ? BD12_FAMILY_COMPUTE : type == 3 ? BD12_FAMILY_COPY :
+                                         BD12_FAMILY_GRAPHICS);
     if (!a->a) { free(a); return HR_E_FAIL; }
     a->type = type;
     pthread_mutex_init(&a->lock, NULL);
@@ -1332,6 +1333,7 @@ static void barrier_stats(uint32_t n, const uint8_t *barriers)
     pthread_mutex_unlock(&lock);
 }
 
+int g_bd12_alias_live = -1;
 static void MS cl_barrier(ComList *l, uint32_t n, const uint8_t *barriers)
 {
     LIST_CUR(l);
@@ -1377,9 +1379,10 @@ static void MS cl_barrier(ComList *l, uint32_t n, const uint8_t *barriers)
                 const char *v = getenv("BEER_BD12_ALIAS_BARRIER");
                 alias_mode = v && !strcmp(v, "narrow") ? 1 : v && !strcmp(v, "none") ? 2 : 0;
             }
+            const int alias_now = g_bd12_alias_live >= 0 ? g_bd12_alias_live : alias_mode;
             extern uint64_t g_bd12_alias_barriers[2];
-            if (alias_mode == 2) continue;
-            if (alias_mode == 0) bd12_cmd_global_barrier(c);
+            if (alias_now == 2) continue;
+            if (alias_now == 0) bd12_cmd_global_barrier(c);
             else if (!res_may_alias(before) || !res_may_alias(after)) {
                 __atomic_add_fetch(&g_bd12_alias_barriers[1], 1, __ATOMIC_RELAXED);
                 continue;

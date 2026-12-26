@@ -172,17 +172,18 @@ int bd12_heap_clamp_enabled(void)
     return on;
 }
 
-/* BEER_BD12_HEAP_CLAMP_BUFFERS=1 (opt-in): the clamp also covers runtime arrays of buffer blocks (the SSBO/UBO heap
+/* BEER_BD12_HEAP_CLAMP_BUFFERS=1 (opt-in, per game): the clamp also covers runtime arrays of buffer blocks (the SSBO/UBO heap
  * arrays) and the index into the heap's offset/size table (a lone SSBO whose only member is a runtime array of
  * uvec2, indexed with 2 * slot). RE8's ray-traced shadow pass eca0c15f9fa350f2 picks vertex/index buffers by an index
- * read from hit data; a stray index there addresses far outside the descriptor buffer (Xid 109 at 1.3x). */
+ * read from hit data; a stray index there addresses far outside the descriptor buffer (Xid 109 at 1.3x).
+ * Not a default: tried 2026-12-26, PBZ's material pipelines then took 132 s of driver time after a level load (up to
+ * 24 s each, again on the fifth launch) instead of 8.5 s, and meshes stayed missing for over a minute. */
 static int heap_clamp_buffers(void)
 {
     static int on = -1;
     if (on < 0) {
         const char *v = getenv("BEER_BD12_HEAP_CLAMP_BUFFERS");
         on = v && *v == '1';
-        if (on) fprintf(stderr, "[BD12] BEER_BD12_HEAP_CLAMP_BUFFERS=1: buffer heap indices are clamped too\n");
     }
     return on;
 }

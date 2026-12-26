@@ -167,15 +167,92 @@ void bd12_state_sync(uint32_t state, int is_source,
 
 /* Allocators and lists ------------------------------------------------------ */
 
+static uint32_t g_families[3], g_family_count;
+static void families_init(void)
+{
+    const uint32_t all[3] = { beer_vulkan_queue_family(), beer_vulkan_compute_family(), beer_vulkan_copy_family() };
+    uint32_t n = 1;
+    g_families[0] = all[0];
+    for (uint32_t i = 1; i < 3; ++i) if (all[i] != all[0]) g_families[n++] = all[i];
+    g_family_count = n;
+}
+static pthread_once_t g_families_once = PTHREAD_ONCE_INIT;
+uint32_t bd12_family_count(void) { pthread_once(&g_families_once, families_init); return g_family_count; }
+const uint32_t *bd12_families(void) { pthread_once(&g_families_once, families_init); return g_families; }
+
+/* A compute-only queue has no graphics stages, a copy queue only transfers. A mask left empty waits for (or blocks)
+ * everything instead: D3D12 allows only compute (copy) states on these lists, so this is a fallback, not the usual path. */
+static void family_sync(int family, VkPipelineStageFlags2 *stage, VkAccessFlags2 *access)
+{
+    if (!*stage) return;
+    if (family == BD12_FAMILY_COPY) {
+        const VkPipelineStageFlags2 kept = *stage & (VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT | VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT |
+            VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_HOST_BIT |
+            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+        *stage = kept ? kept : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        *access = kept ? *access & (VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_HOST_READ_BIT |
+                                    VK_ACCESS_2_HOST_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT)
+                       : VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        return;
+    }
+    const VkPipelineStageFlags2 allowed = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT | VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT |
+        VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT |
+        VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_HOST_BIT |
+        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
+        VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+    const VkAccessFlags2 graphics = VK_ACCESS_2_INDEX_READ_BIT | VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+        VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+        VK_ACCESS_2_FRAGMENT_SHADING_RATE_ATTACHMENT_READ_BIT_KHR;
+    const VkPipelineStageFlags2 kept = *stage & allowed;
+    if (kept) { *stage = kept; *access &= ~graphics; return; }
+    *stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    *access = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+}
+
+void bd12_cmd_pipeline_barrier(BD12CmdList *list, const VkDependencyInfo *dependency)
+{
+    if (!list->allocator || !list->allocator->family || dependency->memoryBarrierCount > 4 ||
+        dependency->bufferMemoryBarrierCount > 4 || dependency->imageMemoryBarrierCount > 32) {
+        list->device->vk.CmdPipelineBarrier2(list->command_buffer, dependency);
+        return;
+    }
+    VkMemoryBarrier2 memory[4];
+    VkBufferMemoryBarrier2 buffers[4];
+    VkImageMemoryBarrier2 images[32];
+    VkDependencyInfo d = *dependency;
+#define FILTER(array, source, n) \
+    for (uint32_t i = 0; i < (n); ++i) { \
+        (array)[i] = (source)[i]; \
+        family_sync(list->allocator->family, &(array)[i].srcStageMask, &(array)[i].srcAccessMask); \
+        family_sync(list->allocator->family, &(array)[i].dstStageMask, &(array)[i].dstAccessMask); \
+    }
+    FILTER(memory, d.pMemoryBarriers, d.memoryBarrierCount)
+    FILTER(buffers, d.pBufferMemoryBarriers, d.bufferMemoryBarrierCount)
+    FILTER(images, d.pImageMemoryBarriers, d.imageMemoryBarrierCount)
+#undef FILTER
+    d.pMemoryBarriers = memory;
+    d.pBufferMemoryBarriers = buffers;
+    d.pImageMemoryBarriers = images;
+    list->device->vk.CmdPipelineBarrier2(list->command_buffer, &d);
+}
+
 BD12CmdAllocator *bd12_cmd_allocator_create(BD12Device *device)
+{
+    return bd12_cmd_allocator_create_for(device, BD12_FAMILY_GRAPHICS);
+}
+BD12CmdAllocator *bd12_cmd_allocator_create_for(BD12Device *device, int family)
 {
     BD12CmdAllocator *allocator = calloc(1, sizeof(*allocator));
     if (!allocator) return NULL;
     allocator->device = device;
+    const uint32_t index = family == BD12_FAMILY_COMPUTE ? device->compute_family :
+                           family == BD12_FAMILY_COPY ? device->copy_family : device->queue_family;
+    allocator->family = index != device->queue_family ? family : BD12_FAMILY_GRAPHICS;
     VkCommandPoolCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
         .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
-        .queueFamilyIndex = device->queue_family
+        .queueFamilyIndex = index
     };
     if (device->vk.CreateCommandPool(device->device, &info, NULL,
                                      &allocator->pool) != VK_SUCCESS) {
@@ -358,7 +435,7 @@ int bd12_cmd_list_begin(BD12CmdList *list)
         };
         const VkDependencyInfo dependency = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1,
                                               .pMemoryBarriers = &barrier };
-        list->device->vk.CmdPipelineBarrier2(list->command_buffer, &dependency);
+        bd12_cmd_pipeline_barrier(list, &dependency);
     }
     memset(list->heaps, 0, sizeof(list->heaps));
     list->compute_pipeline = NULL;
@@ -370,6 +447,7 @@ int bd12_cmd_list_begin(BD12CmdList *list)
     list->barrier_batching = 0;
     list->pass_query_count = 0;
     list->batch_image_count = 0;
+    list->rt_writes = 0;
     memset(&list->batch_memory, 0, sizeof(list->batch_memory));
     memset(&list->gfx, 0, sizeof(list->gfx));
     memset(list->dispatch_flight, 0, sizeof(list->dispatch_flight));
@@ -445,7 +523,7 @@ void bd12_cmd_barrier_flush(BD12CmdList *list)
         .pImageMemoryBarriers = list->batch_images
     };
     g_bd12_cmd_counts[BD12_COUNT_BARRIER]++;
-    list->device->vk.CmdPipelineBarrier2(list->command_buffer, &dependency);
+    bd12_cmd_pipeline_barrier(list, &dependency);
     list->batch_image_count = 0;
     memset(&list->batch_memory, 0, sizeof(list->batch_memory));
 }
@@ -461,8 +539,10 @@ void bd12_cmd_barrier_batch_begin(BD12CmdList *list)
  * call costs ~1 us of GPU time whatever it holds (barrierbench); RDR2's D3D12 renderer makes ~2,450 calls per frame
  * for ~2,560 image barriers, its Vulkan renderer 316 calls for the same work. A second transition of an image already
  * in the batch still starts a new one (bd12_cmd_add_image_barrier), which keeps D3D12's in-order semantics. */
+int g_bd12_defer_live = -1;
 static int barrier_defer_enabled(void)
 {
+    if (g_bd12_defer_live >= 0) return g_bd12_defer_live;
     static int on = -1;
     if (on < 0) {
         const char *v = getenv("BEER_BD12_BARRIER_DEFER");
@@ -478,8 +558,29 @@ void bd12_cmd_barrier_batch_end(BD12CmdList *list)
     list->barrier_batching = 0;
 }
 
+/* Phantom Blade Zero's fog reads stale ray-traced shadows although the application's image barrier covers them in stages
+ * and accesses; a memory barrier right after DispatchRays cures it. Why is not known yet; these modes narrow it down
+ * (control command gfx_rt_sync): 4 adds ray tracing writes -> shader reads to the application's own barrier, 5 repeats
+ * the image barrier's own masks as a memory barrier. */
+static void bd12_cmd_cover_rt_writes(BD12CmdList *list, const VkImageMemoryBarrier2 *b)
+{
+    const int mode = g_bd12_rt_sync_live;
+    if (!list->rt_writes || (mode != 4 && mode != 5)) return;
+    if (!(b->srcStageMask & VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR) ||
+        !(b->srcAccessMask & VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)) return;
+    if (mode == 4) {
+        list->rt_writes = 0;
+        bd12_cmd_add_memory_barrier(list, VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                                    BD12_ALL_SHADER_STAGES | bd12_rt_stages(),
+                                    VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+    } else {
+        bd12_cmd_add_memory_barrier(list, b->srcStageMask, b->srcAccessMask, b->dstStageMask, b->dstAccessMask);
+    }
+}
+
 void bd12_cmd_add_image_barrier(BD12CmdList *list, const VkImageMemoryBarrier2 *barrier)
 {
+    bd12_cmd_cover_rt_writes(list, barrier);
     if (list->barrier_batching) {
         /* Transitions of one image within a dependency are unordered: a second one for the same image starts a
          * new batch, which keeps D3D12's in-order semantics. */
@@ -497,7 +598,7 @@ void bd12_cmd_add_image_barrier(BD12CmdList *list, const VkImageMemoryBarrier2 *
         .pImageMemoryBarriers = barrier
     };
     g_bd12_cmd_counts[BD12_COUNT_BARRIER]++;
-    list->device->vk.CmdPipelineBarrier2(list->command_buffer, &dependency);
+    bd12_cmd_pipeline_barrier(list, &dependency);
 }
 
 void bd12_cmd_add_memory_barrier(BD12CmdList *list, VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access,
@@ -542,7 +643,7 @@ static void buffer_barrier(BD12CmdList *list, BD12Buffer *buffer,
         .pBufferMemoryBarriers = &barrier
     };
     g_bd12_cmd_counts[BD12_COUNT_BARRIER]++;
-    list->device->vk.CmdPipelineBarrier2(list->command_buffer, &dependency);
+    bd12_cmd_pipeline_barrier(list, &dependency);
 }
 
 void bd12_cmd_transition_buffer(BD12CmdList *list, BD12Buffer *buffer,

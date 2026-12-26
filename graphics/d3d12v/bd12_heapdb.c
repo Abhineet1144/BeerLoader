@@ -206,6 +206,7 @@ static int heap_buffer_create(BD12Device *device, BD12DescriptorHeap *heap, VkDe
                  (meta ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT : 0),
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE
     };
+    BD12_SHARE(info);
     if (device->vk.CreateBuffer(device->device, &info, NULL, &heap->db_buffer) != VK_SUCCESS) return 0;
     VkMemoryRequirements req;
     device->vk.GetBufferMemoryRequirements(device->device, heap->db_buffer, &req);

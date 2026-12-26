@@ -27,6 +27,8 @@
 #define RT_ALL_STAGES (VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | \
                        VK_SHADER_STAGE_MISS_BIT_KHR | VK_SHADER_STAGE_INTERSECTION_BIT_KHR | VK_SHADER_STAGE_CALLABLE_BIT_KHR)
 
+typedef struct RtLinkEntry RtLinkEntry;
+static void link_release(BD12Device *device, RtLinkEntry **used, uint32_t count);
 struct BD12RtPipeline {
     BD12ComputePipeline base;     /* layout, set layout, bindings: shared with the compute dispatch path */
     BD12Device *device;
@@ -37,6 +39,9 @@ struct BD12RtPipeline {
     uint8_t *handles;             /* group_count * handle size */
     uint32_t handle_size;
     int uses_mirror;              /* the heap mirror (set 1) is bound even without bindless push words */
+    RtLinkEntry **links;          /* the libraries this pipeline uses, one per group (linked pipelines) */
+    int is_library;               /* base.pipeline is a library of g_link_table: kept, never dispatched */
+    int shared_layout;            /* the layouts belong to g_link (linked pipelines) */
     pthread_mutex_t lock;
 };
 
@@ -85,6 +90,7 @@ static char g_rt_cache_path[600];
  * lock while build threads kept taking read locks. */
 static pthread_rwlock_t g_rt_cache_lock = PTHREAD_RWLOCK_WRITER_NONRECURSIVE_INITIALIZER_NP;
 static uint64_t g_rt_cache_new, g_rt_cache_last_ns;
+static size_t g_rt_cache_disk_size;   /* bytes of cache data in the file (loaded or last saved) */
 static BD12Device *g_rt_cache_device;
 static uint64_t bd12_rt_now_ns(void);
 static void *rt_cache_saver(void *unused)
@@ -97,9 +103,12 @@ static void *rt_cache_saver(void *unused)
         static uint64_t last_save_ns;
         const uint64_t now = bd12_rt_now_ns();
         if (!last_save_ns) last_save_ns = now;
-        /* quiet for 3 s, or every 30 s during a long burst (a boot replay can compile for minutes) */
+        /* quiet for 3 s, or every 30 s during a long burst (a boot replay can compile for minutes); a big cache less
+         * often, 1 s per 4 MB: PBZ's first boot rewrote up to 694 MB sixteen times */
+        const uint64_t megabytes = g_rt_cache_disk_size >> 20;
+        const uint64_t burst_ns = (megabytes > 120 ? megabytes / 4 : 30) * 1000000000ull;
         if (now - __atomic_load_n(&g_rt_cache_last_ns, __ATOMIC_ACQUIRE) < 3000000000ull &&
-            now - last_save_ns < 30000000000ull)
+            now - last_save_ns < burst_ns)
             continue;
         last_save_ns = now;
         const uint64_t saving = __atomic_exchange_n(&g_rt_cache_new, 0, __ATOMIC_ACQ_REL);
@@ -110,12 +119,21 @@ static void *rt_cache_saver(void *unused)
         void *blob = NULL;
         const VkResult r1 = device->vk.GetPipelineCacheData(device->device, g_rt_cache, &size, NULL);
         VkResult r2 = VK_SUCCESS;
-        if (r1 == VK_SUCCESS && size && (blob = malloc(size)) &&
+        /* The cache only grows: the same size means every build since came out of it (a repeat launch), and copying
+         * hundreds of MB would hold up builds and memory for nothing. */
+        const int unchanged = r1 == VK_SUCCESS && size == g_rt_cache_disk_size;
+        if (r1 == VK_SUCCESS && size && !unchanged && (blob = malloc(size)) &&
             (r2 = device->vk.GetPipelineCacheData(device->device, g_rt_cache, &size, blob)) != VK_SUCCESS) {
             free(blob);
             blob = NULL;
         }
         pthread_rwlock_unlock(&g_rt_cache_lock);
+        if (unchanged) {
+            static int said;
+            if (!said++) fprintf(stderr, "[BD12 RT] pipeline cache unchanged (%zu MB, checked in %.1f ms): not saved again\n",
+                                 size >> 20, (bd12_rt_now_ns() - t_locked) / 1e6);
+            continue;
+        }
         fprintf(stderr, "[BD12 RT] pipeline cache save: lock waited %.1f ms, data %zu bytes (%d/%d), copy took %.1f ms\n",
                 (t_locked - t_lock) / 1e6, size, (int)r1, (int)r2, (bd12_rt_now_ns() - t_locked) / 1e6);
         if (!blob) continue;
@@ -125,10 +143,11 @@ static void *rt_cache_saver(void *unused)
         int ok = 0;
         if (f) { ok = fwrite(blob, 1, size, f) == size; ok = fclose(f) == 0 && ok; }
         if (!ok) fprintf(stderr, "[BD12 RT] pipeline cache: cannot write %s: %s\n", tmp, strerror(errno));
-        if (ok && rename(tmp, g_rt_cache_path) == 0)
+        if (ok && rename(tmp, g_rt_cache_path) == 0) {
+            g_rt_cache_disk_size = size;
             fprintf(stderr, "[BD12 RT] pipeline cache saved: %zu MB (%llu new pipelines)\n", size >> 20,
                     (unsigned long long)saving);
-        else unlink(tmp);
+        } else unlink(tmp);
         free(blob);
     }
     return NULL;
@@ -176,6 +195,7 @@ static void rt_cache_init_once(void)
     }
     free(blob);
     if (!g_rt_cache) return;
+    if (info.initialDataSize) g_rt_cache_disk_size = blob_size;
     fprintf(stderr, "[BD12 RT] pipeline cache %s: %zu MB loaded\n", g_rt_cache_path, blob_size >> 20);
     g_rt_cache_device = device;
     pthread_t thread;
@@ -221,10 +241,12 @@ void bd12_rt_pipeline_destroy(BD12RtPipeline *p)
         /* Not while the saver reads the pipeline cache out: on NVIDIA, destroying a pipeline that came from the cache
          * during vkGetPipelineCacheData crashed inside the driver (PBZ released precache state objects meanwhile). */
         pthread_rwlock_wrlock(&g_rt_cache_lock);
-        device->vk.DestroyPipeline(device->device, p->base.pipeline, NULL);
+        if (!p->is_library) device->vk.DestroyPipeline(device->device, p->base.pipeline, NULL);
+        if (p->links) link_release(device, p->links, p->group_count);
+        free(p->links);
         pthread_rwlock_unlock(&g_rt_cache_lock);
-        device->vk.DestroyPipelineLayout(device->device, p->base.layout, NULL);
-        if (p->base.set_layout) device->vk.DestroyDescriptorSetLayout(device->device, p->base.set_layout, NULL);
+        if (!p->shared_layout) device->vk.DestroyPipelineLayout(device->device, p->base.layout, NULL);
+        if (p->base.set_layout && !p->shared_layout) device->vk.DestroyDescriptorSetLayout(device->device, p->base.set_layout, NULL);
     }
     for (uint32_t i = 0; i < p->desc.library_count; ++i) free(p->desc.libraries[i].exports);
     free(p->desc.libraries);
@@ -342,10 +364,424 @@ static int replay_map(uint64_t key, uint8_t *handle, int add)
     return found;
 }
 
+/* Capture/replay: groups being compiled whose handle is not known yet. A pipeline that needs one of them waits for it,
+ * so it can ask for the same handle; pipelines without a group in common compile side by side. */
+static pthread_mutex_t g_replay_busy_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_replay_busy_done = PTHREAD_COND_INITIALIZER;
+static uint64_t *g_replay_busy;
+static uint32_t g_replay_busy_count, g_replay_busy_capacity;
+/* Fills known[] and handles for the keys, claims the unknown ones. All or nothing, so two waiters cannot deadlock. */
+static uint32_t replay_claim(const uint64_t *keys, uint32_t count, uint8_t *handles, uint8_t *known)
+{
+    uint32_t asked;
+    pthread_mutex_lock(&g_replay_busy_lock);
+    for (;;) {
+        int wait = 0;
+        asked = 0;
+        for (uint32_t i = 0; i < count && !wait; ++i) {
+            known[i] = replay_map(keys[i], handles + (size_t)i * 64, 0) != 0;
+            if (known[i]) { ++asked; continue; }
+            for (uint32_t k = 0; k < g_replay_busy_count && !wait; ++k) wait = g_replay_busy[k] == keys[i];
+        }
+        if (!wait) break;
+        pthread_cond_wait(&g_replay_busy_done, &g_replay_busy_lock);
+    }
+    if (g_replay_busy_count + count > g_replay_busy_capacity) {
+        const uint32_t capacity = (g_replay_busy_count + count) * 2;
+        uint64_t *grown = realloc(g_replay_busy, capacity * sizeof(*grown));
+        if (grown) { g_replay_busy = grown; g_replay_busy_capacity = capacity; }
+    }
+    for (uint32_t i = 0; i < count; ++i)
+        if (!known[i] && g_replay_busy_count < g_replay_busy_capacity) g_replay_busy[g_replay_busy_count++] = keys[i];
+    pthread_mutex_unlock(&g_replay_busy_lock);
+    return asked;
+}
+static void replay_release(const uint64_t *keys, uint32_t count, const uint8_t *known)
+{
+    pthread_mutex_lock(&g_replay_busy_lock);
+    for (uint32_t i = 0; i < count; ++i)
+        for (uint32_t k = 0; !known[i] && k < g_replay_busy_count; ++k)
+            if (g_replay_busy[k] == keys[i]) { g_replay_busy[k] = g_replay_busy[--g_replay_busy_count]; break; }
+    pthread_cond_broadcast(&g_replay_busy_done);
+    pthread_mutex_unlock(&g_replay_busy_lock);
+}
+
+/* vkCreateRayTracingPipelinesKHR. BEER_BD12_RT_DEFERRED=1 (opt-in): pipelines with many shaders go through a deferred
+ * host operation that several threads join, because the driver compiles a pipeline on the calling thread alone
+ * otherwise (PBZ's 240-material pipelines: a minute, and the game gives up on its render thread after two). */
+typedef struct RtJoin { BD12Device *device; VkDeferredOperationKHR op; } RtJoin;
+static void *rt_join(void *argument)
+{
+    const RtJoin *j = argument;
+    VkResult r;
+    while ((r = j->device->vk_rt.DeferredOperationJoinKHR(j->device->device, j->op)) == VK_THREAD_IDLE_KHR) usleep(1000);
+    return NULL;     /* VK_SUCCESS: complete; VK_THREAD_DONE_KHR: nothing left for this thread */
+}
+static VkResult rt_create(BD12Device *device, const VkRayTracingPipelineCreateInfoKHR *info, VkPipeline *pipeline)
+{
+    static int enabled = -1;
+    if (enabled < 0) { const char *e = getenv("BEER_BD12_RT_DEFERRED"); enabled = e && *e == '1'; }
+    VkDeferredOperationKHR op = VK_NULL_HANDLE;
+    if (!enabled || info->stageCount < 16 || !device->vk_rt.DeferredOperationJoinKHR || !device->vk_rt.CreateDeferredOperationKHR ||
+        !device->vk_rt.GetDeferredOperationMaxConcurrencyKHR || !device->vk_rt.GetDeferredOperationResultKHR ||
+        !device->vk_rt.DestroyDeferredOperationKHR ||
+        device->vk_rt.CreateDeferredOperationKHR(device->device, NULL, &op) != VK_SUCCESS)
+        return device->vk_rt.CreateRayTracingPipelinesKHR(device->device, VK_NULL_HANDLE, g_rt_cache, 1, info, NULL, pipeline);
+    VkResult r = device->vk_rt.CreateRayTracingPipelinesKHR(device->device, op, g_rt_cache, 1, info, NULL, pipeline);
+    if (r == VK_OPERATION_DEFERRED_KHR) {
+        enum { JOINERS = 12 };
+        const uint32_t concurrency = device->vk_rt.GetDeferredOperationMaxConcurrencyKHR(device->device, op);
+        const long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+        uint32_t want = concurrency < JOINERS ? concurrency : JOINERS, started = 0;
+        if (cpus > 4 && want > (uint32_t)cpus - 4) want = (uint32_t)cpus - 4;
+        pthread_t threads[JOINERS];
+        RtJoin join = { device, op };
+        while (started + 1 < want && pthread_create(&threads[started], NULL, rt_join, &join) == 0) ++started;
+        rt_join(&join);
+        for (uint32_t i = 0; i < started; ++i) pthread_join(threads[i], NULL);
+        while ((r = device->vk_rt.GetDeferredOperationResultKHR(device->device, op)) == VK_NOT_READY) usleep(1000);
+        static unsigned logged;
+        if (logged++ < 12) fprintf(stderr, "[BD12 RT] %u shaders compiled by %u threads (driver allows %u)\n", info->stageCount,
+                                   started + 1, concurrency);
+    } else if (r == VK_OPERATION_NOT_DEFERRED_KHR) r = VK_SUCCESS;
+    device->vk_rt.DestroyDeferredOperationKHR(device->device, op, NULL);
+    return r;
+}
+
+/* Translations of the libraries of linked pipelines, kept for the process: a grown pipeline brings one new library and
+ * hundreds of old ones, whose translation took a second. Possible because binding numbers and push words are
+ * process-wide there: a library's code does not depend on the pipeline it is translated for. Keyed by the interned
+ * code, the entry points and their local root signatures. */
+typedef struct RtTranslation {
+    uint64_t key;
+    BeerD3D12RtShader *shaders;
+    uint32_t count, descriptor_count;
+    BeerD3D12ShaderDescriptor *descriptors;
+    struct RtTranslation *next;
+} RtTranslation;
+static RtTranslation *g_translations[1024];
+static pthread_mutex_t g_translation_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_translation_bytes;
+static uint64_t translation_key(const BD12RtLibrary *lib, BeerD3D12LocalSigLookup lookup, void *user)
+{
+    const uint64_t id[2] = { (uint64_t)(uintptr_t)lib->code, lib->size };
+    uint64_t h = replay_hash(id, sizeof(id), 1469598103934665603ull);
+    for (uint32_t e = 0; e < lib->export_count; ++e) {
+        const char *from = lib->exports[e].rename_from[0] ? lib->exports[e].rename_from : lib->exports[e].name;
+        uint32_t n = 0;
+        const BeerD3D12LocalParam *params = lookup(user, from, &n);
+        h = replay_hash(from, strlen(from) + 1, h);
+        h = replay_hash(&n, sizeof(n), h);
+        if (params && n) h = replay_hash(params, n * sizeof(*params), h);
+    }
+    return h;
+}
+static int merge_descriptors(BeerD3D12TranslatedShader *shared, const BeerD3D12ShaderDescriptor *add, uint32_t count)
+{
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t k = 0;
+        for (; k < shared->descriptor_count; ++k) {
+            const BeerD3D12ShaderDescriptor *o = &shared->descriptors[k];
+            if (o->bindless == add[i].bindless && (o->bindless ? o->push_word == add[i].push_word : o->binding == add[i].binding)) break;
+        }
+        if (k < shared->descriptor_count) continue;
+        if (shared->descriptor_count == BEER_D3D12_MAX_SHADER_DESCRIPTORS) return 0;
+        shared->descriptors[shared->descriptor_count++] = add[i];
+    }
+    return 1;
+}
+/* beer_d3d12_dxil_translate_library through the cache. The SPIR-V given out is the caller's to free. */
+static int translate_cached(const BD12RtLibrary *lib, BeerD3D12TranslatedShader *shared, BeerD3D12RtShader *out, uint32_t capacity,
+                            uint32_t *count, BeerD3D12LocalSigLookup lookup, void *user)
+{
+    const uint64_t key = translation_key(lib, lookup, user);
+    pthread_mutex_lock(&g_translation_lock);
+    const RtTranslation *t = g_translations[key % 1024];
+    while (t && t->key != key) t = t->next;
+    pthread_mutex_unlock(&g_translation_lock);         /* entries are never changed or freed */
+    if (!t) {
+        BeerD3D12TranslatedShader *own = calloc(1, sizeof(*own));
+        RtTranslation *made = calloc(1, sizeof(*made));
+        uint32_t n = 0;
+        if (!own || !made || !beer_d3d12_dxil_translate_library(lib->code, lib->size, own, out, capacity, &n, lookup, user)) {
+            free(own); free(made);
+            return 0;
+        }
+        made->key = key;
+        made->count = n;
+        made->descriptor_count = own->descriptor_count;
+        made->shaders = malloc((n ? n : 1) * sizeof(*made->shaders));
+        made->descriptors = malloc((own->descriptor_count ? own->descriptor_count : 1) * sizeof(*made->descriptors));
+        if (!made->shaders || !made->descriptors) {
+            for (uint32_t i = 0; i < n; ++i) free(out[i].spirv);
+            free(made->shaders); free(made->descriptors); free(made); free(own);
+            return 0;
+        }
+        memcpy(made->shaders, out, n * sizeof(*out));
+        memcpy(made->descriptors, own->descriptors, own->descriptor_count * sizeof(*made->descriptors));
+        free(own);
+        pthread_mutex_lock(&g_translation_lock);        /* the same key twice: both stay, the newer one is found */
+        for (uint32_t i = 0; i < n; ++i) g_translation_bytes += out[i].spirv_size;
+        made->next = g_translations[key % 1024];
+        g_translations[key % 1024] = made;
+        pthread_mutex_unlock(&g_translation_lock);
+        t = made;
+    }
+    for (uint32_t i = 0; i < t->count && i < capacity; ++i) {
+        out[i] = t->shaders[i];
+        out[i].spirv = malloc(t->shaders[i].spirv_size);
+        if (!out[i].spirv) { while (i) free(out[--i].spirv); return 0; }
+        memcpy(out[i].spirv, t->shaders[i].spirv, t->shaders[i].spirv_size);
+    }
+    *count = t->count;
+    if (merge_descriptors(shared, t->descriptors, t->descriptor_count)) return 1;
+    for (uint32_t i = 0; i < t->count; ++i) free(out[i].spirv);
+    return 0;
+}
+
+/* Linked pipelines (opt-in, BEER_BD12_RT_LIBRARIES=1). D3D12 gives a shader one identifier in every state object, and
+ * UE relies on it: each material is first a state object of its own, whose identifier goes into the shader table, and
+ * then part of a large pipeline that grows by one material when a new one comes into view. Vulkan handles belong to a
+ * pipeline, NVIDIA gives those of destroyed pipelines out again, and a whole creation took 27 s for 385 materials.
+ * Here every shader group is a pipeline library, compiled once and kept for the process. With
+ * VK_EXT_pipeline_library_group_handles its handle is valid in every pipeline that links it.
+ * Libraries and the pipelines that link them need the same layout, so there is one, with a block of bindings for each
+ * kind of descriptor (d3d12_dxil_translator.c assign() numbers them); a shader uses only a few of them. */
+int g_bd12_rt_libraries;
+#define RT_LINK_CACHE_GROUPS 16u   /* pipelines from this size on keep their translations */
+#define RT_LINK_PUSH_BYTES 64u     /* the DXR translator's 16 push words */
+static pthread_mutex_t g_link_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct { VkDescriptorSetLayout set; VkPipelineLayout layout; int failed; } g_link;
+/* A library lives while a pipeline uses it, and the RT_LINK_IDLE most recently released ones stay (~2.5 MB each on NVIDIA;
+ * games build thousands of one-material state objects at the menu and release them). */
+#define RT_LINK_IDLE 400u
+#define RT_LINK_BUCKETS 4096u
+struct RtLinkEntry { uint64_t key, released; VkPipeline library; uint32_t users; struct RtLinkEntry *next; };
+static RtLinkEntry *g_link_table[RT_LINK_BUCKETS];
+static uint32_t g_link_idle, g_link_live;
+static uint64_t g_link_clock;
+
+static const VkDescriptorType g_link_types[BEER_RT_BLOCKS] = {
+    [BEER_RT_CBV] = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, [BEER_RT_SRV_IMAGE] = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+    [BEER_RT_SRV_TEXEL] = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, [BEER_RT_SRV_SSBO] = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+    [BEER_RT_ACCEL] = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, [BEER_RT_UAV_IMAGE] = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+    [BEER_RT_UAV_TEXEL] = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, [BEER_RT_UAV_SSBO] = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+    [BEER_RT_SAMPLER] = VK_DESCRIPTOR_TYPE_SAMPLER };
+/* Is the set-0 variable at this binding an array in the module? DXIL libraries give global constant buffers an unbounded
+ * range (256 descriptors in assign()) although the code uses a single buffer. */
+static int spirv_binding_is_array(const uint32_t *w, size_t n, uint32_t binding)
+{
+    for (size_t k = 5; k < n && (w[k] >> 16); k += w[k] >> 16) {
+        if ((w[k] & 0xffff) != 71 || (w[k] >> 16) < 4 || w[k + 2] != 33 || w[k + 3] != binding) continue;
+        const uint32_t id = w[k + 1];
+        uint32_t set = 0, pointer = 0, pointee = 0;
+        for (size_t j = 5; j < n && (w[j] >> 16); j += w[j] >> 16) {
+            const uint32_t op = w[j] & 0xffff;
+            if (op == 71 && (w[j] >> 16) >= 4 && w[j + 1] == id && w[j + 2] == 34) set = w[j + 3];
+            else if (op == 59 && w[j + 2] == id) { pointer = w[j + 1]; break; }           /* OpVariable */
+        }
+        if (set || !pointer) continue;
+        for (size_t j = 5; j < n && (w[j] >> 16) && !pointee; j += w[j] >> 16)
+            if ((w[j] & 0xffff) == 32 && w[j + 1] == pointer) pointee = w[j + 3];         /* OpTypePointer */
+        for (size_t j = 5; j < n && (w[j] >> 16); j += w[j] >> 16)
+            if (((w[j] & 0xffff) == 28 || (w[j] & 0xffff) == 29) && w[j + 1] == pointee) return 1;   /* Op(Runtime)Array */
+    }
+    return 0;
+}
+/* The common layout, when these bindings fit it. */
+static int link_layout(BD12Device *device, const VkDescriptorSetLayoutBinding *need, uint32_t count,
+                       VkDescriptorSetLayout *set, VkPipelineLayout *layout)
+{
+    for (uint32_t i = 0; i < count; ++i) {
+        if (need[i].binding < BEER_RT_BLOCKS * BEER_RT_BLOCK && need[i].descriptorCount == 1 &&
+            need[i].descriptorType == g_link_types[need[i].binding / BEER_RT_BLOCK]) continue;
+        static unsigned logged;
+        if (logged++ < 8) fprintf(stderr, "[BD12 RT] binding %u (type %d, %u descriptors) does not fit the common layout: pipeline "
+                                  "not linked\n", need[i].binding, (int)need[i].descriptorType, need[i].descriptorCount);
+        return 0;
+    }
+    pthread_mutex_lock(&g_link_lock);
+    if (!g_link.layout && !g_link.failed) {
+        VkDescriptorSetLayoutBinding all[BEER_RT_BLOCKS * BEER_RT_BLOCK];
+        for (uint32_t i = 0; i < BEER_RT_BLOCKS * BEER_RT_BLOCK; ++i)
+            all[i] = (VkDescriptorSetLayoutBinding){ .binding = i, .descriptorType = g_link_types[i / BEER_RT_BLOCK],
+                                                     .descriptorCount = 1, .stageFlags = RT_ALL_STAGES };
+        const VkDescriptorSetLayoutCreateInfo si = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                                     .bindingCount = BEER_RT_BLOCKS * BEER_RT_BLOCK, .pBindings = all };
+        VkDescriptorSetLayout sets[2] = { VK_NULL_HANDLE, bd12_mirror_layout(device) };
+        const VkPushConstantRange range = { .stageFlags = RT_ALL_STAGES, .size = RT_LINK_PUSH_BYTES };
+        const VkPipelineLayoutCreateInfo li = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 2,
+            .pSetLayouts = sets, .pushConstantRangeCount = 1, .pPushConstantRanges = &range };
+        if (!sets[1] || device->vk.CreateDescriptorSetLayout(device->device, &si, NULL, &sets[0]) != VK_SUCCESS) g_link.failed = 1;
+        else if (device->vk.CreatePipelineLayout(device->device, &li, NULL, &g_link.layout) != VK_SUCCESS) {
+            device->vk.DestroyDescriptorSetLayout(device->device, sets[0], NULL);
+            g_link.layout = VK_NULL_HANDLE;
+            g_link.failed = 1;
+        } else g_link.set = sets[0];
+        fprintf(stderr, "[BD12 RT] linked pipelines: common layout %s\n", g_link.failed ? "FAILED" : "made");
+    }
+    *set = g_link.set;
+    *layout = g_link.layout;
+    pthread_mutex_unlock(&g_link_lock);
+    return g_link.layout != VK_NULL_HANDLE;
+}
+static RtLinkEntry *link_take(uint64_t key)       /* g_link_lock held; the caller becomes a user */
+{
+    RtLinkEntry *e = g_link_table[key % RT_LINK_BUCKETS];
+    while (e && e->key != key) e = e->next;
+    if (e && !e->users++) --g_link_idle;
+    return e;
+}
+/* Gives up `count` uses and destroys the libraries released longest ago beyond RT_LINK_IDLE. The caller holds
+ * g_rt_cache_lock (no pipeline is destroyed while the saver reads the pipeline cache). */
+static void link_release(BD12Device *device, RtLinkEntry **used, uint32_t count)
+{
+    pthread_mutex_lock(&g_link_lock);
+    for (uint32_t i = 0; i < count; ++i)
+        if (used[i] && !--used[i]->users) { used[i]->released = ++g_link_clock; ++g_link_idle; }
+    while (g_link_idle > RT_LINK_IDLE) {
+        RtLinkEntry **oldest = NULL;
+        for (uint32_t b = 0; b < RT_LINK_BUCKETS; ++b)
+            for (RtLinkEntry **at = &g_link_table[b]; *at; at = &(*at)->next)
+                if (!(*at)->users && (!oldest || (*at)->released < (*oldest)->released)) oldest = at;
+        if (!oldest) break;
+        RtLinkEntry *gone = *oldest;
+        *oldest = gone->next;
+        device->vk.DestroyPipeline(device->device, gone->library, NULL);
+        free(gone);
+        --g_link_idle;
+        --g_link_live;
+    }
+    pthread_mutex_unlock(&g_link_lock);
+}
+typedef struct RtLinkJob {
+    BD12Device *device;
+    const VkRayTracingPipelineCreateInfoKHR *info;       /* the whole pipeline: its stages and groups */
+    const VkRayTracingPipelineInterfaceCreateInfoKHR *interface;
+    const uint64_t *keys, *group_keys;                   /* with and without the layout and sizes */
+    RtLinkEntry **used;                                  /* one per group */
+    uint32_t next, built;
+    int failed;
+} RtLinkJob;
+static void *link_worker(void *argument)
+{
+    RtLinkJob *j = argument;
+    for (;;) {
+        const uint32_t g = __atomic_fetch_add(&j->next, 1, __ATOMIC_RELAXED);
+        if (g >= j->info->groupCount || __atomic_load_n(&j->failed, __ATOMIC_RELAXED)) return NULL;
+        if (j->used[g]) continue;
+        VkRayTracingShaderGroupCreateInfoKHR group = j->info->pGroups[g];
+        VkPipelineShaderStageCreateInfo stages[4];
+        uint32_t count = 0;
+        uint32_t *members[4] = { &group.generalShader, &group.closestHitShader, &group.anyHitShader, &group.intersectionShader };
+        for (int m = 0; m < 4; ++m)
+            if (*members[m] != VK_SHADER_UNUSED_KHR) { stages[count] = j->info->pStages[*members[m]]; *members[m] = count++; }
+        VkRayTracingPipelineCreateInfoKHR info = *j->info;
+        info.flags |= VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
+        info.pStages = stages; info.stageCount = count;
+        info.pGroups = &group; info.groupCount = 1;
+        info.pLibraryInterface = j->interface;
+        VkPipeline library = VK_NULL_HANDLE;
+        /* BEER_BD12_RT_LIB_LOG=1 (diagnostic): every library with its code hash and whether the cache had it */
+        static int lib_log = -1;
+        if (lib_log < 0) { const char *v = getenv("BEER_BD12_RT_LIB_LOG"); lib_log = v && *v == '1'; }
+        VkPipelineCreationFeedback feedback = { 0 }, stage_feedback[4] = { { 0 } };
+        const VkPipelineCreationFeedbackCreateInfo feedback_info = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO, .pNext = info.pNext,
+            .pPipelineCreationFeedback = &feedback, .pipelineStageCreationFeedbackCount = count,
+            .pPipelineStageCreationFeedbacks = stage_feedback };
+        if (lib_log) info.pNext = &feedback_info;
+        const uint64_t t_library = bd12_rt_now_ns();
+        if (!count || j->device->vk_rt.CreateRayTracingPipelinesKHR(j->device->device, VK_NULL_HANDLE, g_rt_cache, 1, &info,
+                                                                   NULL, &library) != VK_SUCCESS) {
+            __atomic_store_n(&j->failed, 1, __ATOMIC_RELAXED);
+            return NULL;
+        }
+        if (lib_log)
+            fprintf(stderr, "[RT LIB] key %016llx code %016llx payload %u attr %u depth %u stages %u: %.1f ms, flags %x, stage flags %x\n",
+                    (unsigned long long)j->keys[g], (unsigned long long)j->group_keys[g], j->interface->maxPipelineRayPayloadSize,
+                    j->interface->maxPipelineRayHitAttributeSize, info.maxPipelineRayRecursionDepth, count,
+                    (bd12_rt_now_ns() - t_library) / 1e6, feedback.flags, stage_feedback[0].flags);
+        pthread_mutex_lock(&g_link_lock);
+        RtLinkEntry *e = link_take(j->keys[g]);          /* the same group twice, or built by another pipeline meanwhile */
+        const int duplicate = e != NULL;
+        if (!e && (e = calloc(1, sizeof(*e)))) {
+            *e = (RtLinkEntry){ .key = j->keys[g], .library = library, .users = 1, .next = g_link_table[j->keys[g] % RT_LINK_BUCKETS] };
+            g_link_table[j->keys[g] % RT_LINK_BUCKETS] = e;
+            ++g_link_live;
+        }
+        pthread_mutex_unlock(&g_link_lock);
+        if (duplicate || !e) j->device->vk.DestroyPipeline(j->device->device, library, NULL);
+        if (!e) { __atomic_store_n(&j->failed, 1, __ATOMIC_RELAXED); return NULL; }
+        j->used[g] = e;
+        __atomic_add_fetch(&j->built, 1, __ATOMIC_RELAXED);
+    }
+}
+/* The pipeline from its groups' libraries, in group order. A single group that is not a ray generation shader stays the
+ * library itself (*is_library): it is never dispatched. Anything but VK_SUCCESS: the caller creates it whole. */
+static VkResult link_create(BD12Device *device, const VkRayTracingPipelineCreateInfoKHR *info, const uint64_t *group_keys,
+                            uint32_t payload, uint32_t attributes, VkPipeline *pipeline, int *is_library, RtLinkEntry ***links)
+{
+    const uint32_t n = info->groupCount;
+    uint64_t *keys = calloc(n, sizeof(*keys));
+    VkPipeline *libraries = calloc(n, sizeof(*libraries));
+    RtLinkEntry **used = calloc(n, sizeof(*used));
+    VkResult r = VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (keys && libraries && used) {
+        const VkRayTracingPipelineInterfaceCreateInfoKHR interface = {
+            .sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_INTERFACE_CREATE_INFO_KHR,
+            .maxPipelineRayPayloadSize = payload, .maxPipelineRayHitAttributeSize = attributes };
+        const uint64_t shape[4] = { (uint64_t)(uintptr_t)info->layout, payload, attributes, info->maxPipelineRayRecursionDepth };
+        uint32_t missing = 0;
+        pthread_mutex_lock(&g_link_lock);
+        for (uint32_t g = 0; g < n; ++g) {
+            keys[g] = replay_hash(shape, sizeof(shape), group_keys[g]);
+            if (!(used[g] = link_take(keys[g]))) ++missing;
+        }
+        pthread_mutex_unlock(&g_link_lock);
+        const uint64_t t0 = bd12_rt_now_ns();
+        RtLinkJob job = { .device = device, .info = info, .interface = &interface, .keys = keys, .group_keys = group_keys, .used = used };
+        enum { WORKERS = 12 };
+        pthread_t threads[WORKERS];
+        uint32_t want = missing < WORKERS ? missing : WORKERS, started = 0;
+        const long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+        if (cpus > 4 && want > (uint32_t)cpus - 4) want = (uint32_t)cpus - 4;
+        while (started + 1 < want && pthread_create(&threads[started], NULL, link_worker, &job) == 0) ++started;
+        if (missing) link_worker(&job);
+        for (uint32_t i = 0; i < started; ++i) pthread_join(threads[i], NULL);
+        const uint64_t t1 = bd12_rt_now_ns();
+        r = VK_ERROR_INITIALIZATION_FAILED;
+        for (uint32_t g = 0; g < n; ++g) libraries[g] = used[g] ? used[g]->library : VK_NULL_HANDLE;
+        const uint32_t general = info->pGroups[0].generalShader;
+        if (!job.failed && n == 1 && (general == VK_SHADER_UNUSED_KHR || info->pStages[general].stage != VK_SHADER_STAGE_RAYGEN_BIT_KHR)) {
+            *pipeline = libraries[0];
+            *is_library = 1;
+            r = VK_SUCCESS;
+        } else if (!job.failed) {
+            const VkPipelineLibraryCreateInfoKHR list = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR,
+                                                          .libraryCount = n, .pLibraries = libraries };
+            VkRayTracingPipelineCreateInfoKHR whole = *info;
+            whole.stageCount = 0; whole.pStages = NULL;
+            whole.groupCount = 0; whole.pGroups = NULL;
+            whole.pLibraryInfo = &list;
+            whole.pLibraryInterface = &interface;
+            r = device->vk_rt.CreateRayTracingPipelinesKHR(device->device, VK_NULL_HANDLE, g_rt_cache, 1, &whole, NULL, pipeline);
+        }
+        if (n > 1 || r != VK_SUCCESS) fprintf(stderr, "[BD12 RT] linked %u groups: %u compiled in %.0f ms, link %.0f ms, %llu MB of SPIR-V kept, %u libraries (%u unused)%s\n", n, missing,
+                (t1 - t0) / 1e6, (bd12_rt_now_ns() - t1) / 1e6, (unsigned long long)(g_translation_bytes >> 20), g_link_live, g_link_idle, r == VK_SUCCESS ? "" : " -- FAILED, creating it whole");
+    }
+    free(keys);
+    free(libraries);
+    if (r != VK_SUCCESS && used) { link_release(device, used, n); free(used); used = NULL; }
+    *links = used;
+    return r;
+}
+
 static int build(BD12RtPipeline *p)
 {
     uint8_t *replay_handles = NULL;      /* group_count * 64: what is asked for, then what the pipeline got */
     uint64_t *replay_keys = NULL, *replay_shader_hash = NULL;
+    uint8_t *replay_known = NULL;        /* set while this pipeline's new groups are claimed (replay_claim) */
     BD12Device *device = p->device;
     BD12RtDesc *d = &p->desc;
     BeerD3D12TranslatedShader *shared = calloc(1, sizeof(*shared));
@@ -366,7 +802,8 @@ static int build(BD12RtPipeline *p)
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;
     uint32_t group_count = 0, set_count = 0, bindless_count = 0, bindless_words = 0, copy_count = 0;
-    int ok = 0, uses_mirror = 0;
+    int ok = 0, uses_mirror = 0, shared_layouts = 0, is_library = 0;
+    RtLinkEntry **links = NULL;
     if (!shared || !translated) { free(shared); free(translated); return 0; }
 
     /* 1. translate every library, keeping the exported entry points */
@@ -375,8 +812,11 @@ static int build(BD12RtPipeline *p)
         const BD12RtLibrary *lib = &d->libraries[l];
         LocalLookup lookup = { d, lib };
         const uint64_t t_translate = bd12_rt_now_ns();
-        const int translated_ok = beer_d3d12_dxil_translate_library(lib->code, lib->size, shared, translated,
-                                                                    LIBRARY_ENTRIES, &count, local_lookup, &lookup);
+        const int translated_ok = g_bd12_rt_libraries && lib->export_count &&
+                                  d->hit_group_count >= RT_LINK_CACHE_GROUPS ?
+            translate_cached(lib, shared, translated, LIBRARY_ENTRIES, &count, local_lookup, &lookup) :
+            beer_d3d12_dxil_translate_library(lib->code, lib->size, shared, translated, LIBRARY_ENTRIES, &count,
+                                              local_lookup, &lookup);
         __atomic_add_fetch(&g_rt_translate_ns, bd12_rt_now_ns() - t_translate, __ATOMIC_RELAXED);
         if (translated_ok && getenv("BEER_DXR_DUMP")) {   /* BEER_DXR_DUMP=<dir>: the library and its SPIR-V by name */
             char path[640];
@@ -498,7 +938,7 @@ static int build(BD12RtPipeline *p)
         /* Stable identifiers: the translator's register-derived numbers are kept as they are (dense numbers depend on
          * the pipeline's other libraries, and the same shader must be the same SPIR-V everywhere). */
         static int stable = -1;
-        if (stable < 0) { const char *w = getenv("BEER_BD12_RT_STABLE_CODE"); stable = (w && *w == '1') || g_bd12_rt_replay_size; }
+        if (stable < 0) { const char *w = getenv("BEER_BD12_RT_STABLE_CODE"); stable = (w && *w == '1') || g_bd12_rt_replay_size || g_bd12_rt_libraries; }
         if (stable)
             for (uint32_t i = 0; i < copy_count; ++i) { copy[i].source_binding = copy[i].binding; copy[i].stage = 0; }
         for (uint32_t s = 0; s < shader_count && !stable; ++s) {
@@ -508,9 +948,17 @@ static int build(BD12RtPipeline *p)
             if (!dense) goto done;
             free(shaders[s].spirv);
             shaders[s].spirv = (uint8_t *)dense;
-            if (s == 0) memcpy(copy, scratch, copy_count * sizeof(*copy));
+            /* `copy` keeps the translator's numbers until every module is done: it is what the next one is matched
+             * against. Overwritten after the first, all others kept numbers that are not in the layout. */
+            if (s + 1 == shader_count) memcpy(copy, scratch, copy_count * sizeof(*copy));
         }
         if (!shader_count) goto done;
+    }
+    for (uint32_t i = 0; g_bd12_rt_libraries && i < copy_count; ++i) {
+        int array = copy[i].count <= 1;
+        for (uint32_t k = 0; k < shader_count && !array; ++k)
+            array = spirv_binding_is_array((const uint32_t *)shaders[k].spirv, shaders[k].spirv_size / 4, copy[i].binding);
+        if (!array) copy[i].count = 1;
     }
     for (uint32_t i = 0; i < copy_count; ++i) {
         if (!bd12_binding_descriptor_type(&copy[i], &types[i])) goto done;
@@ -519,7 +967,11 @@ static int build(BD12RtPipeline *p)
             .stageFlags = RT_ALL_STAGES
         };
     }
-    {
+    const int linked = g_bd12_rt_libraries && bindless_words * 4 <= RT_LINK_PUSH_BYTES &&
+                       link_layout(device, layout_bindings, copy_count, &set_layout, &layout);
+    shared_layouts = linked;
+    if (!linked) { set_layout = VK_NULL_HANDLE; layout = VK_NULL_HANDLE; }
+    if (!linked) {
         VkDescriptorBindingFlags *binding_flags = calloc(copy_count ? copy_count : 1, sizeof(*binding_flags));
         VkDescriptorSetLayoutBindingFlagsCreateInfo flags_info;
         VkDescriptorSetLayoutCreateInfo info = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
@@ -530,7 +982,7 @@ static int build(BD12RtPipeline *p)
         free(binding_flags);
         if (layout_result != VK_SUCCESS) goto done;
     }
-    {
+    if (!linked) {
         VkDescriptorSetLayout set_layouts[2] = { set_layout, VK_NULL_HANDLE };
         set_count = 1;
         if (bindless_words || uses_mirror) {
@@ -557,6 +1009,22 @@ static int build(BD12RtPipeline *p)
                                       &shaders[i].module) != VK_SUCCESS) {
             fprintf(stderr, "[BD12 RT] shader module for %s rejected\n", shaders[i].name);
             goto done;
+        }
+        {   /* every set-0 binding a module declares must be in the pipeline's layout */
+            const uint32_t *w = (const uint32_t *)shaders[i].spirv;
+            const size_t n = shaders[i].spirv_size / 4;
+            uint32_t lost = 0, last = 0;
+            for (size_t k = 5; k < n && (w[k] >> 16); k += w[k] >> 16) {
+                if ((w[k] & 0xffff) != 71 || (w[k] >> 16) < 4 || w[k + 2] != 33) continue;
+                int heap = 0, known = 0;
+                for (size_t j = 5; j < n && (w[j] >> 16); j += w[j] >> 16)
+                    if ((w[j] & 0xffff) == 71 && (w[j] >> 16) >= 4 && w[j + 1] == w[k + 1] && w[j + 2] == 34) heap = w[j + 3] != 0;
+                for (uint32_t c = 0; c < copy_count && !known; ++c) known = copy[c].binding == w[k + 3];
+                if (!heap && !known) { ++lost; last = w[k + 3]; }
+            }
+            static unsigned logged;
+            if (lost && logged++ < 12)
+                fprintf(stderr, "[BD12 RT] %s: %u bindings are not in the layout (e.g. %u)\n", shaders[i].name, lost, last);
         }
         stages[i] = (VkPipelineShaderStageCreateInfo){ .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                                                        .stage = vk_stage(shaders[i].stage), .module = shaders[i].module, .pName = "main" };
@@ -629,29 +1097,49 @@ static int build(BD12RtPipeline *p)
                             replay_map(by_name, entry, 1);
                         }
                     }
-                    if (replay_map(key, replay_handles + (size_t)g * 64, 0)) {
-                        groups[g].pShaderGroupCaptureReplayHandle = replay_handles + (size_t)g * 64;
-                        ++replay_asked;
-                    }
                 }
+                replay_known = calloc(group_count, 1);
+                if (!replay_known) goto done;
+                replay_asked = replay_claim(replay_keys, group_count, replay_handles, replay_known);
+                for (uint32_t g = 0; g < group_count; ++g)
+                    if (replay_known[g]) groups[g].pShaderGroupCaptureReplayHandle = replay_handles + (size_t)g * 64;
             }
         }
         if (big) fprintf(stderr, "[BD12 RT] pipeline %p: modules made, creating %u groups (%u ask for their identifier)\n",
                          (void *)p, group_count, replay_asked);
         const uint64_t t_create = bd12_rt_now_ns();
         rt_cache_init(device);
-        /* Stable code: one creation at a time. With the same SPIR-V in the small and the large pipelines, a large
-         * pipeline created while others compiled the same shaders never returned from the driver (PBZ, 2026-12-26). */
+        /* BEER_BD12_RT_CREATE_SERIAL=1 (diagnostic): one creation at a time */
         static pthread_mutex_t serial = PTHREAD_MUTEX_INITIALIZER;
         static int serialise = -1;
         if (serialise < 0) {
-            const char *w = getenv("BEER_BD12_RT_STABLE_CODE"), *o = getenv("BEER_BD12_RT_CREATE_SERIAL");
-            serialise = o ? *o == '1' : ((w && *w == '1') || g_bd12_rt_replay_size);
+            const char *o = getenv("BEER_BD12_RT_CREATE_SERIAL");
+            serialise = o && *o == '1';
         }
         if (serialise) pthread_mutex_lock(&serial);
         pthread_rwlock_rdlock(&g_rt_cache_lock);
-        VkResult r = device->vk_rt.CreateRayTracingPipelinesKHR(device->device, VK_NULL_HANDLE, g_rt_cache, 1, &info,
-                                                                NULL, &pipeline);
+        VkResult r = VK_INCOMPLETE;
+        if (linked && group_count) {
+            uint64_t *keys = calloc(group_count, sizeof(*keys)), *code = calloc(shader_count, sizeof(*code));
+            for (uint32_t i = 0; keys && code && i < shader_count; ++i)
+                code[i] = replay_hash(shaders[i].spirv, shaders[i].spirv_size, 1469598103934665603ull);
+            for (uint32_t g = 0; keys && code && g < group_count; ++g) {      /* the export's name and its code */
+                const uint32_t m[4] = { groups[g].generalShader, groups[g].closestHitShader, groups[g].anyHitShader,
+                                        groups[g].intersectionShader };
+                keys[g] = replay_hash(p->group_names[g], strlen(p->group_names[g]), 1469598103934665603ull + groups[g].type);
+                for (int k = 0; k < 4; ++k) {
+                    const uint64_t h = m[k] < shader_count ? code[m[k]] : 0x9e3779b97f4a7c15ull;
+                    keys[g] = replay_hash(&h, 8, keys[g]);
+                }
+            }
+            /* sizes rounded up: a library links only into pipelines with the same ones */
+            if (keys && code)
+                r = link_create(device, &info, keys, (d->max_payload + 63u) / 64u * 64u + (d->max_payload ? 0u : 64u),
+                                d->max_attributes > 8 ? 32 : 8, &pipeline, &is_library, &links);
+            free(keys);
+            free(code);
+        }
+        if (r != VK_SUCCESS) { pipeline = VK_NULL_HANDLE; r = rt_create(device, &info, &pipeline); }
         if (r != VK_SUCCESS && replay_asked) {   /* the driver could not give the handles again: new ones */
             fprintf(stderr, "[BD12 RT] pipeline %p: %u of %u identifiers could not be kept (%d); created with new ones\n",
                     (void *)p, replay_asked, group_count, (int)r);
@@ -678,6 +1166,7 @@ static int build(BD12RtPipeline *p)
                 fprintf(stderr, "[BD12 RT] pipeline %p: %u of %u groups kept their identifier\n", (void *)p, replay_asked,
                         group_count);
         }
+        if (replay_known) { replay_release(replay_keys, group_count, replay_known); free(replay_known); replay_known = NULL; }
         if (r == VK_SUCCESS && g_rt_cache) {
             __atomic_add_fetch(&g_rt_cache_new, 1, __ATOMIC_RELEASE);
             __atomic_store_n(&g_rt_cache_last_ns, bd12_rt_now_ns(), __ATOMIC_RELEASE);
@@ -696,6 +1185,10 @@ static int build(BD12RtPipeline *p)
     p->base.layout = layout;
     p->base.pipeline = pipeline;
     p->base.set_layout = set_layout;
+    p->shared_layout = linked;
+    p->is_library = is_library;
+    p->links = links;
+    links = NULL;
     p->base.bindings = copy;
     p->base.binding_types = types;
     p->base.binding_count = copy_count;
@@ -722,9 +1215,15 @@ done:
         if (shaders[i].module) device->vk.DestroyShaderModule(device->device, shaders[i].module, NULL);
         free(shaders[i].spirv);
     }
-    if (pipeline) device->vk.DestroyPipeline(device->device, pipeline, NULL);
-    if (layout) device->vk.DestroyPipelineLayout(device->device, layout, NULL);
-    if (set_layout) device->vk.DestroyDescriptorSetLayout(device->device, set_layout, NULL);
+    if (links) {
+        pthread_rwlock_rdlock(&g_rt_cache_lock);
+        link_release(device, links, group_count);
+        pthread_rwlock_unlock(&g_rt_cache_lock);
+        free(links);
+    }
+    if (pipeline && !is_library) device->vk.DestroyPipeline(device->device, pipeline, NULL);
+    if (layout && !shared_layouts) device->vk.DestroyPipelineLayout(device->device, layout, NULL);
+    if (set_layout && !shared_layouts) device->vk.DestroyDescriptorSetLayout(device->device, set_layout, NULL);
     free(copy); free(bindless); free(types); free(layout_bindings);
     free(shaders); free(stages); free(groups); free(translated);
     free(shared);
@@ -1033,6 +1532,30 @@ const uint8_t *bd12_rt_pipeline_identifier(BD12RtPipeline *p, const char *name)
     return NULL;
 }
 
+/* A wait right after each DispatchRays. Without it Phantom Blade Zero's fog read stale ray-traced shadows (white blocks,
+ * flicker) although the application's own image barrier covers those writes; why is not known. BEER_BD12_RT_SYNC=<mode>
+ * or the control command gfx_rt_sync selects it: 0 off, 1 (default) ray tracing shader writes -> shader reads, 2: the same with every
+ * stage and access, 3: execution only (no cache flush). */
+int g_bd12_rt_sync_live = 1;
+static void __attribute__((constructor)) rays_sync_init(void)
+{
+    const char *v = getenv("BEER_BD12_RT_SYNC");
+    if (v && *v) g_bd12_rt_sync_live = atoi(v);
+}
+static void rays_sync(BD12CmdList *list)
+{
+    const int mode = g_bd12_rt_sync_live;
+    list->rt_writes = 1;
+    if (mode == 1)
+        bd12_cmd_add_memory_barrier(list, VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                                    VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR,
+                                    VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+    else if (mode == 2) bd12_cmd_global_barrier(list);
+    else if (mode == 3)
+        bd12_cmd_add_memory_barrier(list, VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR, 0, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0);
+}
+
 /* Ray tracing load (the [BD12 FPS] line): DispatchRays calls and launched rays since the last take. */
 static uint64_t g_rt_dispatches, g_rt_rays;
 uint64_t g_bd12_rt_totals[2];   /* resource monitor: DispatchRays calls and rays since start (never reset) */
@@ -1110,7 +1633,7 @@ static void live_capture_print(void)
 int bd12_cmd_dispatch_rays(BD12CmdList *list, BD12RtPipeline *p, const uint8_t *desc)
 {
     bd12_canary_check("DispatchRays entry");
-    if (!p || !desc || !ensure_built(p)) return 0;
+    if (!p || !desc || !ensure_built(p) || p->is_library) return 0;
     { static unsigned shown; if (shown < 40 && getenv("BEER_DXR_PROBE")) { ++shown; fprintf(stderr, "[DXR] dispatch %ux%ux%u with pipeline %p\n", *(const uint32_t *)(desc + 88), *(const uint32_t *)(desc + 92), *(const uint32_t *)(desc + 96), (void *)p); } }
     { static void *last; if (last != (void *)p && getenv("BEER_DXR_PROBE")) { last = p; fprintf(stderr, "[DXR] dispatching pipeline %p (%u bindings, %u bindless words)\n", (void *)p, p->base.binding_count, p->base.bindless_words); } }
     {   /* BEER_DXR_NAMES=1: the shader groups of the pipeline behind each of the first dispatches */
@@ -1342,12 +1865,15 @@ int bd12_cmd_dispatch_rays(BD12CmdList *list, BD12RtPipeline *p, const uint8_t *
     VkStridedDeviceAddressRegionKHR callable = { v[8], v[10], v[9] };
     bd12_canary_check("DispatchRays bind");
     bd12_ckpt_mark(list, 202u, v[0], 0, dims[0], dims[1], dims[2]);   /* GPU checkpoint kind 202: DispatchRays */
+    bd12_gpuprof_mark(list, 202u, (uint64_t)(dims[0] & 0xffffffu) << 24 | (dims[1] & 0xffffu));   /* tag: width, height */
     device->vk_rt.CmdTraceRaysKHR(list->command_buffer, &raygen, &miss, &hit, &callable, dims[0], dims[1], dims[2]);
     __atomic_add_fetch(&g_rt_dispatches, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_rt_rays, (uint64_t)dims[0] * dims[1] * dims[2], __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_bd12_rt_totals[0], 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_bd12_rt_totals[1], (uint64_t)dims[0] * dims[1] * dims[2], __ATOMIC_RELAXED);
     bd12_canary_check("vkCmdTraceRays");
+    rays_sync(list);
+    bd12_capture_rays_step(list, dims);
     if (capture) {
         bd12_capture_record(list, 1, capture_hash, dims[0], dims[1], dims[2]);
         bd12_capture_end();

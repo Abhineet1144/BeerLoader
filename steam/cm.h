@@ -78,8 +78,8 @@ typedef struct CmPart {
 int cm_request(Cm *cm, uint32_t emsg, const PbBuf *body, int pending_field, int timeout_ms, CmPart **parts);
 void cm_parts_free(CmPart *parts);
 
-/* Logs on with a refresh token. Returns the logon EResult (ERESULT_NO_CONNECTION/TIMEOUT locally). */
-int cm_logon(Cm *cm, const char *account, const char *refresh_token, int timeout_ms);
+/* Returns the logon EResult; extended_result, if supplied, is zero when Steam did not send one. */
+int cm_logon(Cm *cm, const char *account, const char *refresh_token, int timeout_ms, int *extended_result);
 int cm_logged_on(Cm *cm);
 uint64_t cm_steamid(Cm *cm);
 uint32_t cm_cell_id(Cm *cm);

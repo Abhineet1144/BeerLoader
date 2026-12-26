@@ -1242,6 +1242,9 @@ static HR queue_batch_op(ComQueue *q, QueueOp *op)
         }
         break;
     case QUEUE_OP_WAIT:
+        /* A fence is never below 0: nothing to wait for. PBZ puts such a Wait before most of its lists, which split
+         * submissions and gave each a semaphore to acquire. */
+        if (!op->value) break;
         /* Waits go before the lists of their submission: send held lists first (D3D12 orders them before it). */
         if (q->batch_list_count || q->batch_wait_count == 8) hr = queue_batch_send_locked(q, NULL);
         com_add_ref(&op->fence->obj);   /* the op's own reference ends when queue_push returns */
@@ -1308,6 +1311,7 @@ static HR queue_run_op(ComQueue *q, QueueOp *op)
         return com_submit(dev, q->lane, NULL, 0, NULL, 0, &signal, 1) == VK_SUCCESS ? HR_OK : HR_E_FAIL;
     }
     case QUEUE_OP_WAIT: {
+        if (!op->value) return HR_OK;
         BD12FenceOp wait = { op->fence->fence, op->value };
         return com_submit(dev, q->lane, NULL, 0, &wait, 1, NULL, 0) == VK_SUCCESS ? HR_OK : HR_E_FAIL;
     }
@@ -2672,6 +2676,13 @@ static HR MS dev_create_queue(ComDevice *self, const uint32_t *desc,
             if (type == 2) q->lane = c < self->lane_count ? c : 0;
             else if (type == 3) q->lane = p < self->lane_count ? p : 0;
         }
+    }
+    /* Lane 1 on the compute-only family takes compute lists only, lane 2 on the copy family copy lists only, always:
+     * their command pools belong to that family (bd12_cmd_allocator_create_for). */
+    for (uint32_t lane = 1; lane < 3 && lane < self->lane_count; ++lane) {
+        if ((lane == 1 ? self->bd->compute_family : self->bd->copy_family) == self->bd->queue_family) continue;
+        if (type == lane + 1) q->lane = lane;
+        else if (q->lane == lane) q->lane = 0;
     }
     fprintf(stderr, "[BD12] CreateCommandQueue type=%u priority=%u flags=0x%x -> Vulkan queue %u\n", type,
             desc ? desc[1] : 0, desc ? desc[2] : 0, q->lane);

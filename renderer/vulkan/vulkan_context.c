@@ -19,6 +19,8 @@ typedef struct {
     VkDevice device;
     VkQueue queue;
     uint32_t queue_family;
+    uint32_t compute_family;      /* family of queues[1] (BEER_BD12_ASYNC_COMPUTE), else queue_family */
+    uint32_t copy_family;         /* family of queues[2] (BEER_BD12_ASYNC_COPY), else queue_family */
     uint32_t queue_family_size;   /* queues the family offers */
     VkQueueFlags queue_flags;     /* the family's capabilities (sparse binding for D3D12 reserved resources) */
     VkQueue queues[BEER_VULKAN_MAX_QUEUES]; /* [0] == queue; more with BEER_BD12_MULTI_QUEUE=1 */
@@ -75,6 +77,22 @@ static pthread_mutex_t g_queue_lock = PTHREAD_MUTEX_INITIALIZER;
 /* Locks for queues 1.. (queue 0 uses g_queue_lock, shared with the presenter and older renderers). */
 static pthread_mutex_t g_queue_locks[BEER_VULKAN_MAX_QUEUES] = {
     PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER };
+
+/* D3D12 copy queues on the transfer-only family unless BEER_BD12_ASYNC_COPY says otherwise? See the queue setup. */
+static int copy_queue_default(void)
+{
+    VkPhysicalDeviceProperties properties;
+    g_context.GetPhysicalDeviceProperties(g_context.physical_device, &properties);
+    if (properties.vendorID != 0x10de) return 0;
+    uint32_t count = 0;
+    g_context.EnumerateDeviceExtensionProperties(g_context.physical_device, NULL, &count, NULL);
+    VkExtensionProperties *list = calloc(count ? count : 1, sizeof(*list));
+    int found = 0;
+    if (list && g_context.EnumerateDeviceExtensionProperties(g_context.physical_device, NULL, &count, list) == VK_SUCCESS)
+        for (uint32_t i = 0; i < count; ++i) found |= !strcmp(list[i].extensionName, "VK_KHR_maintenance10");
+    free(list);
+    return found;
+}
 
 /* VK_KHR_fragment_shading_rate: which D3D12 VRS tier the device can back, and the tile size BD12 reports.
  * Tier 1 needs per-draw rates; tier 2 adds per-primitive rates and a screen-space rate image. Features the tier
@@ -458,10 +476,65 @@ int beer_vulkan_context_initialize(void)
         .queueCount = want_queues,
         .pQueuePriorities = priorities
     };
+    /* Queue families as in vkd3d-proton (vkd3d_select_queues): D3D12 compute queues on the compute-only family, copy
+     * queues on the transfer-only one. Queues of the graphics family take turns on NVIDIA; only these run beside
+     * graphics (dispbench/asyncbench). Copy (queue 2) is the default on NVIDIA drivers with VK_KHR_maintenance10 (depth
+     * copies on that family): RE8's save load no longer waits behind drawing (span 3.1 -> 1.7 s, 2026-12-26). It stays
+     * opt-in on other vendors (untested there). BEER_BD12_ASYNC_COPY=0/1 decides explicitly. Compute (queue 1) is
+     * opt-in, BEER_BD12_ASYNC_COMPUTE=1: no measurable gain so far. */
+    g_context.compute_family = g_context.copy_family = g_context.queue_family;
+    {
+        const char *async = getenv("BEER_BD12_ASYNC_COMPUTE"), *copy = getenv("BEER_BD12_ASYNC_COPY");
+        const int want_compute = async && *async && strcmp(async, "0") && want_queues > 1;
+        int want_copy = copy && *copy ? strcmp(copy, "0") != 0 : copy_queue_default();
+        want_copy = want_copy && want_queues > 2;
+        uint32_t count = 0;
+        VkQueueFamilyProperties *families = NULL;
+        if (want_compute || want_copy) {
+            g_context.GetPhysicalDeviceQueueFamilyProperties(g_context.physical_device, &count, NULL);
+            families = calloc(count ? count : 1, sizeof(*families));
+        }
+        if (families) {
+            const VkQueueFlags kinds = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT;
+            g_context.GetPhysicalDeviceQueueFamilyProperties(g_context.physical_device, &count, families);
+            for (uint32_t q = count; q-- > 0;) {   /* backwards: the first match wins */
+                const VkQueueFamilyProperties *f = &families[q];
+                const VkExtent3D g = f->minImageTransferGranularity;
+                if (!f->queueCount) continue;
+                if (want_compute && (f->queueFlags & (kinds & ~VK_QUEUE_TRANSFER_BIT)) == VK_QUEUE_COMPUTE_BIT)
+                    g_context.compute_family = q;
+                /* Copies of any rectangle, and timestamps, are allowed on D3D12 copy queues. */
+                if (want_copy && (f->queueFlags & kinds) == VK_QUEUE_TRANSFER_BIT && f->timestampValidBits == 64 &&
+                    g.width == 1 && g.height == 1 && g.depth == 1)
+                    g_context.copy_family = q;
+            }
+            free(families);
+            fprintf(stderr, "[VULKAN] queue families: graphics %u, compute %u, copy %u\n", g_context.queue_family,
+                    g_context.compute_family, g_context.copy_family);
+        }
+    }
+    VkDeviceQueueCreateInfo queue_infos[3] = { queue_info };
+    uint32_t queue_info_count = 1;
+    for (uint32_t k = 0; k < 2; ++k) {
+        const uint32_t family = k ? g_context.copy_family : g_context.compute_family;
+        if (family == g_context.queue_family) continue;
+        queue_infos[queue_info_count++] = (VkDeviceQueueCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            .queueFamilyIndex = family,
+            .queueCount = 1,
+            .pQueuePriorities = priorities
+        };
+    }
+    int maintenance10 = 0;   /* depth and stencil copies on the compute-only and copy queues */
     /* VK_KHR_maintenance1 permits negative viewport heights, which graphics
      * execution uses to preserve D3D's upward-Y clip space. */
     const char *device_extensions[48] = { "VK_KHR_swapchain" };
     int rt_ext_as = 0, rt_ext_rtp = 0, rt_ext_rq = 0, rt_ext_dho = 0, nvx_binary = 0, nvx_view = 0;
+    int rt_ext_lib = 0, rt_libraries = 0;
+    VkPhysicalDevicePipelineLibraryGroupHandlesFeaturesEXT rt_library_handles = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_LIBRARY_GROUP_HANDLES_FEATURES_EXT,
+        .pipelineLibraryGroupHandles = VK_TRUE
+    };
     uint32_t device_extension_count = 1;
     /* D3D12 descriptor heaps as Vulkan descriptor buffers (graphics/d3d12v/bd12_heapdb.c), the base of root-signature
      * translation (root push), which is the default where the device has them. BEER_BD12_ROOT_PUSH=0 or
@@ -499,8 +572,14 @@ int beer_vulkan_context_initialize(void)
             rt_ext_rtp |= !strcmp(ext, "VK_KHR_ray_tracing_pipeline");
             rt_ext_rq  |= !strcmp(ext, "VK_KHR_ray_query");
             rt_ext_dho |= !strcmp(ext, "VK_KHR_deferred_host_operations");
+            rt_ext_lib |= !strcmp(ext, "VK_KHR_pipeline_library") ? 1 :
+                          !strcmp(ext, "VK_EXT_pipeline_library_group_handles") ? 2 : 0;
             nvx_binary |= !strcmp(ext, "VK_NVX_binary_import");
             nvx_view   |= !strcmp(ext, "VK_NVX_image_view_handle");
+            if (!maintenance10 && queue_info_count > 1 && !strcmp(ext, "VK_KHR_maintenance10")) {
+                device_extensions[device_extension_count++] = "VK_KHR_maintenance10";
+                maintenance10 = 1;
+            }
             if (!g_context.maintenance1 &&
                 strcmp(available[i].extensionName,
                        "VK_KHR_maintenance1") == 0) {
@@ -641,6 +720,13 @@ int beer_vulkan_context_initialize(void)
             device_extensions[device_extension_count++] =
                 "VK_KHR_deferred_host_operations";
             g_context.ray_tracing = 1;
+            const char *libraries = getenv("BEER_BD12_RT_LIBRARIES");   /* opt-in, see bd12_rtpipe.c */
+            if (libraries && *libraries == '1' && rt_ext_lib == 3) {
+                device_extensions[device_extension_count++] = "VK_KHR_pipeline_library";
+                device_extensions[device_extension_count++] = "VK_EXT_pipeline_library_group_handles";
+                rt_libraries = 1;
+                rt_handle_replay = VK_FALSE;     /* a library's handle is valid wherever it is linked */
+            }
         }
     }
     /* Translated D3D shaders need typed storage-image access and wider scalar
@@ -766,12 +852,17 @@ int beer_vulkan_context_initialize(void)
             .rayTracingPipelineShaderGroupHandleCaptureReplay = rt_handle_replay
         };
         g_context.modern.rt_handle_replay = rt_handle_replay ? 1 : 0;
+        g_context.modern.rt_libraries = rt_libraries ? 1 : 0;
         rt_query_features = (VkPhysicalDeviceRayQueryFeaturesKHR){
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR,
             .pNext = &rt_pipeline_features,
             .rayQuery = traversal
         };
         feature_chain = &rt_query_features;
+        if (rt_libraries) {
+            rt_library_handles.pNext = feature_chain;
+            feature_chain = &rt_library_handles;
+        }
     }
     if (g_context.robustness2) {
         robustness2.pNext = feature_chain;
@@ -819,6 +910,15 @@ int beer_vulkan_context_initialize(void)
         exec_stats.pNext = feature_chain;
         feature_chain = &exec_stats;
     }
+#ifdef VK_KHR_maintenance10
+    VkPhysicalDeviceMaintenance10FeaturesKHR maintenance10_features = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_10_FEATURES_KHR, .maintenance10 = VK_TRUE
+    };
+    if (maintenance10) {
+        maintenance10_features.pNext = feature_chain;
+        feature_chain = &maintenance10_features;
+    }
+#endif
     if (g_context.timeline_semaphore && !core13) {
         timeline_features.pNext = feature_chain;
         feature_chain = &timeline_features;
@@ -1076,8 +1176,8 @@ int beer_vulkan_context_initialize(void)
     VkDeviceCreateInfo device_info = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .pNext = device_features,
-        .queueCreateInfoCount = 1,
-        .pQueueCreateInfos = &queue_info,
+        .queueCreateInfoCount = queue_info_count,
+        .pQueueCreateInfos = queue_infos,
         .enabledExtensionCount = device_extension_count,
         .ppEnabledExtensionNames = device_extensions,
         .pEnabledFeatures = &g_context.enabled_features
@@ -1106,8 +1206,13 @@ int beer_vulkan_context_initialize(void)
     g_context.queues[0] = g_context.queue;
     for (uint32_t i = 1; i < want_queues; ++i)
         g_context.GetDeviceQueue(g_context.device, g_context.queue_family, i, &g_context.queues[i]);
+    if (want_queues > 1 && g_context.compute_family != g_context.queue_family)
+        g_context.GetDeviceQueue(g_context.device, g_context.compute_family, 0, &g_context.queues[1]);
+    if (want_queues > 2 && g_context.copy_family != g_context.queue_family)
+        g_context.GetDeviceQueue(g_context.device, g_context.copy_family, 0, &g_context.queues[2]);
     for (uint32_t i = 0; i < want_queues; ++i)
-        fprintf(stderr, "[VULKAN] queue %u = VkQueue %p (family %u)\n", i, (void *)g_context.queues[i], g_context.queue_family);
+        fprintf(stderr, "[VULKAN] queue %u = VkQueue %p (family %u)\n", i, (void *)g_context.queues[i],
+                i == 1 ? g_context.compute_family : i == 2 ? g_context.copy_family : g_context.queue_family);
     g_context.queue_count = want_queues;
     if (g_context.timeline_semaphore) {
         VkSemaphoreTypeCreateInfo timeline_type = {
@@ -1235,6 +1340,8 @@ int beer_vulkan_memory_budget_shared(uint64_t *budget, uint64_t *usage, uint64_t
 VkDevice beer_vulkan_device(void) { return g_context.device; }
 VkQueue beer_vulkan_queue(void) { return g_context.queue; }
 uint32_t beer_vulkan_queue_family(void) { return g_context.queue_family; }
+uint32_t beer_vulkan_compute_family(void) { return g_context.compute_family; }
+uint32_t beer_vulkan_copy_family(void) { return g_context.copy_family; }
 const VkPhysicalDeviceFeatures *beer_vulkan_enabled_features(void)
 {
     return &g_context.enabled_features;

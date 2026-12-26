@@ -40,6 +40,9 @@ int beer_vulkan_memory_budget_shared(uint64_t *budget, uint64_t *usage, uint64_t
 VkDevice beer_vulkan_device(void);
 VkQueue beer_vulkan_queue(void);
 uint32_t beer_vulkan_queue_family(void);
+/* Family of queue 1: the compute-only family with BEER_BD12_ASYNC_COMPUTE=1, else beer_vulkan_queue_family(). */
+uint32_t beer_vulkan_compute_family(void);
+uint32_t beer_vulkan_copy_family(void);
 /* Queues of the shared family: index 0 is beer_vulkan_queue(); BEER_BD12_MULTI_QUEUE=1 adds up to two more. */
 #define BEER_VULKAN_MAX_QUEUES 3
 uint32_t beer_vulkan_queue_count(void);
@@ -84,6 +87,7 @@ typedef struct {
     int native_16bit;          /* shaderFloat16, shaderInt16 and 16-bit storage buffer access */
     int buffer_int64_atomics;  /* shaderInt64 + shaderBufferInt64Atomics */
     int rt_handle_replay;      /* rayTracingPipelineShaderGroupHandleCaptureReplay enabled (BEER_BD12_RT_HANDLE_REPLAY=1) */
+    int rt_libraries;          /* VK_KHR_pipeline_library enabled for ray tracing (BEER_BD12_RT_LIBRARIES=1) */
     int as_update_after_bind;  /* descriptorBindingAccelerationStructureUpdateAfterBind (heap-mirror TLAS array) */
     uint32_t as_update_after_bind_max;   /* maxDescriptorSetUpdateAfterBindAccelerationStructures */
     uint32_t uab_storage_buffers_max;    /* min of the set and per-stage update-after-bind storage-buffer limits */

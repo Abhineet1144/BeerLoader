@@ -2031,7 +2031,19 @@ static u64 __attribute__((ms_abi)) beer_QueryFullProcessImageNameA(u64 p, u32 fl
 { (void)flags; return beer_query_full_process_image_name(p, b, n, 0); }
 static u64 __attribute__((ms_abi)) beer_QueryFullProcessImageNameW(u64 p, u32 flags, u16 *b, u32 *n)
 { (void)flags; return beer_query_full_process_image_name(p, b, n, 1); }
+/* The native name: "\\Device\\HarddiskVolumeN\\..." in place of the drive letter (QueryDosDevice gives the same volume). */
+static u64 beer_process_image_file_name(u64 process, void *out, u32 size, int wide)
+{
+    BeerProcInfo info;
+    if (!beer_handle_info(process, &info)) return 0;
+    char native[sizeof(info.path) + 64];
+    const char letter = (char)(info.path[0] | 0x20);
+    const char *device = letter >= 'a' && letter <= 'z' && info.path[1] == ':' ? beer_dos_drive_device(letter) : NULL;
+    snprintf(native, sizeof(native), "%s%s", device ? device : "", device ? info.path + 2 : info.path);
+    if (size <= strlen(native)) { g_last_error = 122; return 0; }   /* ERROR_INSUFFICIENT_BUFFER */
+    return beer_copy_text_out(native, out, size, wide);
+}
 static u64 __attribute__((ms_abi)) beer_K32GetProcessImageFileNameA(u64 p, char *b, u32 n)
-{ BeerProcInfo i; return beer_handle_info(p, &i) ? beer_copy_text_out(i.path, b, n, 0) : 0; }
+{ return beer_process_image_file_name(p, b, n, 0); }
 static u64 __attribute__((ms_abi)) beer_K32GetProcessImageFileNameW(u64 p, u16 *b, u32 n)
-{ BeerProcInfo i; return beer_handle_info(p, &i) ? beer_copy_text_out(i.path, b, n, 1) : 0; }
+{ return beer_process_image_file_name(p, b, n, 1); }

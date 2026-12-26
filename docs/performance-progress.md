@@ -1356,3 +1356,214 @@ shape), stage log for pipelines with more than 50 libraries.
   very slow (7-10 s queue wait per pipeline, 1,200-2,300 pipelines); if it does cure the hang, serialise only the
   large pipelines. `rtpipelines-PBZ.exe.bin` currently holds stable-code pipelines only (~0.5 GB): keep it for runs
   with the switch, delete it for runs without. Unit tests (test-bd12-rt, test-d3d12v) pass on this build.
+
+## 2026-12-26 (afternoon) PBZ path tracing: wrong bindings in every shader but the first
+
+Found offline (`/mnt/hdd2/beer-tools/rtpipe-offline/rt_big.c` builds PBZ-shaped pipelines from the `BEER_DXR_DUMP` files).
+
+- **Last night's "hang" was a slow compile, not a hang.** Build time is linear in the number of libraries.
+- **Bug (in the tree since 388b571, 2026-10-26):** the dense renumbering loop in `bd12_rtpipe.c` `build()` overwrote the
+  source binding numbers after the first shader, so every later shader of a ray tracing pipeline kept numbers (256+) that
+  are not in the descriptor layout. Fixed; a check logs "N bindings are not in the layout" if it happens again.
+- `BEER_BD12_RT_STABLE_CODE=1` avoided the bug by skipping the renumbering, which is why it alone compiled "slowly":
+  the default was fast because the driver compiled shaders with missing resources.
+- Correct pipelines compile ~1.8x slower on one thread: 240 materials take 66 s. `BEER_BD12_RT_DEFERRED=1` (opt-in)
+  compiles through a deferred host operation with up to 12 threads: 10.5 s.
+- `make test-bd12-rt` (also with the switch) and `make test-d3d12v` pass. In-game check: run pbz-1226-e.
+- Whether foreign hit-group identifiers (previous section) also matter is still open.
+
+### Result, 15:56: PBZ path tracing renders correctly (run pbz-1226-f)
+
+- Screenshot `~/Pictures/Beer/PBZ-20261226-155620.png` (bamboo spot, path tracing): clean, no speckles, no dark band.
+- Run pbz-1226-e, binding fix alone: GPU hang (Xid 109) seconds after the level appeared. Offline, only 5 of 40 hit-group
+  identifiers were equal between one-material pipelines and the large one; `BEER_BD12_RT_STABLE_CODE=1` does not change that.
+- With `BEER_BD12_RT_HANDLE_REPLAY=1` 100 of 100 are equal, also with small and large pipelines built at the same time
+  (`rt_ids.c`), and in game every captured hit record names a group of the bound pipeline. No hang in this run.
+- Replay no longer builds one pipeline at a time: only pipelines sharing a group whose handle is unknown wait
+  (`replay_claim`). `BEER_BD12_RT_CREATE_SERIAL=1` forces the old way.
+- Needed for PBZ path tracing: `BEER_BD12_RT_HANDLE_REPLAY=1 BEER_BD12_RT_DEFERRED=1` (both still opt-in).
+- Frame rate 26.6 fps at 98% GPU, 136 W, measured WITH `BEER_VK_CHECKPOINTS=1` and the shader table capture on: not a
+  valid number. The older ~50 fps was with shaders that had no resources. Clean measurement owed.
+- Memory peaked at ~10.7 GB resident during the cold load, plus swap: close to the 11 GB cap.
+
+### Freeze when turning, and linked pipelines (16:00-)
+
+- Turning brought one new material into view: UE asked for its pipeline with 385 instead of 384 groups, and Beer compiled all
+  of it again (27.2 s, on 12 threads). During it the memory guard paused the game (cgroup 10337/10588 MB), without auto-resume.
+- `BEER_BD12_RT_LIBRARIES=1` (opt-in, needs `BEER_BD12_RT_HANDLE_REPLAY=1`): every group is a pipeline library, compiled once
+  and linked; translations of those libraries are kept (~53 MB for 351 materials). Offline (`rt_grow.c`): 350 + 1 materials
+  0.39 s, link 2 ms, all identifiers kept. `make test-bd12-rt` (also with the switches) and `make test-d3d12v` pass.
+- Open: ray tracing speed of linked against whole pipelines; memory at level load.
+
+### Identifiers given out twice; linked pipelines redesigned (16:10-16:20)
+
+- Run pbz-1226-g: the 240-group pipeline failed with -3, linked and whole. Offline (`rt_reuse.c`): NVIDIA gives the handle of
+  a destroyed pipeline to the next one (three materials with the same handle), and a pipeline asking for duplicates fails.
+  PBZ releases its one-material state objects, so `BEER_BD12_RT_HANDLE_REPLAY=1` is unsafe; the good run f was luck.
+- `BEER_BD12_RT_LIBRARIES=1` no longer uses capture/replay. Every shader group is a pipeline library, compiled once (before:
+  once in its own state object and again in the large one); `VK_EXT_pipeline_library_group_handles` makes its handle valid in
+  every pipeline that links it. One fixed layout with 32 bindings per kind of descriptor. Libraries in use plus the 400
+  released last are kept (~2.5 MB each).
+- DXIL libraries declare global constant buffers unbounded; Beer bound 256 descriptors for each. In this mode: one, when
+  the SPIR-V variable is not an array.
+- Offline: 60 materials already seen link in 0.2 s, +1 material 0.4 s, 386 materials +1 0.5 s; identifiers equal and unique
+  also after releases (`rt_evict.c`). `make test-bd12-rt` (also with the switch) and `make test-d3d12v` pass.
+
+### In-game result (run pbz-1226-h, 16:21): path tracing works, no freeze
+
+- `BEER_BD12_RT_LIBRARIES=1 BEER_BD12_RT_DEFERRED=1`, no diagnostics except the vkcount layer. Picture clean in two places
+  (`~/Pictures/Beer/PBZ-20261226-162131.png` and run f's bamboo spot).
+- 240-, 384- and 385-group pipelines: 0 compiled, linked in 4-14 ms (384 -> 385 is the turn that froze run f for 27 s).
+- Path tracing at the bamboo spot 41.7-41.9 fps (Windows 58), 43-58 elsewhere; GPU 97 %, 190 W (Windows ~216 W).
+- Resident 7.7 GB + 2 GB swap (run f: ~10.7 GB peak). No memory guard pause, no Xid.
+- Short hitches remain: ray generation pipelines link in 185-390 ms, a few one-material builds take 1-2 s.
+- Next: RT fps at the same spot, then the GPU-side gap; other RT games before these switches become default.
+
+### White blocks and flicker in the fog: missing flush after DispatchRays (16:25-17:05)
+
+- Lake/pier, RT and PT: ~5 % of the fog cells per bad frame got hundreds of times too much light, then faded (history 0.95).
+  The colour matches sunlight, so the bad input is the ray-traced shadow volume (R16F 47x27x64, raygen 10f2bbcd4a2a2d6f),
+  read by cs 7dee346c39fbd443. Its contents are right when read later.
+- Live modes (control command `gfx_rt_sync`), one run: off = blocks (3 of 3); execution-only wait = still wrong; ray tracing
+  writes -> shader reads memory barrier right after DispatchRays (mode 1) = correct; full barrier (mode 2) = correct.
+- Fix, default on: mode 1 (`BEER_BD12_RT_SYNC=0` turns it off). User: stable in RT and PT. Lake, RT: 59-60 fps.
+- Not explained: the application's image barrier (8 -> 40) already has the ray tracing stage and storage writes in its source.
+  Modes 4 (add RT writes -> reads to the application's barrier) and 5 (its own masks as a memory barrier) do not work: run m,
+  alternating with mode 1, fog contrast (std. dev. of the mist area) 10-15 for modes 0/4/5, 5-8 for mode 1 (4 of 4). So the
+  wait must come right after DispatchRays, not at the application's barrier; what goes wrong in between is not known.
+- Not the cause: alias discard (`BEER_BD12_ALIAS_DISCARD=0` changed nothing).
+- `make test-bd12-rt` and `make test-d3d12v` (15 PASS) pass on this build. RT fps at the bamboo spot: next section.
+- Ghost of Tsushima's fog blocks: not retested; this wait only follows DispatchRays, so it can help only if GoT uses that.
+
+### Level start (bamboo spot): RT is as slow as PT, with ~2,000 extra indirect dispatches (17:10)
+
+- vkcount tells the modes apart: 5 trace-rays and ~660-680k groups per frame = PT; 2-3 and ~520-590k = RT.
+- At the start position: RT 40 fps (run l, 10 s) and 42 (run h, 10 s); PT 41.2 (run m, 20 s). Windows 60 / 58.
+- At the lake: RT 59-60, PT 56-59.
+- Start position ~2,480 dispatch-indirect and ~3,080 compute pipeline binds per frame, lake ~390-460 and ~910-980; the other
+  counts (barriers, passes, kgroups) are close. Lead, not measured: the cost of those ~2,000 indirect dispatches.
+
+### The three speed switches were missing from today's runs (17:15)
+
+- Runs h-m lacked `BEER_BD12_SAMPLER_SETS=1 BEER_BD12_RS_HEAP_TLAS=1 BEER_BD12_MQ_LANES=0,0`. Run n has them.
+- PT, level start: 41.2 -> 44-46 fps (user reads 46; Windows 58), GPU 97 %, 189 W. RT with them owed (12-25: 45.5).
+- The lead above is wrong: a bare indirect dispatch costs 0.06 us (`dispbench_ind`, 0 groups), 2,000 = 0.12 ms. Dynamic
+  sampler indexing costs 0.63 us per dispatch in `hotbench` (samp.spv), fixed 0.05 us.
+- `make test-bd12-rt` (all switches) and `make test-d3d12v` (15 PASS) pass with them.
+
+### RT with the three switches, and the GPU breakdown (17:15-17:25)
+
+- Run n, bamboo spot, RT: 44-45 fps (PT 44-46), 3 trace-rays per frame. Same shortfall in both modes: 5-6 ms per frame.
+- Run o, RT, `BEER_BD12_GPU_PROF=runs` (37 fps with it; 22.5 ms measured per frame, 591 frames), ms / operations per frame:
+  dispatch-indirect 9.95 / 2,508; dispatch 3.10 / 604; DLSS (cuda) 3.06 / 42; AS builds 2.50 / 228; draws 3.3 / 1,490;
+  copies 0.45 / 143; clears 0.20 / 47.
+- Largest single shaders: cs 8e94704ad8438c25 1.5 ms (4 x 376 us; 384 NonUniform decorations in its SPIR-V);
+  cs b67f3f3244c4a20b 1.13 ms (1,844 x 0.61 us; 5.5 ms on 12-10 before SAMPLER_SETS); cs d0a763ca8286092d 0.51 ms.
+- Limits: the timer slows the frame and makes work wait in turn (AS builds were 0.82 ms per frame on 12-13); DispatchRays has
+  no timestamp of its own, so its time is inside the operation before it. No Windows breakdown to compare with.
+
+### Offline follow-up on the breakdown (17:25-17:40)
+
+- cs 8e94704ad8438c25: correction, no NonUniform decorations; the matches were 378 OpGroupNonUniformShuffle over three lane
+  indices, passed through from the game's shader. Nothing to gain in the translation. Start-up cost 55 ns.
+- cs b67f3f3244c4a20b: indirect with 0 groups 93-97 ns (`hotbench`), so 1,844 = ~0.17 ms of its 1.13 ms; the rest is work.
+- AS builds: the per-operation timers turn off Beer's build batching, so 2.5 ms is inflated.
+- `hotbench` with 1 group of that shader (made-up data) hung its channel (Xid 109, 17:26, that process only): 0 groups only.
+- Clue: 189 W against 216 W on Windows at the same busy figure. Lake trace (run j): 238 of 550 barrier calls follow another
+  barrier directly (upper limit: the trace omits copies and clears); 102 are aliasing only (full drains). `barrierbench`: 1.2 us
+  per barrier, 2.8 us with DRAW_INDIRECT/ALL_COMMANDS. RE9 gained nothing without aliasing barriers, so measure in game.
+- New control command `gfx_wait_opts` (`defer` 0/1, `alias` 0/1/2) for a live A/B; DispatchRays now has its own timestamp.
+
+### Live A/B of the waits: no gain (run p, 17:38-17:41, RT, bamboo spot, five switches)
+
+- Order now/merge/light/both and back, ~3 s of samples each: now 44.9, merged barrier calls 45.1, narrow aliasing 44.8, both
+  44.5 fps. Drift within the run (43.3 -> 46.3) is larger than any difference. Merging removes only ~130 of 1,194 calls.
+  Pictures the same. Both stay off. Not the gap.
+- Fog fix (`gfx_rt_sync` 1 vs 0), three pairs: 45.1 vs 44.8 fps, so no measurable cost.
+- GPU: P0, 2,685 MHz, memory at its maximum 10,501 MHz, 188-197 W of 285 W, 69-71 C, no throttle reason, PCIe gen4 x16.
+- Next to examine: overlap of the compute queue's work with graphics. With MQ_LANES=0,0 nothing overlaps; separate lanes
+  were slower on 12-13 because of the ~70 us cross-queue waits. Untested as the explanation of 190 W vs 216 W.
+
+### Async compute never ran beside graphics (17:41-17:47): cause found, opt-in fix
+
+- All of Beer's Vulkan queues come from family 0 (graphics). On NVIDIA these take turns. `dispbench/asyncbench` (drawing 17.5 ms,
+  compute 3.6 ms): one queue 21.1, second graphics-family queue 21.6, compute-only family (2) 17.6 ms; light drawing 9.7 /
+  10.2 / 6.2 ms. So Beer's separate lanes could only cost time, which fits every earlier multi-queue result.
+- PBZ puts 371 of ~501 direct dispatches on its D3D12 compute queue (lake trace, run j). At least ~2 ms per frame of the timed
+  shaders at the bamboo spot are compute-queue only (top 45 entries of run o).
+- `BEER_BD12_ASYNC_COMPUTE=1` (default off): queue 1 from the compute-only family; compute allocators use its command pools;
+  buffers and images are created for concurrent use; barriers on compute lists drop graphics stages (`compute_sync`). It
+  overrides the compute part of MQ_LANES; copy lists never use lane 1.
+- Tests: `make test-d3d12v` (15) and `make test-bd12-rt` pass with it on and off; the m1, m2, m3 and rt tests also pass when run
+  wholly on the compute queue, and the Vulkan validation layer reports nothing for them. A deliberate wrong-pool submission (to
+  prove the layer was active) was reported, and caused one Xid 13 at 17:46:24 in that test process. In-game check owed.
+
+### Queue model as in vkd3d-proton, and in-game results (17:54-18:17)
+
+- Added `BEER_BD12_ASYNC_COPY=1` (default off): D3D12 copy queues on the transfer-only family (1 on NVIDIA). Allocators, barriers,
+  sharing, submit barriers and timestamps now follow the list's family; VK_KHR_maintenance10 is enabled for depth copies outside
+  the graphics family. Unlike vkd3d-proton (up to 4 queues per family) Beer keeps one queue per kind: extra graphics queues
+  never overlapped in asyncbench. There is no fallback for drivers without maintenance10.
+- New test `bd12_copyq_test.c` (copy -> compute -> graphics, in `make test-d3d12v`, now 17 PASS): passes in all four switch
+  combinations with no validation messages.
+- Waits for fence value 0 are now skipped (always on). PBZ puts one before most lists. No measurable gain.
+- `BEER_BD12_TIMELINE=1` or control command `gfx_timeline {"on":1}` then `{"path":...}`: GPU start/end of every submission.
+- PBZ, RT, bamboo spot, ~50 s after loading, no phone stream: queues off 43.5 fps (sd 1.4, run t), both on 44.0 (sd 0.25, run u).
+  Run q (compute only, older build) gave 46.8, run p (off) 45.0. Launches differ by ~2-3 fps, so no gain is shown.
+- Timeline: compute overlaps drawing 5.1 ms per frame, but the frame stays ~22.7 ms: both slow down on the same shader cores.
+  Drawing also waits ~2.1 ms once per frame for a compute pass (the game's own fence). Submission boundaries cost ~0.8 ms.
+- Picture correct in RT standing and turning (compute queue only) and standing (both). Not checked: PT, lake, other games.
+- Runs r and s had a phone streaming the picture (NVENC): not comparable.
+
+### PBZ loading times (18:20-18:42)
+
+- Per-second CPU and disk record of a load: Continue to playing took ~22 s, of which 10 s were ~18 cores at full load with almost
+  no disk reads. That was the NVIDIA compiler: 210-250 of ~410 ray tracing libraries rebuilt (188-237 s summed over threads).
+- Cause: with `BEER_BD12_RT_LIBRARIES=1` the translator numbered ray tracing registers first come first served, and the game
+  compiles on many threads. Of 519 shaders compared across two launches 498 differed, in the binding number for those inspected.
+- Fix: numbers kept in `BEER_CACHE_DIR/rtregisters-<program>.txt` (`rt_register_slot`). Next launch with a saved cache: 1 library
+  rebuilt instead of 210, load ~13 s. Affects only the opt-in RT_LIBRARIES / STABLE_CODE / HANDLE_REPLAY modes.
+- The RT pipeline cache file (782 MB) was rewritten 2-3 times per run even when unchanged. An unchanged size is now not saved, and
+  a big cache is saved less often during a long burst (1 s per 4 MB). It still holds dead variants from before the fix.
+- Ruled out as the main cost: many small shader files on ntfs-3g (~260 us per file cold, ~2 s per launch at most).
+- `BEER_BD12_PIPELINE_CACHE_NULL=1`: same load time in PBZ, left off.
+- Open: what makes the game show its long "Compiling Shaders" screen (runs q and n1; n1 found 2,153 of 2,332 RT libraries in the
+  cache). Loading in other games not measured yet. `BEER_BD12_RT_LIB_LOG=1` logs every library with its hash and cache hit.
+
+### RE8 save load: ~4.0 s -> ~2.3 s with two opt-in switches (2026-12-26, 21:12-21:27)
+
+Self-driven runs (`/mnt/hdd2/beer-tools/scripts/re8load.sh <tag> VAR=...`; data in `/mnt/hdd2/beer-trace/re8-load-1226`), user's settings
+(RT on, ImageQualityRate 1.3), always with `BEER_BD12_HEAP_CLAMP_BUFFERS=1`. Time from "Yes" to the "Continue" prompt is read from
+screenshots ~0.6 s apart; "span" = first to last of the 14,669 pipelines created in the load.
+
+| run | driver time, 4 threads summed | span | prompt visible by |
+|---|---|---|---|
+| default (a1, c1, g2) | 8.9 / 9.3 / 8.2 s | 3.6 / 3.7 / 3.5 s | 4.0 s (a1, c1) |
+| PIPELINE_CACHE_NULL=1 (n1, n2, s1) | 0.85 / 0.84 / 0.81 s | 3.2 / 3.1 / 3.2 s | 3.9 / 3.4 s (n1, n2) |
+| ASYNC_COPY=1 (o1) | 8.9 s | 3.0 s | 2.8 s |
+| both (q2, q3, g1) | 0.84 / 0.85 / 0.85 s | 1.7 / 1.7 / 1.7 s | 2.3 s (q2, q3) |
+
+- Two causes in series: NVIDIA rebuilds pipelines when a VkPipelineCache object is passed (mostly 3-4.5 ms each; the 2026-12-16 note
+  counted only >5 ms and wrongly ruled pipelines out), and with that gone the load stalls in ~0.75 s gaps that disappear when copy
+  lists run on the transfer-only family. Inferred from the A/B, not traced: uploads wait behind drawing on the shared family.
+- Start-up compiles 15.5 -> 1.5 s summed, but the title still appears at ~25 s (logo videos).
+- In game, same picture; ~149 fps with both vs 142-146 without (one run each, treat as equal). No Xid in any of these runs.
+- The user's own 21:10 launch hung (Xid 109, 36 s in) without HEAP_CLAMP_BUFFERS: ImageQualityRate=1.3 + RT, the known trigger.
+- Not tested: longer play, other games, RT off. No Proton or Windows timing taken here.
+
+### Defaults changed (2026-12-26 evening, user: "if it's a proper generic fix, make it default")
+
+- `BEER_BD12_ASYNC_COPY`: now on by default on NVIDIA drivers with VK_KHR_maintenance10 (`copy_queue_default`, vulkan_context.c); 0 = off,
+  1 = force. Other vendors stay opt-in (untested).
+- `BEER_BD12_HEAP_CLAMP_BUFFERS`: tried as a default for about 15 minutes and REVERTED, opt-in again (=1, per game: RE8). The code is valid
+  (3,000 random cached shaders, 2,736 patched, all pass spirv-val) but PBZ then showed bare ground after a load and still lacked bushes, the
+  bridge and the player character a minute later. Pipeline log after Continue: 132 s of driver time, 231 builds >100 ms, slowest 24.5 s
+  (f1, fifth launch with this code) vs 8.5 s, none >100 ms (f0, =0; its launch showed the 3-minute compile screen first).
+  Not known: why the driver compiles the clamped code so slowly, and why it is not served from its cache on later launches.
+- PBZ fps from tonight's incomplete scenes (p1-p5, f1: 50-60 fps) are invalid. Complete scene: 42-43 fps (f0, copy queue on).
+  Check a picture for missing meshes before trusting any PBZ number.
+- `BEER_BD12_PIPELINE_CACHE_NULL` stays OFF by default: earlier measurement in bd12_device.c, RE9 ~70 -> ~60 fps with it. Idea for a generic
+  version: no cache object for the first build of a pipeline, cache object for repeats. Not written.
+- Suites: d3d12v 18 PASS (copy queue default / 0 / both queues), bd12-rt 1 PASS, d3d12 exit 0. test-d3d11 and test-renderer do not link
+  (missing loader-only symbols, no relation to this change).
+- RE8, no switches (d1, while the clamp was still a default): no hang at 1.3x + RT, load span 3.0 s (was 3.5-3.7), 141-149 fps.

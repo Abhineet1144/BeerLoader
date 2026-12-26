@@ -51,6 +51,12 @@ typedef struct BeerD3D12ShaderDescriptor {
     uint32_t ssbo;
 } BeerD3D12ShaderDescriptor;
 
+/* Process-wide binding numbers of DXR libraries (BEER_BD12_RT_LIBRARIES=1 and the other stable-code switches): one block
+ * per kind of descriptor, so that one fixed Vulkan layout fits every library (graphics/d3d12v/bd12_rtpipe.c). */
+#define BEER_RT_BLOCK 32u
+enum { BEER_RT_CBV, BEER_RT_SRV_IMAGE, BEER_RT_SRV_TEXEL, BEER_RT_SRV_SSBO, BEER_RT_ACCEL, BEER_RT_UAV_IMAGE, BEER_RT_UAV_TEXEL,
+       BEER_RT_UAV_SSBO, BEER_RT_SAMPLER, BEER_RT_BLOCKS };
+
 typedef struct BeerD3D12TranslatedShader {
     uint8_t *spirv;
     size_t spirv_size;

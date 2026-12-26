@@ -252,6 +252,8 @@ BD12Device *bd12_device_create(void)
     device->device = beer_vulkan_device();
     device->queue = beer_vulkan_queue();
     device->queue_family = beer_vulkan_queue_family();
+    device->compute_family = beer_vulkan_compute_family();
+    device->copy_family = beer_vulkan_copy_family();
     device->modern = modern;
     {
         /* BEER_DXIL_SCALAR_LAYOUT=0: dxil-spirv without scalar block layout / SSBO vectorization (diagnostic). */
@@ -512,6 +514,7 @@ BD12Device *bd12_device_create(void)
         .usage = buffer_usage(),
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE
     };
+    BD12_SHARE(probe_info);
     VkBuffer probe;
     if (device->vk.CreateBuffer(device->device, &probe_info, NULL, &probe) !=
         VK_SUCCESS) {
@@ -996,6 +999,7 @@ static BD12MemBlock *block_create(BD12Device *device, BD12HeapType type)
             .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
             .sharingMode = VK_SHARING_MODE_EXCLUSIVE
         };
+        BD12_SHARE(info);
         VkMemoryRequirements req;
         if (device->vk.CreateBuffer(device->device, &info, NULL, &b->fill_buffer) != VK_SUCCESS) goto fail_memory;
         device->vk.GetBufferMemoryRequirements(device->device, b->fill_buffer, &req);
@@ -1219,6 +1223,7 @@ static void heap_zero_fill(BD12Heap *heap)
         .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE
     };
+    BD12_SHARE(info);
     if (device->vk.CreateBuffer(device->device, &info, NULL,
                                 &heap->zero_buffer) != VK_SUCCESS) {
         heap->zero_buffer = VK_NULL_HANDLE;
@@ -1975,6 +1980,7 @@ BD12Buffer *bd12_buffer_create_placed(BD12Heap *heap, VkDeviceSize offset,
         .usage = buffer_usage(),
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE
     };
+    BD12_SHARE(info);
     uint64_t ct0 = bd12_prof_now();
     if (device->vk.CreateBuffer(device->device, &info, NULL, &buffer->buffer) !=
         VK_SUCCESS)
@@ -2032,7 +2038,7 @@ BD12Buffer *bd12_buffer_create_sparse(BD12Device *device, VkDeviceSize size)
     pthread_mutex_init(&buffer->view_lock, NULL);
     buffer->size = size;
     buffer->sparse = 1;
-    const VkBufferCreateInfo info = {
+    VkBufferCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT |
                  VK_BUFFER_CREATE_SPARSE_ALIASED_BIT,
@@ -2040,6 +2046,7 @@ BD12Buffer *bd12_buffer_create_sparse(BD12Device *device, VkDeviceSize size)
         .usage = buffer_usage(),
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE
     };
+    BD12_SHARE(info);
     if (device->vk.CreateBuffer(device->device, &info, NULL, &buffer->buffer) != VK_SUCCESS) goto fail;
     VkMemoryRequirements requirements;
     device->vk.GetBufferMemoryRequirements(device->device, buffer->buffer, &requirements);
@@ -2282,24 +2289,25 @@ BD12Queue *bd12_queue_create(BD12Device *device) { return bd12_queue_create_at(d
 
 /* The prebuilt barrier command buffer for BD12_LIST_BARRIER_SUBMIT (simultaneous use: every queue of the family
  * submits the same one), or VK_NULL_HANDLE in the other modes. */
-static VkCommandBuffer submit_barrier(BD12Device *device)
+static VkCommandBuffer submit_barrier(BD12Device *device, uint32_t family)
 {
     if (bd12_list_barrier_mode() != BD12_LIST_BARRIER_SUBMIT) return VK_NULL_HANDLE;
-    VkCommandBuffer cb = __atomic_load_n(&device->submit_barrier_cb, __ATOMIC_ACQUIRE);
+    VkCommandBuffer cb = __atomic_load_n(&device->submit_barrier_cb[family], __ATOMIC_ACQUIRE);
     if (cb) return cb;
     pthread_mutex_lock(&device->submit_barrier_lock);
-    if (!device->submit_barrier_cb) {
+    if (!device->submit_barrier_cb[family]) {
         const VkCommandPoolCreateInfo pool = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-                                               .queueFamilyIndex = device->queue_family };
-        if (!device->submit_barrier_pool &&
-            device->vk.CreateCommandPool(device->device, &pool, NULL, &device->submit_barrier_pool) != VK_SUCCESS)
-            device->submit_barrier_pool = VK_NULL_HANDLE;
+                                               .queueFamilyIndex = family == 1 ? device->compute_family :
+                                                                   family == 2 ? device->copy_family : device->queue_family };
+        if (!device->submit_barrier_pool[family] &&
+            device->vk.CreateCommandPool(device->device, &pool, NULL, &device->submit_barrier_pool[family]) != VK_SUCCESS)
+            device->submit_barrier_pool[family] = VK_NULL_HANDLE;
         const VkCommandBufferAllocateInfo allocate = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-                                                       .commandPool = device->submit_barrier_pool,
+                                                       .commandPool = device->submit_barrier_pool[family],
                                                        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
                                                        .commandBufferCount = 1 };
         VkCommandBuffer made = VK_NULL_HANDLE;
-        if (device->submit_barrier_pool &&
+        if (device->submit_barrier_pool[family] &&
             device->vk.AllocateCommandBuffers(device->device, &allocate, &made) == VK_SUCCESS) {
             const VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                                                      .flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT };
@@ -2316,10 +2324,10 @@ static VkCommandBuffer submit_barrier(BD12Device *device)
             device->vk.BeginCommandBuffer(made, &begin);
             device->vk.CmdPipelineBarrier2(made, &dependency);
             if (device->vk.EndCommandBuffer(made) == VK_SUCCESS)
-                __atomic_store_n(&device->submit_barrier_cb, made, __ATOMIC_RELEASE);
+                __atomic_store_n(&device->submit_barrier_cb[family], made, __ATOMIC_RELEASE);
         }
     }
-    cb = device->submit_barrier_cb;
+    cb = device->submit_barrier_cb[family];
     pthread_mutex_unlock(&device->submit_barrier_lock);
     return cb;
 }
@@ -2362,8 +2370,12 @@ VkResult bd12_queue_submit(BD12Queue *queue, BD12CmdList *const *lists,
         }
     }
     const uint32_t extra_waits = zero_wait ? 1u : 0u;
-    const VkCommandBuffer order_barrier = submit_barrier(device);
+    const VkCommandBuffer order_barrier = submit_barrier(device, queue->index < 3 ? queue->index : 0);
     if (order_barrier) ++command_count;
+    VkCommandBuffer time_begin = VK_NULL_HANDLE, time_end = VK_NULL_HANDLE;   /* BEER_BD12_TIMELINE */
+    const int timed = command_count && bd12_timeline_wrap(queue, command_count, waits, wait_count, signals, signal_count,
+                                                          &time_begin, &time_end);
+    if (timed) command_count += 2;
     const uint32_t total = command_count + wait_count + extra_waits + signal_count;
     /* One allocation holds all three info arrays. */
     size_t bytes = command_count * sizeof(VkCommandBufferSubmitInfo) +
@@ -2377,6 +2389,8 @@ VkResult bd12_queue_submit(BD12Queue *queue, BD12CmdList *const *lists,
         (command_infos + command_count);
     VkSemaphoreSubmitInfo *signal_infos = wait_infos + wait_count + extra_waits;
     uint32_t at = 0;
+    if (timed) command_infos[at++] = (VkCommandBufferSubmitInfo){ .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+                                                                  .commandBuffer = time_begin };
     for (uint32_t i = 0; i < list_count; ++i) {
         const BD12CmdList *list = lists[i];
         if (!list->command_buffer_count) {
@@ -2396,6 +2410,8 @@ VkResult bd12_queue_submit(BD12Queue *queue, BD12CmdList *const *lists,
     if (order_barrier)   /* after the lists: their writes are visible to every later submission and the host */
         command_infos[at++] = (VkCommandBufferSubmitInfo){ .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
                                                            .commandBuffer = order_barrier };
+    if (timed) command_infos[at++] = (VkCommandBufferSubmitInfo){ .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+                                                                  .commandBuffer = time_end };
     for (uint32_t i = 0; i < wait_count; ++i)
         wait_infos[i] = (VkSemaphoreSubmitInfo){
             .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,

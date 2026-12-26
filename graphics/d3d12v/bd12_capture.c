@@ -319,7 +319,7 @@ static void image_barrier(BD12CmdList *list, VkImage image, VkImageLayout from, 
     };
     const VkDependencyInfo dep = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1,
                                    .pImageMemoryBarriers = &b };
-    list->device->vk.CmdPipelineBarrier2(list->command_buffer, &dep);
+    bd12_cmd_pipeline_barrier(list, &dep);
 }
 
 /* One colour image (mip, layer) into host memory for the frame breakdown, reduced by `down` on the GPU first (a
@@ -421,10 +421,177 @@ static void capture_color(BD12CmdList *list, const BD12Image *im, uint32_t mip, 
     if (tmp) { device->vk.DestroyImage(device->device, tmp, NULL); device->vk.FreeMemory(device->device, memory, NULL); }
 }
 
+/* Frame breakdown: whole 3D images, at full precision. A shader that indexes the heap directly (UE5, SM 6.6) leaves no
+ * list of what it reads, so every live 3D UAV image of the wanted size is saved. The size is the one whose texel count
+ * equals the last W x 1 x 1 DispatchRays (UE5's ray traced fog shadows launch one ray per fog cell). */
+#define MAX_VOLUMES 512
+static BD12Image *g_volumes[MAX_VOLUMES];
+static pthread_mutex_t g_volume_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_volume_texels;
+void bd12_capture_volume_live(BD12Image *image, int live)
+{
+    if (image->desc.type != VK_IMAGE_TYPE_3D || !image->desc.allow_uav) return;
+    pthread_mutex_lock(&g_volume_lock);
+    for (uint32_t i = 0; i < MAX_VOLUMES; ++i)
+        if (g_volumes[i] == (live ? NULL : image)) { g_volumes[i] = live ? image : NULL; break; }
+    pthread_mutex_unlock(&g_volume_lock);
+}
+
+static uint64_t volume_texels(const BD12Image *im)
+{
+    return (uint64_t)im->desc.width * im->desc.height * im->desc.depth_or_layers;
+}
+
+static void capture_volumes(BD12CmdList *list, const char *tag)
+{
+    const uint64_t want = __atomic_load_n(&g_volume_texels, __ATOMIC_RELAXED);
+    if (!want) return;
+    bd12_cmd_end_rendering(list);
+    bd12_cmd_global_barrier(list);
+    pthread_mutex_lock(&g_volume_lock);
+    for (uint32_t i = 0; i < MAX_VOLUMES; ++i) {
+        const BD12Image *im = g_volumes[i];
+        if (!im || volume_texels(im) != want || !__atomic_load_n(&im->initialized, __ATOMIC_ACQUIRE)) continue;
+        uint32_t block = 0;
+        bd12_format_block(im->desc.format, VK_IMAGE_ASPECT_COLOR_BIT, NULL, NULL, &block);
+        const VkDeviceSize size = want * block;
+        if (!size || size > (16ull << 20)) continue;
+        BD12Buffer *rb = bd12_buffer_create_committed(list->device, BD12_HEAP_READBACK, size);
+        if (!rb) continue;
+        const VkBufferImageCopy region = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            .imageExtent = { im->desc.width, im->desc.height, im->desc.depth_or_layers } };
+        list->device->vk.CmdCopyImageToBuffer(list->command_buffer, im->image, VK_IMAGE_LAYOUT_GENERAL, rb->buffer, 1, &region);
+        pthread_mutex_lock(&g_lock);
+        if (g_cap_count < MAX_CAPTURES) {
+            Capture *c = &g_caps[g_cap_count++];
+            memset(c, 0, sizeof(*c));
+            c->readback = rb; c->size = size;
+            snprintf(c->name, sizeof(c->name), "vol_%s_i%03u_%ux%ux%u_vk%u", tag, i, im->desc.width, im->desc.height,
+                     im->desc.depth_or_layers, (unsigned)im->desc.format);
+            rb = NULL;
+        }
+        pthread_mutex_unlock(&g_lock);
+        if (rb) bd12_buffer_destroy(rb);
+    }
+    pthread_mutex_unlock(&g_volume_lock);
+    bd12_cmd_global_barrier(list);
+}
+
+void bd12_capture_rays_step(BD12CmdList *list, const uint32_t dims[3])
+{
+    if (dims[1] != 1 || dims[2] != 1) return;
+    __atomic_store_n(&g_volume_texels, dims[0], __ATOMIC_RELAXED);
+    if (!frame_mode_active(1)) return;
+    char tag[32];
+    snprintf(tag, sizeof(tag), "rays%04u", __atomic_add_fetch(&g_step_seq, 1, __ATOMIC_RELAXED));
+    capture_volumes(list, tag);
+}
+
+/* Dispatch recorder (control command gfx_dispatch_rec: hash, dir, count): after a dispatch of one compute shader, saves
+ * what it read and wrote: root constants, root CBVs/SRVs, and the first slots of every descriptor table (buffers, and
+ * mip 0 of images). It takes `count` samples, each from another frame. Nothing is recorded before the dispatch, so a
+ * missing dependency ahead of it still shows. */
+static char g_rec_dir[512];
+static uint64_t g_rec_hash;
+static _Atomic int g_rec_left;
+static int g_rec_sample;
+int bd12_dispatch_rec_request(const char *dir, uint64_t hash, int count)
+{
+    if (!dir || !*dir || !hash || count < 1 || g_rec_left > 0 || g_frame_state == 1) return 0;
+    snprintf(g_rec_dir, sizeof(g_rec_dir), "%s", dir);
+    g_rec_hash = hash;
+    g_rec_sample = 0;
+    g_rec_left = count;
+    return 1;
+}
+
+static void rec_add(BD12Buffer *rb, VkDeviceSize size, const char *name)
+{
+    pthread_mutex_lock(&g_lock);
+    if (g_cap_count < MAX_CAPTURES) {
+        Capture *c = &g_caps[g_cap_count++];
+        memset(c, 0, sizeof(*c));
+        c->readback = rb; c->size = size;
+        snprintf(c->name, sizeof(c->name), "%s", name);
+        rb = NULL;
+    }
+    pthread_mutex_unlock(&g_lock);
+    if (rb) bd12_buffer_destroy(rb);
+}
+
+static void rec_buffer(BD12CmdList *list, const BD12Buffer *b, VkDeviceSize at, VkDeviceSize size, const char *name)
+{
+    if (!b || at >= b->size) return;
+    if (size > b->size - at) size = b->size - at;
+    if (size > (1u << 20)) size = 1u << 20;
+    size &= ~(VkDeviceSize)3;
+    BD12Buffer *rb = size ? bd12_buffer_create_committed(list->device, BD12_HEAP_READBACK, size) : NULL;
+    if (!rb) return;
+    const VkBufferCopy region = { at, 0, size };
+    list->device->vk.CmdCopyBuffer(list->command_buffer, b->buffer, rb->buffer, 1, &region);
+    rec_add(rb, size, name);
+}
+
+static void rec_dispatch(BD12CmdList *list, const BD12BindState *state, uint64_t hash)
+{
+    if (g_rec_left <= 0 || hash != g_rec_hash || g_cap_count || !state || !state->root_signature) return;
+    BD12Device *device = list->device;
+    const int s = g_rec_sample++;
+    const BD12DescriptorHeap *heap = list->heaps[0];
+    char name[160];
+    bd12_cmd_end_rendering(list);
+    bd12_cmd_global_barrier(list);
+    for (uint32_t p = 0; p < state->root_signature->parameter_count; ++p) {
+        const BD12RootParameter *rp = &state->root_signature->parameters[p];
+        const BD12RootArgument *arg = &state->arguments[p];
+        if (rp->type == BD12_ROOT_CONSTANTS) {
+            BD12Buffer *rb = bd12_buffer_create_committed(device, BD12_HEAP_READBACK, sizeof(arg->constants));
+            if (rb && rb->cpu) memcpy(rb->cpu, arg->constants, sizeof(arg->constants));
+            snprintf(name, sizeof(name), "rec%02d_p%02u_const_b%u_s%u", s, p, rp->shader_register, rp->space);
+            if (rb) rec_add(rb, sizeof(arg->constants), name);
+        } else if (rp->type != BD12_ROOT_TABLE) {
+            VkDeviceSize at = 0;
+            const BD12Buffer *b = arg->value ? bd12_va_resolve(device, arg->value, &at) : NULL;
+            snprintf(name, sizeof(name), "rec%02d_p%02u_root%u_r%u_s%u", s, p, (unsigned)rp->type, rp->shader_register, rp->space);
+            rec_buffer(list, b, at, 65536, name);
+        } else if (heap && arg->value >= heap->gpu_base) {
+            const uint64_t first = (arg->value - heap->gpu_base) / BD12_DESCRIPTOR_INCREMENT;
+            for (uint32_t k = 0; k < 24 && first + k < heap->count; ++k) {
+                const BD12Descriptor *d = &heap->descriptors[first + k];
+                if ((d->kind == BD12_DESC_SRV_BUFFER || d->kind == BD12_DESC_UAV_BUFFER) && d->source_buffer) {
+                    snprintf(name, sizeof(name), "rec%02d_p%02u_t%02u_buf_k%u_f%u_fmt%u_off%llu_range%llu_va%llx", s, p, k, d->kind,
+                             d->flags, (unsigned)d->format, (unsigned long long)d->offset, (unsigned long long)d->range,
+                             (unsigned long long)(d->source_buffer->va + d->offset));
+                    rec_buffer(list, d->source_buffer, d->offset, d->range, name);
+                } else if ((d->kind == BD12_DESC_SRV_IMAGE || d->kind == BD12_DESC_UAV_IMAGE) && d->image) {
+                    const BD12Image *im = d->image;
+                    const int is_3d = im->desc.type == VK_IMAGE_TYPE_3D;
+                    const uint32_t depth = is_3d ? im->desc.depth_or_layers : 1;
+                    uint32_t block = 0;
+                    bd12_format_block(im->desc.format, VK_IMAGE_ASPECT_COLOR_BIT, NULL, NULL, &block);
+                    const VkDeviceSize size = (VkDeviceSize)im->desc.width * im->desc.height * depth * block;
+                    if (im->aspect != VK_IMAGE_ASPECT_COLOR_BIT || !block || im->desc.samples > 1 || size > (8u << 20)) continue;
+                    BD12Buffer *rb = bd12_buffer_create_committed(device, BD12_HEAP_READBACK, size);
+                    if (!rb) continue;
+                    const VkBufferImageCopy region = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                                                       .imageExtent = { im->desc.width, im->desc.height, depth } };
+                    device->vk.CmdCopyImageToBuffer(list->command_buffer, im->image, VK_IMAGE_LAYOUT_GENERAL, rb->buffer, 1, &region);
+                    snprintf(name, sizeof(name), "rec%02d_p%02u_t%02u_img_k%u_vk%u_%ux%ux%u", s, p, k, d->kind,
+                             (unsigned)im->desc.format, im->desc.width, im->desc.height, depth);
+                    rec_add(rb, size, name);
+                }
+            }
+        }
+    }
+    bd12_cmd_global_barrier(list);
+    --g_rec_left;
+}
+
 /* Frame breakdown, compute steps: the images a dispatch writes are the UAV images its root signature's descriptor
  * tables reach in the bound heap (heap-indexed SM 6.6 UAVs and root UAVs, which are buffers, are not seen). */
 void bd12_capture_dispatch_step(BD12CmdList *list, const BD12BindState *state, uint64_t hash)
 {
+    if (g_rec_left > 0) rec_dispatch(list, state, hash);
     if (!frame_mode_active(1) || !state || !state->root_signature || !list->heaps[0]) return;
     const BD12RootSignature *rs = state->root_signature;
     const BD12DescriptorHeap *heap = list->heaps[0];
@@ -465,6 +632,10 @@ void bd12_capture_dispatch_step(BD12CmdList *list, const BD12BindState *state, u
         const uint32_t h = im->desc.height >> found[i].mip ? im->desc.height >> found[i].mip : 1;
         (void)w; (void)h;
         char prefix[64];
+        if (im->desc.type == VK_IMAGE_TYPE_3D && !i && volume_texels(im) == __atomic_load_n(&g_volume_texels, __ATOMIC_RELAXED)) {
+            snprintf(prefix, sizeof(prefix), "cs%04u", step);
+            capture_volumes(list, prefix);
+        }
         if (im->desc.type == VK_IMAGE_TYPE_3D) {   /* up to 8 evenly spaced depth slices */
             const uint32_t depth = im->desc.depth_or_layers >> found[i].mip ? im->desc.depth_or_layers >> found[i].mip : 1;
             const uint32_t slices = depth < 8 ? depth : 8;
@@ -791,7 +962,7 @@ static int rt_write_ppm(const Capture *c, const char *dir)
 void bd12_capture_flush(void)
 {
     const int frame = g_frame_state == 1;
-    const char *dir = frame ? g_frame_dir : getenv("BEER_BD12_CAPTURE_DIR");
+    const char *dir = frame ? g_frame_dir : g_rec_dir[0] ? g_rec_dir : getenv("BEER_BD12_CAPTURE_DIR");
     if (!dir) return;
     g_rt_bytes = 0;
     seen_count = 0;
@@ -957,7 +1128,7 @@ void bd12_srv_dump_list_end(BD12CmdList *list)
         };
         VkDependencyInfo dep = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1,
                                  .pImageMemoryBarriers = &to };
-        device->vk.CmdPipelineBarrier2(list->command_buffer, &dep);
+        bd12_cmd_pipeline_barrier(list, &dep);
         const VkBufferImageCopy region = { 0, 0, 0, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, layers }, { 0, 0, 0 },
                                            { w, h, depth } };
         device->vk.CmdCopyImageToBuffer(list->command_buffer, im->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -968,7 +1139,7 @@ void bd12_srv_dump_list_end(BD12CmdList *list)
         back.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
         back.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; back.newLayout = e->layout;
         dep.pImageMemoryBarriers = &back;
-        device->vk.CmdPipelineBarrier2(list->command_buffer, &dep);
+        bd12_cmd_pipeline_barrier(list, &dep);
     }
     t_srv_pending.n = 0;
     t_srv_pending.list = NULL;

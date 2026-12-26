@@ -329,6 +329,58 @@ static uint32_t resource_type(dxil_spv_resource_kind kind)
     }
 }
 
+/* Binding numbers of ray tracing registers: one per (kind of descriptor, space, register), first come first served inside
+ * the kind's block. The game compiles on many threads, so the order differs from launch to launch; the numbers are kept in
+ * BEER_CACHE_DIR/rtregisters-<program>.txt so that a shader is the same SPIR-V, and in the driver's cache, every time (PBZ
+ * rebuilt ~250 of its 412 ray tracing libraries on some launches, 10 s of 18 cores). Returns BEER_RT_BLOCK when full. */
+static uint32_t rt_register_slot(uint32_t kind, uint32_t space, uint32_t reg)
+{
+    static struct { uint32_t space, reg; } table[BEER_RT_BLOCKS][BEER_RT_BLOCK];
+    static uint32_t used[BEER_RT_BLOCKS];
+    static char path[640];
+    static int loaded;
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lock);
+    if (!loaded) {
+        loaded = 1;
+        const char *root = getenv("BEER_CACHE_DIR"), *guest = getenv("BEER_GUEST_EXE");
+        if (root && *root && guest && *guest) {
+            const char *base = guest;
+            for (const char *ch = guest; *ch; ++ch) if (*ch == '/' || *ch == '\\') base = ch + 1;
+            char program[96];
+            size_t n = 0;
+            for (; base[n] && n + 1 < sizeof(program); ++n) {
+                const char ch = base[n];
+                program[n] = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+                             ch == '-' || ch == '_' || ch == '.' ? ch : '_';
+            }
+            program[n] = 0;
+            snprintf(path, sizeof(path), "%s/rtregisters-%s.txt", root, program);
+            FILE *f = fopen(path, "r");
+            unsigned k, sp, rg, total = 0;
+            while (f && fscanf(f, "%u %u %u", &k, &sp, &rg) == 3) {
+                if (k >= BEER_RT_BLOCKS || used[k] >= BEER_RT_BLOCK) continue;
+                table[k][used[k]].space = sp;
+                table[k][used[k]++].reg = rg;
+                ++total;
+            }
+            if (f) fclose(f);
+            fprintf(stderr, "[DXIL] ray tracing registers: %u numbers kept from earlier launches (%s)\n", total, path);
+        }
+    }
+    uint32_t k = 0;
+    while (k < used[kind] && !(table[kind][k].space == space && table[kind][k].reg == reg)) ++k;
+    if (k == used[kind] && k < BEER_RT_BLOCK) {
+        table[kind][k].space = space;
+        table[kind][k].reg = reg;
+        ++used[kind];
+        FILE *f = path[0] ? fopen(path, "a") : NULL;
+        if (f) { fprintf(f, "%u %u %u\n", kind, space, reg); fclose(f); }
+    }
+    pthread_mutex_unlock(&lock);
+    return k;
+}
+
 /* Returns the binding assigned to (type, space, register); allocates one the
  * first time a register is seen. */
 /* `ssbo`: 1/0 = a raw or structured buffer bound as a storage buffer / anything else; -1 = not asked. The libraries
@@ -377,30 +429,22 @@ static uint32_t assign(Collect *c, uint32_t type, const dxil_spv_d3d_binding *d,
          * above the packed ones. */
         static int fixed = -1;
         if (fixed < 0) {   /* BEER_BD12_RT_STABLE_CODE=1 alone: the same code everywhere, without capture/replay */
-            const char *v = getenv("BEER_BD12_RT_HANDLE_REPLAY"), *w = getenv("BEER_BD12_RT_STABLE_CODE");
-            fixed = (v && *v == '1') || (w && *w == '1');
+            const char *v = getenv("BEER_BD12_RT_HANDLE_REPLAY"), *w = getenv("BEER_BD12_RT_STABLE_CODE"),
+                       *l = getenv("BEER_BD12_RT_LIBRARIES");
+            fixed = (v && *v == '1') || (w && *w == '1') || (l && *l == '1');
         }
         if (fixed && c->words_per_stage == RT_PUSH_WORDS && !c->rl) {
-            /* One number per (class, space, register, mode) for the whole process, first come first served: small and
-             * close together (numbers packed from the register bits were sparse, and NVIDIA then took seconds per
-             * pipeline). Past the table, the running number above it. */
-            enum { FIXED_BINDINGS = 1024 };
-            static struct { uint32_t type, space, reg, ssbo; } table[FIXED_BINDINGS];
-            static uint32_t used;
-            static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-            pthread_mutex_lock(&lock);
-            uint32_t k = 0;
-            const uint32_t mode = ssbo > 0 ? 1u : 0u;
-            for (; k < used; ++k)
-                if (table[k].type == type && table[k].space == d->register_space && table[k].reg == d->register_index &&
-                    table[k].ssbo == mode) break;
-            if (k == used && used < FIXED_BINDINGS) {
-                table[used].type = type; table[used].space = d->register_space; table[used].reg = d->register_index;
-                table[used].ssbo = mode;
-                ++used;
-            }
-            pthread_mutex_unlock(&lock);
-            e->binding = k < FIXED_BINDINGS ? 0x100u + k : e->binding + FIXED_BINDINGS;
+            /* One number per (kind of descriptor, space, register) for the program (rt_register_slot). Past the block,
+             * a running number above all blocks. These numbers are final. */
+            const int buffer = e->resource_type == BEER_D3D12_SHADER_RESOURCE_BUFFER;
+            const uint32_t kind = type == BEER_D3D12_SHADER_DESCRIPTOR_CBV ? BEER_RT_CBV :
+                                  type == BEER_D3D12_SHADER_DESCRIPTOR_SAMPLER ? BEER_RT_SAMPLER :
+                                  type == BEER_D3D12_SHADER_DESCRIPTOR_UAV ?
+                                      (e->ssbo ? BEER_RT_UAV_SSBO : buffer ? BEER_RT_UAV_TEXEL : BEER_RT_UAV_IMAGE) :
+                                  e->resource_type == BEER_D3D12_SHADER_RESOURCE_ACCEL ? BEER_RT_ACCEL :
+                                  e->ssbo ? BEER_RT_SRV_SSBO : buffer ? BEER_RT_SRV_TEXEL : BEER_RT_SRV_IMAGE;
+            const uint32_t k = rt_register_slot(kind, d->register_space, d->register_index);
+            e->binding = k < BEER_RT_BLOCK ? kind * BEER_RT_BLOCK + k : e->binding + BEER_RT_BLOCKS * BEER_RT_BLOCK;
         }
     }
     if (d->range_size == 1) e->count = 1;
@@ -504,8 +548,9 @@ static int assign_bindless_class(Collect *c, uint32_t type, const dxil_spv_d3d_b
          * the process (first come, first served over all of them), for the reason given in assign(). */
         static int fixed = -1;
         if (fixed < 0) {   /* BEER_BD12_RT_STABLE_CODE=1 alone: the same code everywhere, without capture/replay */
-            const char *v = getenv("BEER_BD12_RT_HANDLE_REPLAY"), *w = getenv("BEER_BD12_RT_STABLE_CODE");
-            fixed = (v && *v == '1') || (w && *w == '1');
+            const char *v = getenv("BEER_BD12_RT_HANDLE_REPLAY"), *w = getenv("BEER_BD12_RT_STABLE_CODE"),
+                       *l = getenv("BEER_BD12_RT_LIBRARIES");
+            fixed = (v && *v == '1') || (w && *w == '1') || (l && *l == '1');
         }
         if (fixed && c->words_per_stage == RT_PUSH_WORDS && !c->rl) {
             static struct { uint32_t type, space, reg, heap_class; } table[RT_PUSH_WORDS];

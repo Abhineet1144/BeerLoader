@@ -350,11 +350,122 @@ void bd12_gpuprof_report(void)
     for (int i = 0; i < (runs_mode() ? 45 : 20) && snapshot[i].calls; ++i) {
         const uint32_t kind = (uint32_t)(snapshot[i].tag >> 56);
         const char *name = kind < 10 ? names[kind] : kind == 100 ? "dispatch" : kind == 101 ? "dispatch-ind" : kind == 102 ? "cuda" :
-                           kind == 200 ? "as-build" : kind == 201 ? "as-copy" : kind == 240 ? "list-as" :
+                           kind == 200 ? "as-build" : kind == 201 ? "as-copy" : kind == 202 ? "rays" : kind == 240 ? "list-as" :
                            kind == 241 ? "list-dlss" : kind == 242 ? "list-draws" : kind == 243 ? "list-compute" :
                            kind == 244 ? "list-empty" : "other";
         fprintf(stderr, "[GPU PROF]   %5.1f%% %8.2f ms %7llu x %-12s %014llx\n", total ? 100.0 * snapshot[i].ns / total : 0,
                 snapshot[i].ns / 1e6, (unsigned long long)snapshot[i].calls, name,
                 (unsigned long long)(snapshot[i].tag & 0x00ffffffffffffffull));
     }
+}
+
+/* Submission timeline (BEER_BD12_TIMELINE=1) ------------------------------------------------------------------------
+ * Two small command buffers around every submission write the GPU time it starts and ends. All queue families count the
+ * same clock, so the file shows where queues overlap, where one waits for another, and where the GPU has nothing. */
+#define TL_SLOTS 4096u
+typedef struct {
+    uint64_t cpu_ns, wait_sem[8], wait_value[8], signal_sem[4], signal_value[4];
+    uint32_t queue, lists, waits, signals, used;
+} TimelineSlot;
+static struct {
+    BD12Device *device;
+    VkQueryPool queries;
+    VkCommandPool pool[3];
+    VkCommandBuffer cb[3][TL_SLOTS][2];
+    TimelineSlot slot[TL_SLOTS];
+    uint64_t next;
+} *g_tl;
+static pthread_mutex_t g_tl_create = PTHREAD_MUTEX_INITIALIZER;
+
+int g_bd12_timeline_live = -1;   /* gfx_timeline {"on":0/1} switches it while a game runs */
+static int timeline_on(void)
+{
+    if (g_bd12_timeline_live < 0) { const char *v = getenv("BEER_BD12_TIMELINE"); g_bd12_timeline_live = v && *v && strcmp(v, "0"); }
+    return g_bd12_timeline_live;
+}
+
+int bd12_timeline_wrap(BD12Queue *queue, uint32_t lists, const BD12FenceOp *waits, uint32_t wait_count,
+                       const BD12FenceOp *signals, uint32_t signal_count, VkCommandBuffer *begin, VkCommandBuffer *end)
+{
+    if (!timeline_on() || queue->index > 2) return 0;
+    BD12Device *device = queue->device;
+    pthread_mutex_lock(&g_tl_create);
+    if (!g_tl) {
+        g_tl = calloc(1, sizeof(*g_tl));
+        const VkQueryPoolCreateInfo info = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                                             .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = TL_SLOTS * 2 };
+        if (!g_tl || device->vk.CreateQueryPool(device->device, &info, NULL, &g_tl->queries) != VK_SUCCESS) {
+            free(g_tl);
+            g_tl = NULL;
+            pthread_mutex_unlock(&g_tl_create);
+            return 0;
+        }
+        g_tl->device = device;
+        device->vk.ResetQueryPool(device->device, g_tl->queries, 0, TL_SLOTS * 2);
+    }
+    const uint32_t q = queue->index, s = (uint32_t)(g_tl->next % TL_SLOTS);
+    if (!g_tl->pool[q]) {
+        const VkCommandPoolCreateInfo pool = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex =
+            q == 1 ? device->compute_family : q == 2 ? device->copy_family : device->queue_family };
+        if (device->vk.CreateCommandPool(device->device, &pool, NULL, &g_tl->pool[q]) != VK_SUCCESS) g_tl->pool[q] = VK_NULL_HANDLE;
+    }
+    VkCommandBuffer *cb = g_tl->cb[q][s];
+    if (!cb[0] && g_tl->pool[q]) {
+        const VkCommandBufferAllocateInfo allocate = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .commandPool = g_tl->pool[q], .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 2 };
+        const VkCommandBufferBeginInfo info = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+        if (device->vk.AllocateCommandBuffers(device->device, &allocate, cb) == VK_SUCCESS)
+            for (uint32_t e = 0; e < 2; ++e) {
+                device->vk.BeginCommandBuffer(cb[e], &info);
+                device->vk.CmdWriteTimestamp2(cb[e], e ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                                              g_tl->queries, s * 2 + e);
+                device->vk.EndCommandBuffer(cb[e]);
+            }
+        else cb[0] = VK_NULL_HANDLE;
+    }
+    const int ok = cb[0] != VK_NULL_HANDLE;
+    if (ok) {
+        ++g_tl->next;
+        /* Thousands of submissions old by now: finished. */
+        device->vk.ResetQueryPool(device->device, g_tl->queries, s * 2, 2);
+        TimelineSlot *t = &g_tl->slot[s];
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        *t = (TimelineSlot){ .cpu_ns = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec, .queue = q, .lists = lists,
+                             .waits = wait_count < 8 ? wait_count : 8, .signals = signal_count < 4 ? signal_count : 4, .used = 1 };
+        for (uint32_t i = 0; i < t->waits; ++i) { t->wait_sem[i] = (uint64_t)waits[i].fence->semaphore; t->wait_value[i] = waits[i].value; }
+        for (uint32_t i = 0; i < t->signals; ++i) { t->signal_sem[i] = (uint64_t)signals[i].fence->semaphore; t->signal_value[i] = signals[i].value; }
+        *begin = cb[0];
+        *end = cb[1];
+    }
+    pthread_mutex_unlock(&g_tl_create);
+    return ok;
+}
+
+/* One line per finished submission of the newest three quarters of the ring: queue, GPU start and end (ns), CPU submit
+ * time (ns), command buffers, then w:<semaphore>:<value> and s:<semaphore>:<value>. */
+int bd12_timeline_write(const char *path)
+{
+    if (!g_tl || !path || !path[0]) return -1;
+    FILE *f = fopen(path, "w");
+    if (!f) return -1;
+    int written = 0;
+    pthread_mutex_lock(&g_tl_create);
+    const uint64_t newest = g_tl->next, first = newest > TL_SLOTS * 3 / 4 ? newest - TL_SLOTS * 3 / 4 : 0;
+    const double period = g_bd12_timestamp_period > 0 ? g_bd12_timestamp_period : 1.0;
+    for (uint64_t n = first; n < newest; ++n) {
+        const uint32_t s = (uint32_t)(n % TL_SLOTS);
+        const TimelineSlot *t = &g_tl->slot[s];
+        uint64_t r[2];
+        if (!t->used || g_tl->device->vk.GetQueryPoolResults(g_tl->device->device, g_tl->queries, s * 2, 2, sizeof(r), r, 8,
+                                                             VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) continue;
+        fprintf(f, "%u %.0f %.0f %llu %u", t->queue, r[0] * period, r[1] * period, (unsigned long long)t->cpu_ns, t->lists);
+        for (uint32_t i = 0; i < t->waits; ++i) fprintf(f, " w:%llx:%llu", (unsigned long long)t->wait_sem[i], (unsigned long long)t->wait_value[i]);
+        for (uint32_t i = 0; i < t->signals; ++i) fprintf(f, " s:%llx:%llu", (unsigned long long)t->signal_sem[i], (unsigned long long)t->signal_value[i]);
+        fputc('\n', f);
+        ++written;
+    }
+    pthread_mutex_unlock(&g_tl_create);
+    fclose(f);
+    return written;
 }

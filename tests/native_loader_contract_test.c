@@ -3053,8 +3053,45 @@ static void native_startup_contract_tests(void)
     native_file_basic_information_contract_test();
 }
 
+static void dll_thread_notification_header_contract_test(void)
+{
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    assert(page >= 0x804 && page <= INT32_MAX - 0x800);
+    assert(g_guest_dll_count < MAX_GUEST_DLLS);
+    u8 *image = mmap(NULL, page * 2, PROT_READ | PROT_WRITE | PROT_EXEC,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(image != MAP_FAILED);
+    ((DosHdr *)image)->lfanew = 0x80;
+    NtHdrs64 *nt = (NtHdrs64 *)(image + 0x80);
+    nt->opt.entry_rva = (u32)page;
+    /* DllMain stores its notification reason on the second page and returns TRUE. */
+    u8 entry[] = {0x89, 0x91, 0, 0, 0, 0, 0xb8, 1, 0, 0, 0, 0xc3};
+    const u32 reason_rva = (u32)page + 0x800;
+    memcpy(entry + 2, &reason_rva, sizeof(reason_rva));
+    memcpy(image + page, entry, sizeof(entry));
+    u32 *reason = (u32 *)(image + reason_rva);
+    const int index = g_guest_dll_count++;
+    GuestDll *dll = &g_guest_dlls[index];
+    *dll = (GuestDll){ .name = "notification-fixture.dll", .image = image, .image_size = page * 2 };
+    guest_dll_initialize_one(dll);
+    assert(*reason == 1);
+    assert(mprotect(image, page, PROT_NONE) == 0);
+    guest_dll_notify_thread(2);
+    assert(*reason == 2);
+    guest_dll_notify_thread(3);
+    assert(*reason == 3);
+    --g_guest_dll_count;
+    memset(dll, 0, sizeof(*dll));
+    assert(munmap(image, page * 2) == 0);
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "--dll-notification-contract")) {
+        dll_thread_notification_header_contract_test();
+        puts("DLL thread notification contract: PASS");
+        return 0;
+    }
     if (argc == 6 && !strcmp(argv[1], "--handle-list-child")) {
         process_handle_list_child(strtoull(argv[2], NULL, 16), strtoull(argv[3], NULL, 16),
                                   atoi(argv[4]), atoi(argv[5]));
@@ -3072,6 +3109,7 @@ int main(int argc, char **argv)
     }
     static_import_search_contract_test();
     native_startup_contract_tests();
+    dll_thread_notification_header_contract_test();
     if (argc == 2 && !strcmp(argv[1], "--startup-contracts")) {
         g_tramp = mmap(NULL, (size_t)MAX_STUBS * THUNK_SZ, PROT_READ | PROT_WRITE | PROT_EXEC,
                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

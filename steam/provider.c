@@ -560,6 +560,13 @@ static void on_message(void *context, uint32_t emsg, const uint8_t *body, size_t
             emit_state(NULL);
         }
     } else if (emsg == 0 || emsg == EMSG_CLIENT_LOGGED_OFF) {
+        if (emsg == EMSG_CLIENT_LOGGED_OFF) {
+            PbField f;
+            if (pb_find(body, len, 1, &f) && f.type == PB_VARINT)
+                fprintf(stderr, "[STEAM] server signed off session (EResult %d)\n", (int)(int32_t)f.value);
+            else
+                fprintf(stderr, "[STEAM] server signed off session (no EResult)\n");
+        }
         pthread_mutex_lock(&g.lock);
         if (g.state == STATE_SIGNED_IN) g.lost = 1;
         pthread_cond_broadcast(&g.changed);
@@ -574,12 +581,24 @@ static int ensure_connected(char *err, size_t errlen)
     return cm_connect(g.cm, err, errlen);
 }
 
+static const char *token_logon_result(int result)
+{
+    /* EResult 5 names a password failure, but this request sent only a token. */
+    return result == ERESULT_INVALID_PASSWORD ? "Steam rejected the session token" : cm_eresult_name(result);
+}
+
 /* Logs on with a refresh token. Returns an EResult; on OK the state is signed in. */
-static int logon_with(const char *account, const char *refresh_token)
+static int logon_with(const char *account, const char *refresh_token, const char *stage)
 {
     char err[256];
-    if (!ensure_connected(err, sizeof(err))) return ERESULT_NO_CONNECTION;
-    int result = cm_logon(g.cm, account, refresh_token, LOGON_TIMEOUT_MS);
+    if (!ensure_connected(err, sizeof(err))) {
+        fprintf(stderr, "[STEAM] %s token logon: no connection: %s\n", stage, err);
+        return ERESULT_NO_CONNECTION;
+    }
+    int extended_result;
+    int result = cm_logon(g.cm, account, refresh_token, LOGON_TIMEOUT_MS, &extended_result);
+    fprintf(stderr, "[STEAM] %s token logon: %s (EResult %d, extended %d)\n",
+            stage, token_logon_result(result), result, extended_result);
     if (result == ERESULT_OK) {
         pthread_mutex_lock(&g.lock);
         snprintf(g.account, sizeof(g.account), "%s", account);
@@ -617,7 +636,7 @@ static int resume_stored_session(void)
     char *account, *token;
     if (secret_load_session(&account, &token) != 1) return ERESULT_FAIL;
     set_state(STATE_CONNECTING);
-    int result = logon_with(account, token);
+    int result = logon_with(account, token, "saved-session");
     if (token_rejected(result)) secret_clear_session();
     if (result != ERESULT_OK) set_state(STATE_SIGNED_OUT);
     free(account);
@@ -636,6 +655,7 @@ static void *supervisor(void *arg)
         pthread_mutex_unlock(&g.lock);
         set_state(STATE_CONNECTING);
         for (int delay = 2; ; delay = delay < 60 ? delay * 2 : 60) {
+            if (cm_logged_on(g.cm)) { set_state(STATE_SIGNED_IN); break; }   /* signed in by hand meanwhile */
             int result = resume_stored_session();
             if (result == ERESULT_OK || token_rejected(result) || result == ERESULT_FAIL) break;
             set_state(STATE_CONNECTING);
@@ -760,11 +780,14 @@ static void *login_thread(void *arg)
         }
         if (status == 0) continue;
 
-        if (tokens.guard_data) secret_save_guard(tokens.account_name, tokens.guard_data);
-        int stored = secret_save_session(tokens.account_name, tokens.refresh_token);
-        int logon = logon_with(tokens.account_name, tokens.refresh_token);
+        int logon = logon_with(tokens.account_name, tokens.refresh_token, req->qr ? "QR" : "password-flow");
+        int stored = 0;
+        if (logon == ERESULT_OK) {
+            if (tokens.guard_data) secret_save_guard(tokens.account_name, tokens.guard_data);
+            stored = secret_save_session(tokens.account_name, tokens.refresh_token);
+        }
         auth_tokens_free(&tokens);
-        if (logon != ERESULT_OK) { emit_login(req->id, 0, cm_eresult_name(logon)); break; }
+        if (logon != ERESULT_OK) { emit_login(req->id, 0, token_logon_result(logon)); break; }
         emit_login(req->id, 1, NULL);
         if (!stored)
             emit("{\"event\":\"warning\",\"message\":\"No keyring available: you will need to sign in again next time\"}");
@@ -1858,7 +1881,14 @@ static int serve(void)
     pthread_detach(thread);
     pthread_create(&thread, NULL, library_worker, NULL);
     pthread_detach(thread);
-    resume_stored_session();
+    int resumed = resume_stored_session();
+    if (resumed != ERESULT_OK && resumed != ERESULT_FAIL && !token_rejected(resumed)) {
+        /* No network yet (the service often starts at log-in): the supervisor keeps trying. */
+        pthread_mutex_lock(&g.lock);
+        g.lost = 1;
+        pthread_cond_broadcast(&g.changed);
+        pthread_mutex_unlock(&g.lock);
+    }
 
     for (;;) {
         int fd = accept4(listener, NULL, NULL, SOCK_CLOEXEC);

@@ -792,6 +792,14 @@ size_t beer_virtual_query(const void *address, BeerMemoryBasicInformation *info,
     uintptr_t start = 0, end = 0, next = UINTPTR_MAX;
     int read = 0, write = 0, execute = 0, shared = 0;
     memset(info, 0, sizeof(*info));
+    if (value >= 0x7ffe0000u && value < 0x7ffe1000u) {   /* KUSER_SHARED_DATA: one private read-only page (Beer's backing is larger and shared) */
+        info->base_address = info->allocation_base = 0x7ffe0000u;
+        info->region_size = 0x1000;
+        info->state = BEER_MEM_COMMIT;
+        info->protect = info->allocation_protect = BEER_PAGE_READONLY;
+        info->type = BEER_MEM_PRIVATE;
+        return sizeof(*info);
+    }
     /* Inside a VirtualAlloc region every field comes from the allocation table, so /proc/self/maps is not read:
      * parsing it costs thousands of read syscalls per query and holds the kernel's mmap lock while it is generated,
      * stalling every thread that maps memory or faults meanwhile (RE9's streaming thread queries constantly and
