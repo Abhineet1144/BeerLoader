@@ -5,6 +5,7 @@
  * factory's creation result, so a missing WIC crashed the splash thread (Stellar Blade).
  *
  * Decoders: BMP (1/4/8-bit palette, 16-bit 5-5-5, 24-bit, 32-bit; bottom-up or top-down; BI_RGB/BI_BITFIELDS).
+ * PNG: the shared icon decoder's bounded 8-bit, non-interlaced subset.
  * Other containers answer WINCODEC_ERR_COMPONENTNOTFOUND, as Windows does without a codec for them.
  * Every frame is decoded to 32-bit BGRA; the converter writes 32bpp BGR/BGRA/PBGRA/RGBA/PRGBA and 24bpp BGR/RGB.
  * Writable bitmaps: CreateBitmap with 32bpp BGR/BGRA/PBGRA, owned native pixels,
@@ -30,7 +31,7 @@
 #define WIC_E_INSUFFICIENTBUFFER UINT64_C(0x88982f8c)
 #define WIC_E_ALREADYLOCKED      UINT64_C(0x88982f0d)
 
-typedef struct { _Atomic(u32) refs; u32 width, height; u8 *bgra; } WicImage;      /* top-down, 4 bytes/pixel */
+typedef struct { _Atomic(u32) refs; u32 width, height; u8 *bgra; int png; } WicImage; /* top-down, 4 bytes/pixel */
 enum { WIC_FACTORY, WIC_DECODER, WIC_FRAME, WIC_CONVERTER, WIC_BITMAP, WIC_LOCK, WIC_STREAM };
 typedef struct WicObject {
     void **vtbl;
@@ -140,6 +141,31 @@ static u64 wic_decode_bmp(const u8 *data, size_t size, WicImage **out)
             dst[0] = palette[index * 4]; dst[1] = palette[index * 4 + 1]; dst[2] = palette[index * 4 + 2]; dst[3] = 255;
         }
     }
+    *out = image;
+    return 0;
+}
+
+static u64 wic_decode_image(const u8 *data, size_t size, WicImage **out)
+{
+    if (!beer_icon_is_png(data, size)) return wic_decode_bmp(data, size, out);
+    int width, height;
+    if (size >= (256u << 20) || !beer_icon_png_size(data, size, &width, &height)) return WIC_E_BADIMAGE;
+    if (data[24] != 8 || data[28] != 0) return WIC_E_UNSUPPORTEDFORMAT;
+    const size_t pixels = (size_t)width * height;
+    WicImage *image = calloc(1, sizeof(*image));
+    if (!image || !(image->bgra = malloc(pixels * sizeof(u32)))) {
+        free(image);
+        return WIC_E_OUTOFMEMORY;
+    }
+    image->refs = 1;
+    /* The shared decoder writes 0xAARRGGBB, i.e. BGRA bytes on x86. */
+    if (!beer_icon_decode_png_argb(data, size, (u32 *)image->bgra, pixels, &width, &height)) {
+        wic_image_release(image);
+        return WIC_E_BADIMAGE;
+    }
+    image->width = (u32)width;
+    image->height = (u32)height;
+    image->png = 1;
     *out = image;
     return 0;
 }
@@ -384,10 +410,10 @@ wic_bitmap_SetResolution(WicObject *o, double x, double y)
 /* IWICBitmapDecoder. */
 static u64 __attribute__((ms_abi)) wic_decoder_GetContainerFormat(WicObject *o, u8 *format)
 {
-    (void)o;
     if (!format) return WIC_E_INVALIDARG;
     static const u8 bmp[16] = { 0x7e,0xd8,0xf1,0x0a, 0xfe,0xfc, 0x88,0x41, 0xbd,0xeb,0xa7,0x90,0x64,0x71,0xcb,0xe3 };
-    memcpy(format, bmp, 16);                                          /* GUID_ContainerFormatBmp */
+    static const u8 png[16] = { 0xf4,0xfa,0x7c,0x1b, 0x3f,0x71, 0x3c,0x47, 0xbb,0xcd,0x61,0x37,0x42,0x5f,0xae,0xaf };
+    memcpy(format, o->image->png ? png : bmp, 16);
     return 0;
 }
 static u64 __attribute__((ms_abi)) wic_decoder_GetFrameCount(WicObject *o, u32 *count)
@@ -468,7 +494,7 @@ wic_factory_CreateDecoderFromFilename(WicObject *o, const u16 *name, const u8 *v
     fclose(file);
     if (!data) return WIC_E_BADIMAGE;
     WicImage *image = NULL;
-    u64 hr = wic_decode_bmp(data, (size_t)size, &image);
+    u64 hr = wic_decode_image(data, (size_t)size, &image);
     free(data);
     fprintf(stderr, "[WIC] CreateDecoderFromFilename(\"%s\") -> 0x%llx (%ux%u)\n", guest, (unsigned long long)hr,
             image ? image->width : 0, image ? image->height : 0);
@@ -588,7 +614,7 @@ wic_factory_CreateDecoderFromStream(WicObject *o, void *stream, const u8 *vendor
     const u8 *data = wic_stream_bytes(stream, &size, &owned);
     if (!data) return WIC_E_BADIMAGE;
     WicImage *image = NULL;
-    u64 hr = wic_decode_bmp(data, size, &image);
+    u64 hr = wic_decode_image(data, size, &image);
     fprintf(stderr, "[WIC] CreateDecoderFromStream(%zu bytes, magic %02x %02x %02x %02x) -> 0x%llx (%ux%u)\n", size,
             size > 0 ? data[0] : 0, size > 1 ? data[1] : 0, size > 2 ? data[2] : 0, size > 3 ? data[3] : 0,
             (unsigned long long)hr, image ? image->width : 0, image ? image->height : 0);

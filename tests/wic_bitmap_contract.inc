@@ -106,5 +106,43 @@ static void __attribute__((target("sse2"))) wic_bitmap_contract_test(void)
     assert(!memcmp(converted, expected, sizeof(expected)));
     assert(!wic_Release(frame));
     assert(!wic_Release(converter));
+
+    /* 2x1 RGBA PNG with one translucent and one opaque pixel. */
+    static const u8 png[] = {
+        0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,0x00,0x00,0x00,0x0d,
+        0x49,0x48,0x44,0x52,0x00,0x00,0x00,0x02,0x00,0x00,0x00,0x01,
+        0x08,0x06,0x00,0x00,0x00,0xf4,0x22,0x7f,0x8a,0x00,0x00,0x00,
+        0x11,0x49,0x44,0x41,0x54,0x78,0x9c,0x63,0x78,0x96,0xa2,0xd1,
+        0xc0,0x25,0x22,0xf7,0x1f,0x00,0x0f,0x04,0x03,0x2e,0x7a,0x4b,
+        0x62,0x60,0x00,0x00,0x00,0x00,0x49,0x45,0x4e,0x44,0xae,0x42,
+        0x60,0x82,
+    };
+    const u8 png_container[16] = {0xf4,0xfa,0x7c,0x1b,0x3f,0x71,0x3c,0x47,0xbb,0xcd,0x61,0x37,0x42,0x5f,0xae,0xaf};
+    const u8 png_bgra[8] = {40,100,230,128,30,20,10,255};
+    typedef u64 (__attribute__((ms_abi)) *CreateStream)(WicObject *, void **);
+    typedef u64 (__attribute__((ms_abi)) *InitMemory)(WicObject *, const u8 *, u32);
+    typedef u64 (__attribute__((ms_abi)) *DecodeStream)(WicObject *, void *, const u8 *, u32, void **);
+    typedef u64 (__attribute__((ms_abi)) *Frame)(WicObject *, u32, void **);
+    WicObject *stream = NULL, *decoder = NULL;
+    DecodeStream decode_stream = (DecodeStream)factory->vtbl[4];
+    assert(!((CreateStream)factory->vtbl[14])(factory, (void **)&stream));
+    InitMemory init_memory = (InitMemory)stream->vtbl[16];
+    assert(!init_memory(stream, png, sizeof(png)));
+    assert(!decode_stream(factory, stream, NULL, 0, (void **)&decoder) && decoder);
+    assert(!((Format)decoder->vtbl[5])(decoder, returned) && !memcmp(returned, png_container, 16));
+    frame = NULL;
+    assert(!((Frame)decoder->vtbl[13])(decoder, 0, (void **)&frame) && frame);
+    assert(!wic_Release(decoder));
+    u32 png_width = 0, png_height = 0;
+    assert(!((Size)frame->vtbl[3])(frame, &png_width, &png_height) && png_width == 2 && png_height == 1);
+    assert(!((Copy)frame->vtbl[7])(frame, NULL, 8, sizeof(converted), converted));
+    assert(!memcmp(converted, png_bgra, sizeof(png_bgra)));
+    assert(!wic_Release(frame));
+    assert(!wic_Release(stream));
+    assert(!((CreateStream)factory->vtbl[14])(factory, (void **)&stream));
+    assert(!init_memory(stream, png, 32)); /* PNG signature present but header truncated. */
+    decoder = (void *)1;
+    assert(decode_stream(factory, stream, NULL, 0, (void **)&decoder) == WIC_E_BADIMAGE && !decoder);
+    assert(!wic_Release(stream));
     assert(!wic_Release(factory));
 }

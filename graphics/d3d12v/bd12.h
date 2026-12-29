@@ -210,12 +210,18 @@ typedef struct {
     VkDeviceSize base;            /* offset of the heap in `memory` */
     VkDeviceSize align;           /* sub-allocation alignment; 0 = derived from the size (any placed resource) */
     int rebar;                    /* dedicated UPLOAD memory in resizable-BAR VRAM (counted in the ReBAR cap) */
+    int high_priority;            /* BEER_BD12_PAGEABLE: holds a GPU-written image, kept in video memory */
+    int evicted;                  /* the game called Evict on it and has not made it resident again */
+    float game_priority;          /* SetResidencyPriority, 0..1; 0 = not set */
     int accounted;                /* heap_live/heap_bytes already released (queued for the background free) */
     struct BD12HeapTag *reap_next;/* background free queue link (bd12_device.c) */
     int had_accel;                /* an acceleration structure was created in it (AS quarantine on free) */
     struct BD12Buffer *zombies;   /* released placed buffers that held acceleration structures */
     uint64_t quarantine_ns;       /* when its release was deferred */
 } BD12Heap;
+int beer_vulkan_pageable_memory(void);
+/* Residency hints from the game: evict 1 = Evict, 0 = MakeResident, -1 = priority (D3D12_RESIDENCY_PRIORITY). */
+void bd12_heap_residency(BD12Heap *heap, int evict, uint32_t priority);
 
 /* Cached typed views over a buffer range (texel-buffer SRV/UAV descriptors). Unpinned views are freed once no
  * lookup has used them for a number of frames; pinned ones stay while a long-lived descriptor set (a heap mirror
@@ -780,6 +786,7 @@ typedef struct BD12CmdList {
     uint32_t command_buffer_allocated;
 
     int recording;
+    int empty;   /* a D3D12 list that recorded no command yet, only state (bd12_com_list.c); see queue_execute */
     BD12ResolveCacheEntry resolve_cache[2][BD12_RESOLVE_CACHE];   /* [graphics, compute] */
     /* Root arguments last pushed per bind point (bd12_cmd_push_root_arguments), [graphics, compute]. */
     uint64_t root_push_key[2];    /* 0 = nothing valid; else the push-constant compatibility class pushed */

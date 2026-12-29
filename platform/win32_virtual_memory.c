@@ -376,6 +376,19 @@ static BeerAllocation *find_allocation_locked(const void *address)
     return value - (uintptr_t)candidate->base < candidate->size ? candidate : NULL;
 }
 
+int beer_virtual_try_tracked_range(uintptr_t address, uintptr_t *base, size_t *size)
+{
+    if (pthread_mutex_trylock(&g_allocation_mutex) != 0) return -1;
+    const BeerAllocation *allocation = find_allocation_locked((const void *)address);
+    const int found = allocation != NULL;
+    if (found) {
+        *base = (uintptr_t)allocation->base;
+        *size = allocation->size;
+    }
+    pthread_mutex_unlock(&g_allocation_mutex);
+    return found;
+}
+
 uint64_t g_beer_vm_live_bytes;   /* mapped by VirtualAlloc, not yet released */
 
 static int query_proc_map(uintptr_t address, uintptr_t *start, uintptr_t *end,
@@ -404,6 +417,191 @@ static int host_owned_writable_range(uintptr_t base, size_t length)
         at = stop;
     }
     return 1;
+}
+
+/* ---- Placeholders ----
+ * Kept apart from g_allocations because they have no pages to account for: a collector reserves tens of GiB this way,
+ * and a per-page protection table for that would cost tens of MiB. Sorted by base, under g_allocation_mutex. */
+typedef struct { uintptr_t base; size_t size; } BeerPlaceholder;
+static BeerPlaceholder *g_placeholders;
+static size_t g_placeholder_count, g_placeholder_capacity;
+
+/* Index of the placeholder containing `value`, or -1. */
+static ptrdiff_t placeholder_find_locked(uintptr_t value)
+{
+    size_t low = 0, high = g_placeholder_count;
+    while (low < high) {
+        const size_t mid = low + (high - low) / 2;
+        if (g_placeholders[mid].base <= value) low = mid + 1; else high = mid;
+    }
+    return low && value - g_placeholders[low - 1].base < g_placeholders[low - 1].size ? (ptrdiff_t)low - 1 : -1;
+}
+
+/* Room for `more` entries, so that the operations below cannot fail half way. */
+static int placeholder_room_locked(size_t more)
+{
+    if (g_placeholder_count + more <= g_placeholder_capacity) return 1;
+    const size_t capacity = g_placeholder_capacity ? g_placeholder_capacity * 2 : 256;
+    BeerPlaceholder *grown = realloc(g_placeholders, capacity * sizeof(*grown));
+    if (!grown) { errno = ENOMEM; return 0; }
+    g_placeholders = grown;
+    g_placeholder_capacity = capacity;
+    return 1;
+}
+
+static void placeholder_insert_locked(uintptr_t base, size_t size)
+{
+    size_t at = g_placeholder_count;
+    while (at && g_placeholders[at - 1].base > base) { g_placeholders[at] = g_placeholders[at - 1]; --at; }
+    g_placeholders[at] = (BeerPlaceholder){ base, size };
+    ++g_placeholder_count;
+}
+
+static void placeholder_remove_locked(size_t at, size_t count)
+{
+    memmove(&g_placeholders[at], &g_placeholders[at + count], (g_placeholder_count - at - count) * sizeof(*g_placeholders));
+    g_placeholder_count -= count;
+}
+
+static int placeholder_range_valid(const void *address, size_t size)
+{
+    const size_t page = page_size();
+    if (address && size && !((uintptr_t)address & (page - 1)) && !(size & (page - 1)) &&
+        size <= UINTPTR_MAX - (uintptr_t)address) return 1;
+    errno = EINVAL;
+    return 0;
+}
+
+void *beer_placeholder_reserve(void *address, size_t size, size_t alignment)
+{
+    const size_t granularity = 65536;
+    if (alignment < granularity) alignment = granularity;
+    if (!size || (size & (page_size() - 1)) || (alignment & (alignment - 1)) ||
+        ((uintptr_t)address & (granularity - 1)) || size > SIZE_MAX - alignment) { errno = EINVAL; return NULL; }
+    const int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
+    void *mapped;
+    if (address) {
+        mapped = mmap(address, size, PROT_NONE, flags | MAP_FIXED_NOREPLACE, -1, 0);
+        if (mapped != MAP_FAILED && mapped != address) { munmap(mapped, size); errno = EEXIST; return NULL; }
+    } else {
+        mapped = beer_vm_map_bottom_up(size, alignment, PROT_NONE, MAP_NORESERVE);
+        if (mapped == MAP_FAILED) {
+            char *raw = mmap(NULL, size + alignment, PROT_NONE, flags, -1, 0);
+            if (raw == MAP_FAILED) return NULL;
+            char *base = (char *)(((uintptr_t)raw + alignment - 1) & ~(uintptr_t)(alignment - 1));
+            if (base > raw) munmap(raw, (size_t)(base - raw));
+            if (raw + alignment > base) munmap(base + size, (size_t)(raw + alignment - base));
+            mapped = base;
+        }
+    }
+    if (mapped == MAP_FAILED) return NULL;
+    if (!beer_placeholder_put(mapped, size)) { beer_vm_unmap_bottom_up(mapped, size); return NULL; }
+    return mapped;
+}
+
+int beer_placeholder_put(void *address, size_t size)
+{
+    if (!placeholder_range_valid(address, size)) return 0;
+    pthread_mutex_lock(&g_allocation_mutex);
+    const int stored = placeholder_room_locked(1);
+    if (stored) placeholder_insert_locked((uintptr_t)address, size);
+    pthread_mutex_unlock(&g_allocation_mutex);
+    return stored;
+}
+
+int beer_placeholder_take(void *address, size_t size)
+{
+    if (!placeholder_range_valid(address, size)) return 0;
+    pthread_mutex_lock(&g_allocation_mutex);
+    const ptrdiff_t at = placeholder_find_locked((uintptr_t)address);
+    const int exact = at >= 0 && g_placeholders[at].base == (uintptr_t)address && g_placeholders[at].size == size;
+    if (exact) placeholder_remove_locked((size_t)at, 1);
+    pthread_mutex_unlock(&g_allocation_mutex);
+    if (!exact) errno = EINVAL;
+    return exact;
+}
+
+int beer_placeholder_split(void *address, size_t size)
+{
+    if (!placeholder_range_valid(address, size)) return 0;
+    const uintptr_t start = (uintptr_t)address, end = start + size;
+    int done = 0;
+    errno = EINVAL;
+    pthread_mutex_lock(&g_allocation_mutex);
+    const ptrdiff_t at = placeholder_find_locked(start);
+    BeerAllocation *allocation = at < 0 ? find_allocation_locked(address) : NULL;
+    if (at >= 0) {
+        const BeerPlaceholder whole = g_placeholders[at];
+        if (size < whole.size && end <= whole.base + whole.size && placeholder_room_locked(2)) {
+            g_placeholders[at] = (BeerPlaceholder){ start, size };
+            if (whole.base < start) placeholder_insert_locked(whole.base, start - whole.base);
+            if (end < whole.base + whole.size) placeholder_insert_locked(end, whole.base + whole.size - end);
+            done = 1;
+        }
+    } else if (allocation && (uintptr_t)allocation->base == start && allocation->size == size && !allocation->write_watch &&
+               placeholder_room_locked(1) &&
+               mmap(address, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == address) {
+        g_beer_vm_live_bytes -= size;
+        free(allocation->page_protect);
+        remove_allocation_locked(allocation);
+        placeholder_insert_locked(start, size);
+        done = 1;
+    }
+    pthread_mutex_unlock(&g_allocation_mutex);
+    return done;
+}
+
+int beer_placeholder_coalesce(void *address, size_t size)
+{
+    if (!placeholder_range_valid(address, size)) return 0;
+    const uintptr_t start = (uintptr_t)address, end = start + size;
+    pthread_mutex_lock(&g_allocation_mutex);
+    const ptrdiff_t at = placeholder_find_locked(start);
+    size_t count = 0;
+    uintptr_t reached = start;
+    if (at >= 0 && g_placeholders[at].base == start)
+        while (reached < end && (size_t)at + count < g_placeholder_count && g_placeholders[(size_t)at + count].base == reached)
+            reached += g_placeholders[(size_t)at + count++].size;
+    const int done = reached == end && count > 1;
+    if (done) {
+        g_placeholders[at].size = size;
+        placeholder_remove_locked((size_t)at + 1, count - 1);
+    }
+    pthread_mutex_unlock(&g_allocation_mutex);
+    if (!done) errno = EINVAL;
+    return done;
+}
+
+void *beer_placeholder_allocate(void *address, size_t size, uint32_t allocation_type, uint32_t protection)
+{
+    const int host_protection = windows_to_host_protection(protection), commit = (allocation_type & BEER_MEM_COMMIT) != 0;
+    if (host_protection < 0 || !(allocation_type & BEER_MEM_RESERVE) ||
+        (allocation_type & ~(BEER_MEM_RESERVE | BEER_MEM_COMMIT))) { errno = EINVAL; return NULL; }
+    if (!placeholder_range_valid(address, size)) return NULL;
+    const size_t pages = size / page_size();
+    uint32_t *page_protect = calloc(pages, sizeof(*page_protect));
+    if (!page_protect) { errno = ENOMEM; return NULL; }
+    if (commit) for (size_t i = 0; i < pages; ++i) page_protect[i] = protection;
+    void *result = NULL;
+    errno = EINVAL;
+    pthread_mutex_lock(&g_allocation_mutex);
+    const ptrdiff_t at = placeholder_find_locked((uintptr_t)address);
+    if (at >= 0 && g_placeholders[at].base == (uintptr_t)address && g_placeholders[at].size == size &&
+        mmap(address, size, commit ? host_protection : PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == address) {
+        BeerAllocation *slot = insert_allocation_locked(address);
+        if (slot) {
+            slot->base = address; slot->size = size; slot->allocation_protect = protection; slot->page_protect = page_protect;
+            g_beer_vm_live_bytes += size;
+            placeholder_remove_locked((size_t)at, 1);
+            result = address;
+        } else {
+            (void)mmap(address, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+            errno = ENOMEM;
+        }
+    }
+    pthread_mutex_unlock(&g_allocation_mutex);
+    if (!result) free(page_protect);
+    return result;
 }
 
 /* VirtualAlloc(MEM_RESET / MEM_RESET_UNDO) on committed memory (a Beer allocation or host-owned heap memory, see
@@ -597,13 +795,22 @@ void *beer_virtual_alloc_aligned(size_t size, size_t alignment, uint32_t allocat
     return virtual_alloc_aligned(NULL, size, allocation_type, protection, alignment);
 }
 
-static int virtual_free(void *address, size_t size, uint32_t free_type, int allow_host_fallback)
+static int virtual_free(void *address, size_t size, uint32_t free_type, int allow_host_fallback,
+                        size_t *decommitted)
 {
     if (!address) { errno = EINVAL; return 0; }
     if (free_type == BEER_MEM_RELEASE) {
         if (size != 0) { errno = EINVAL; return 0; }
         pthread_mutex_lock(&g_allocation_mutex);
         BeerAllocation *allocation = find_allocation_locked(address);
+        const ptrdiff_t placeholder = allocation ? -1 : placeholder_find_locked((uintptr_t)address);
+        if (placeholder >= 0 && g_placeholders[placeholder].base == (uintptr_t)address) {
+            const size_t placeholder_size = g_placeholders[placeholder].size;
+            placeholder_remove_locked((size_t)placeholder, 1);
+            pthread_mutex_unlock(&g_allocation_mutex);
+            beer_vm_unmap_bottom_up(address, placeholder_size);
+            return 1;
+        }
         if (!allocation || allocation->base != address) {
             pthread_mutex_unlock(&g_allocation_mutex);
             errno = EINVAL;
@@ -675,6 +882,7 @@ static int virtual_free(void *address, size_t size, uint32_t free_type, int allo
             return 0;
         }
     #endif
+        if (decommitted) *decommitted = length;
         pthread_mutex_unlock(&g_allocation_mutex);
         return 1;
     }
@@ -684,12 +892,14 @@ static int virtual_free(void *address, size_t size, uint32_t free_type, int allo
 
 int beer_virtual_free(void *address, size_t size, uint32_t free_type)
 {
-    return virtual_free(address, size, free_type, 1);
+    if (free_type == (BEER_MEM_RELEASE | BEER_MEM_PRESERVE_PLACEHOLDER)) return beer_placeholder_split(address, size);
+    if (free_type == (BEER_MEM_RELEASE | BEER_MEM_COALESCE_PLACEHOLDERS)) return beer_placeholder_coalesce(address, size);
+    return virtual_free(address, size, free_type, 1, NULL);
 }
 
-int beer_virtual_free_tracked(void *address, size_t size, uint32_t free_type)
+int beer_virtual_free_tracked(void *address, size_t size, uint32_t free_type, size_t *decommitted)
 {
-    return virtual_free(address, size, free_type, 0);
+    return virtual_free(address, size, free_type, 0, decommitted);
 }
 
 int beer_virtual_write_watch(void *address, size_t size, int reset,
@@ -833,6 +1043,18 @@ size_t beer_virtual_query(const void *address, BeerMemoryBasicInformation *info,
         }
         return sizeof(*info);
     }
+    const ptrdiff_t placeholder = placeholder_find_locked(value);
+    if (placeholder >= 0) {
+        const BeerPlaceholder found = g_placeholders[placeholder];
+        pthread_mutex_unlock(&g_allocation_mutex);
+        info->base_address = align_down(value, page_size());
+        info->region_size = found.base + found.size - info->base_address;
+        info->allocation_base = found.base;
+        info->allocation_protect = info->protect = BEER_PAGE_NOACCESS;
+        info->state = BEER_MEM_RESERVE;
+        info->type = BEER_MEM_PRIVATE;
+        return sizeof(*info);
+    }
     pthread_mutex_unlock(&g_allocation_mutex);
     if (!query_proc_map(value, &start, &end, &read, &write, &execute, &shared, &next)) {
         size_t page = page_size();
@@ -937,6 +1159,9 @@ void beer_virtual_memory_reset(void)
         munmap(g_allocations[index].base, g_allocations[index].size);
         free(g_allocations[index].page_protect);
     }
+    for (size_t index = 0; index < g_placeholder_count; ++index)
+        munmap((void *)g_placeholders[index].base, g_placeholders[index].size);
+    g_placeholder_count = 0;
     g_allocation_count = 0;
     g_beer_vm_live_bytes = 0;
     pthread_mutex_unlock(&g_allocation_mutex);

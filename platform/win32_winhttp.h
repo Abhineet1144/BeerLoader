@@ -20,6 +20,10 @@ void beer_winhttp_set_caller(uint64_t (*caller)(void));
 
 typedef void (BEER_MSABI *BeerWinHttpStatusCallback)(void *handle, uint64_t context, uint32_t status,
                                                      void *info, uint32_t info_length);
+/* Optional loader bridge for inline callbacks from a private host-call stack. */
+void beer_winhttp_set_callback_invoker(void (*invoke)(BeerWinHttpStatusCallback callback,
+                                                     void *handle, uint64_t context, uint32_t status,
+                                                     void *info, uint32_t length));
 
 void *BEER_MSABI beer_WinHttpOpen(const uint16_t *agent, uint32_t access_type, const uint16_t *proxy,
                                   const uint16_t *bypass, uint32_t flags);

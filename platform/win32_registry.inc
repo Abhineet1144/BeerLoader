@@ -443,7 +443,6 @@ static void reg_seed_locked(void)
     reg_seed_fonts();
     reg_seed_windows_version();
     reg_seed_gaming_services();
-    reg_seed_windows_java();
     reg_seed_vc_runtime();
     reg_seed_nvidia_ngx();
     {   /* Launchers look for their sibling launcher through its install folder: point it at the game directory. */
@@ -509,6 +508,19 @@ static int reg_key_path(u64 key, char *out, size_t cap)
     return 0;
 }
 
+/* Java discovery may touch unrelated mounted volumes. Do not do it for
+ * general registry traffic, including enumeration of the Software parent.
+ * After the first JavaSoft access, the seeded keys enumerate normally. */
+static void reg_seed_java_for_path_locked(const char *path)
+{
+    static int attempted;
+    static const char root[] = "hklm\\software\\javasoft";
+    const size_t len = sizeof(root) - 1;
+    if (attempted || strncmp(path, root, len) || (path[len] && path[len] != '\\')) return;
+    attempted = 1;
+    reg_seed_windows_java();
+}
+
 static int reg_key_exists_locked(const char *path)
 {
     if (!strcmp(path, "hkcu") || !strcmp(path, "hklm") || !strcmp(path, "hkcr")) return 1;
@@ -543,6 +555,7 @@ static u64 reg_open(u64 key, const char *subkey, u64 *result)
     u64 status = 6;                                       /* ERROR_INVALID_HANDLE */
     if (reg_key_path(key, path, sizeof(path))) {
         if (subkey) reg_append_path(path, sizeof(path), subkey);
+        reg_seed_java_for_path_locked(path);
         if (!strncmp(path, "hklm\\system\\currentcontrolset\\control", 37)) reg_seed_display_driver_locked();
         status = 2;                                       /* ERROR_FILE_NOT_FOUND */
         if (g_reg_value_count > 0 && reg_key_exists_locked(path) && result) {
@@ -864,6 +877,7 @@ static u64 reg_create(u64 key, const char *subkey, u64 *result, u32 *disposition
     u64 status = 6;
     if (reg_key_path(key, path, sizeof(path))) {
         if (subkey) reg_append_path(path, sizeof(path), subkey);
+        reg_seed_java_for_path_locked(path);
         const int existed = reg_key_exists_locked(path);
         status = 0;
         if (!existed) status = reg_set_locked(path, "\x01key", 0, NULL, 0);          /* marker value */

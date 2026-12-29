@@ -297,6 +297,40 @@ static u64 __attribute__((ms_abi)) impl_NtWaitForSingleObject(u64 handle, u8 ale
     }
     if (!native_sync_read(&interval, (u64)(uintptr_t)timeout, sizeof(interval))) return NT_STATUS_ACCESS_VIOLATION;
     u64 remaining = interval < 0 ? 0u - (u64)interval : 0;
+    /* Log the copied argument, not guest memory that can change during the
+     * wait. Creator-selected events are traced even for short finite waits. */
+    int trace = 0;
+    struct timespec started;
+    const int eid = event_id_from_handle(handle);
+    const int selected = eid >= 0 && g_events[eid].traced;
+    /* The shared short wait is outside the normal long-wait trace. Capture
+     * only its return, with independent per-thread and process-wide limits. */
+    int short_trace = 0;
+    if (remaining == 2500000u && getenv("BEER_EXIT_CODE_TRACE") && getenv("BEER_EXIT_SHORT_WAIT_TRACE")) {
+        static __thread unsigned thread_count;
+        static atomic_uint short_count;
+        if (thread_count < 4) {
+            ++thread_count;
+            short_trace = atomic_fetch_add_explicit(&short_count, 1, memory_order_relaxed) < 48;
+        }
+    }
+    if (selected || (remaining >= 300000000u && getenv("BEER_NATIVE_LONG_WAIT_TRACE"))) {
+        static atomic_uint selected_count, long_count;
+        trace = selected ? atomic_fetch_add_explicit(&selected_count, 1, memory_order_relaxed) < 96
+                         : atomic_fetch_add_explicit(&long_count, 1, memory_order_relaxed) < 32;
+        if (trace) {
+            const int saved_errno = errno;
+            const u32 saved_error = g_last_error;
+                fprintf(stderr, "[NATIVE-WAIT] begin tid=%u handle=0x%llx relative_100ns=%llu alertable=%u interval_100ns=%lld selected=%d\n",
+                    (unsigned)current_windows_thread_id(), (unsigned long long)handle,
+                    (unsigned long long)remaining, (unsigned)alertable, (long long)interval, selected);
+                dbg_dump_guest_callchain(selected ? "NtWaitForSingleObject-selected" : "NtWaitForSingleObject-long");
+                dbg_dump_exit_code("wait-entry");
+            trace = clock_gettime(CLOCK_MONOTONIC, &started) == 0;
+            g_last_error = saved_error;
+            errno = saved_errno;
+        }
+    }
     for (;;) {
         if (interval > 0) {
             u64 now;
@@ -306,8 +340,42 @@ static u64 __attribute__((ms_abi)) impl_NtWaitForSingleObject(u64 handle, u8 ale
         u64 milliseconds = (remaining + 9999) / 10000;
         const u32 slice = milliseconds >= UINT32_MAX ? UINT32_MAX - 1 : (u32)milliseconds;
         u64 result = impl_WaitForSingleObjectEx(handle, slice, alertable);
-        if (result == UINT32_MAX) return NT_STATUS_INVALID_HANDLE;
-        if (result != 0x102 || milliseconds == slice) return result;
+        if (result == UINT32_MAX) result = NT_STATUS_INVALID_HANDLE;
+        if (result != 0x102 || milliseconds == slice) {
+            if (short_trace) {
+                const int saved_errno = errno;
+                const u32 saved_error = g_last_error;
+                fprintf(stderr, "[EXIT-SHORT-WAIT] tid=%u handle=0x%llx status=0x%llx\n",
+                        (unsigned)current_windows_thread_id(), (unsigned long long)handle,
+                        (unsigned long long)result);
+                dbg_dump_exit_code("short-wait-return");
+                if (interval < 0) dbg_dump_exit_stack();
+                if (result == 0x102 && beer_win32_syscall_frame) {
+                    if (getenv("BEER_EXIT_POST_WAIT_SERVICE"))
+                        beer_win32_syscall_next_observer = dbg_dump_exit_code_frame;
+                    else if (getenv("BEER_EXIT_POST_WAIT_QPC"))
+                        g_exit_post_wait_qpc = 1;
+                }
+                g_last_error = saved_error;
+                errno = saved_errno;
+            }
+            if (trace) {
+                const int saved_errno = errno;
+                const u32 saved_error = g_last_error;
+                struct timespec ended;
+                if (clock_gettime(CLOCK_MONOTONIC, &ended) == 0) {
+                        const s64 elapsed_us = (ended.tv_sec - started.tv_sec) * 1000000LL +
+                                   (ended.tv_nsec - started.tv_nsec) / 1000;
+                        fprintf(stderr, "[NATIVE-WAIT] end tid=%u handle=0x%llx elapsed_us=%lld status=0x%llx\n",
+                            (unsigned)current_windows_thread_id(), (unsigned long long)handle,
+                            (long long)elapsed_us, (unsigned long long)result);
+                        dbg_dump_exit_code("wait-return");
+                }
+                g_last_error = saved_error;
+                errno = saved_errno;
+            }
+            return result;
+        }
         if (interval < 0) remaining -= (u64)slice * 10000;
     }
 }
@@ -367,6 +435,8 @@ impl_NtCreateEvent(u64 *handle, u32 access, const BeerSyncObjectAttributes *inpu
     u64 event = event_alloc(type == 0, initial != 0);
     if (!event) return 0xC000009Au; /* STATUS_INSUFFICIENT_RESOURCES */
     *handle = event;
+    event_trace_use("native-create-named", event_id_from_handle(event),
+                    input && attributes.ObjectName != 0);
     return NT_STATUS_SUCCESS;
 }
 
@@ -474,6 +544,8 @@ static u64 native_suspend_status(void)
 }
 static u64 __attribute__((ms_abi)) impl_NtSuspendThread(u64 thread, u32 *previous)
 {
+    static __thread unsigned traces;
+    beer_thread_walk_trace("NtSuspendThread", &traces);
     g_last_error = 6;
     const u64 count = impl_SuspendThread(thread);
     if ((u32)count == 0xffffffffu) return native_suspend_status();
@@ -497,6 +569,7 @@ static u64 __attribute__((ms_abi)) impl_NtTerminateProcess(u64 process, u32 stat
     if (process == (u64)-1) {
         fprintf(stderr, "[NTPROC] NtTerminateProcess(self, 0x%x) on thread %u\n", status, (unsigned)current_windows_thread_id());
         dbg_dump_guest_callchain("NtTerminateProcess");
+        dbg_dump_exit_code("NtTerminateProcess");
     }
     return impl_TerminateProcess(process, status) ? NT_STATUS_SUCCESS : NT_STATUS_INVALID_HANDLE;
 }

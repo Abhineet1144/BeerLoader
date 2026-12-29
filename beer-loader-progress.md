@@ -1,5 +1,1126 @@
 # Beer Loader — Active Development Context
 
+## FH6 timed shutdown with saved Manager settings (2026-12-28)
+
+Replayed the saved Manager loader arguments and environment from the earlier
+mip-count run (default prefix, configured Steam backend, Xbox services and
+sign-in, shader cache and 30 FPS). Used a bounded user service and passive
+tracing in place of the original Manager scope. No guest code, wait results,
+or launch identity fields were changed. EXE hashes matched on all three runs.
+
+| Run | Last verified stage | Worker wait start / timeout | Teardown and outcome |
+| --- | --- | --- | --- |
+| `fh6-manager-shutdown.2goujnvl` | Start Game; no automated input | 4.576 / 163.654 s | Guest self-termination, code 0, at 164.727 s |
+| `fh6-manager-stage.iy3x5f12` | Driving controls, first sampled at 117.950 s | 4.668 / 198.327 s | Helper at 198.578 s, then SIGSEGV; runner ended at 201.817 s |
+| `fh6-manager-stage.n0w4gqon` | Driving controls, first sampled at 114.799 s | 4.571 / 151.081 s | Helper at 151.333 s; guest self-termination, code 0, at 152.183 s |
+
+- Both controls-screen runs exercised successful fiber creation and switching
+  on thread 13. Neither verified controllable driving. The repeat's fault
+  metadata probe did not reproduce the SIGSEGV; its clean guest exit shows
+  that the crash is not necessary for the timed shutdown.
+- In all three runs, the worker armed its private, initially nonsignaled
+  manual-reset event before Start Game. No signal on that event was logged.
+  The requested intervals (159.078, 193.659 and 146.510 s) returned
+  `STATUS_TIMEOUT` just 59–60 microseconds after the requested duration,
+  then the worker's separate 250 ms wait timed out. In the two controls
+  runs, helper creation was logged at that short wait's return to within
+  1 ms. In the first controls run, the two sibling workers also timed out
+  and traversed the same continuation/fault sequence without exiting the
+  process at those points. This is not an early Beer wait expiry, or a
+  deadline first armed when the controls screen appears.
+- The missing discriminator is the corresponding worker's wait status and
+  follow-up on native Windows during a successful run; the existing Windows
+  captures don't contain it. A successful wait would direct the investigation
+  to the event producer. A timeout without teardown would direct it to the
+  post-wait path. Repeating the same Linux timer measurement cannot decide
+  between those cases. No runtime fix was made in this pass.
+
+## FH6 fiber-local storage isolation (2026-12-28)
+
+- Separated the process-wide FLS index namespace from TLS. Ordinary threads
+  and converted root fibers share the same per-thread FLS values; child
+  fibers have their own values. A generation change invalidates stale values
+  after free/reuse on other threads and suspended fibers. Switching fibers
+  no longer reads or writes TLS. FLS destruction callbacks remain unsupported.
+- The namespace contract failed on the old implementation. The new tests
+  cover overlapping TLS/FLS indexes, conversion both ways, child isolation,
+  and reuse while another thread or fiber still holds the old value.
+  Loader build and full `test-input` passed. The standalone SEH build also
+  needed `_GNU_SOURCE` for the existing `process_vm_readv` diagnostic.
+- `fh6-fls-render-stage.wajfq5yb` captured 62 frames through Beer's renderer.
+  Manual review confirms the Start Game screen and, later, the game's
+  **Invalid Gaming Services Detected** dialog. No automated menu input was
+  sent and no fiber calls were logged, so this is not a stage-matched test of
+  the new FLS code. The direct run did not supply a Steam launch context or
+  the Manager's Xbox services/sign-in settings. Worker 50 still returned
+  `STATUS_TIMEOUT` after 191.481 s and the guest requested self-termination
+  with code 0 (197.416 s total). Two earlier direct runs also timed out, but
+  their screenshot capture failed. The EXE hash matched before and after
+  all three runs. Neither a causal shutdown fix nor driving is established.
+
+## FH6 pre-wait System32 backing-file comparison (2026-12-28)
+
+- Paired thread 8's native file-open results with their paths up to the
+  first worker-50 wait at 4.309 s in `fh6-mapped-name.AxEobacE`.
+  Six distinct System32 paths accounted for 24 successful opens; the
+  other 40 accounted for 200 `STATUS_OBJECT_NAME_NOT_FOUND` returns.
+  No individual path had both outcomes. All 40 failed paths have a
+  same-named backing file in the mounted Windows System32 directory.
+- This verifies an upstream difference in files available to open, not
+  that the guest opened those files on Windows or acted on the missing
+  files in Beer. Any comparison must keep module identity/backing coherent;
+  pretending a Beer-built image was loaded from an unrelated native file
+  would test a different configuration. No file or runtime changes made.
+
+## FH6 shutdown-worker startup caller (2026-12-28)
+
+- Read-only disassembly mapped the live thread-creation return site
+  `img+0x546ca16` to a generic routine at `img+0x546c9d0`. The call at
+  `img+0x546ca11` takes the pointer already stored at offset `0x158` in its
+  source object; the small native-creation wrapper forwards that pointer.
+  It does not compute the role from the wait status or assign a new role.
+- Two startup event-creation stack scans on thread 8 (4.735 and 4.739 s,
+  `fh6-event-handoff-dec27.19floie8`) independently show `img+0x546c843`
+  alongside the worker callback candidates. This is the return after the
+  direct call to the generic routine from `img+0x546c830`, a function that
+  forwards an existing source object. The scans are not stack unwinds.
+  No direct relative call or jump to `img+0x546c830` was found in the
+  on-disk text scan; an indirect call or runtime-generated path remains
+  possible. The other static caller was not corroborated in these stacks.
+- The missing evidence is who initializes the source object, not how long
+  Beer waits or how `NtCreateThreadEx` passes its argument. No game run,
+  game modification, or Beer runtime change in this pass.
+- Compared all nine matching six-word argument snapshots in three archived
+  runs. After normalizing the self-pointer, the only difference was the
+  role (`1`, `3`, `6`); the callback, other captured words, native flags
+  (`0x44`), zero-bits, stack sizes and null attributes matched. This rules
+  out a distinct creation option for role `3` in these captures, not a
+  difference in unobserved state. The neighboring stack candidate at
+  `img+0x546c762` is a return after initialization of another object; it is
+  not evidence of a write to the role field. Further passive scans at the
+  creation syscall cannot observe the earlier store.
+
+## FH6 Steam PID association vs. running state (2026-12-28)
+
+- The user confirmed the Windows shortcut supports driving for more than
+  four minutes. No additional Windows boot is planned for this comparison.
+- The two Dec 28 shortcut captures independently reproduce
+  `CreatingProcess` → official `Game process added` → `WaitingGameWindow`
+  in the Steam console. Game Recording logs an official start (recording
+  disabled) and stop about 4.7–4.8 s apart; the process tracker hands off
+  the same PID to 480. Console times have one-second precision.
+- The recording service also logs `Adding process … for gameID 2483190`
+  for the Dec 21 Explorer PID 432 and all three Dec 28 Explorer PIDs
+  (13088, 15020, 21676). In those same launch windows its start marker is
+  for 480, and the console/process tracker adds those PIDs only for 480.
+  A recording-service PID association is therefore not the official
+  running-state transition. The best supported tile clue is the client
+  registering official FH6 as running during shortcut launch, not merely
+  matching the EXE/PID to that ID. The private decision that registers
+  the official running state and the exact UI update are still unknown.
+- This does not explain Beer's shutdown. Existing worker traces place the
+  exit-path divergence after the shared short wait and before the next
+  performance-counter result, with distinct worker inputs already present
+  at creation. That is a better Linux-side investigation point than adding
+  further Steam ID traces or changing wait durations.
+
+## FH6 genuine Steam launch environment option (2026-12-28)
+
+- Windows Steam's saved shortcut uses the EXE directory and no extra
+  launch options. The shortcut route had Steam as parent; the direct route
+  had Explorer. The action matched the saved non-Steam shortcut, but while
+  in `CreatingProcess` Steam tracked its PID under official FH6 AppID
+  2483190. At +6 s it removed that PID from the official running list and
+  tracked the same PID under 480. The direct PID was tracked under 480 from
+  the start. The genuine Linux/Proton shortcut also logged an official-ID
+  process add during `CreatingProcess`, but its tracked launch PID exited
+  about nine seconds later. The logs do not identify the client rule that
+  selected the official ID or establish why the Windows process lasted longer.
+- Added `BEER_STEAM_INHERIT_LAUNCH_ENV=1` and its Manager switch. They
+  preserve inherited Steam variables without providing absent app/game IDs.
+  Default launch policy, backend selection, Steam ownership checks, guest
+  parent reporting and teardown behavior remain unchanged. Loader build,
+  O0/O2 launch trace contracts and six Manager launch tests passed.
+- Direct control with no inherited Steam fields confirmed zero presence in
+  the initial PEB, yet thread 50 still returned `STATUS_TIMEOUT` at
+  199.263 s and requested exit at 200.258 s. EXE SHA-256 unchanged. Private
+  trace: `fh6-inherit-direct-dec28.x_cf4j82`. This was not a Steam launch.
+  See [genuine Steam shortcut comparison](docs/steam-inherited-launch.md)
+  for the remaining live A/B and Windows environment capture.
+
+## FH6 "vector too long" fixed: GetDesc mip count (2026-12-28 evening)
+
+- **Cause:** a texture created with MipLevels 0 (full chain) kept that 0 in the description `ID3D12Resource::GetDesc`
+  returns. Windows reports the real count. FH6 creates a 256x256 cubemap that way (CreateCommittedResource3) and sizes its
+  per-mip view list from the answer. `resource_parse` now stores the resolved count. The COM test covers a cubemap, a
+  2D and a 3D texture and an explicit count; it fails with the write-back removed and passes with it (whole test: PASS).
+- **In game:** `fh6-mips-1228` and `fh6-mips2-1228` had no such throw. World data (GeoChunk, InitialDrive, sky, cars) streams,
+  6600+ graphics pipelines, VRAM 2.3 -> 6.6 GB, 30 fps (the entry's cap) on the driving-controls screen. No driving seen.
+  First run compiled pipelines at ~1 fps and ended silently at 133 s (exit code not recorded). The second entered the
+  known teardown (caller img+0x546c5f0) and ended with SIGSEGV at ~170 s.
+- **Still open, not pursued:** the timed shutdown. It also fired at ~5 s, before a swapchain, in some launches (manager
+  and script, 07:09 build too); a plain relaunch got through. Not caused by this work.
+- **FLS is now per fiber** (was plain TLS): a switch exchanges the slots FlsAlloc handed out. Threads without fibers behave
+  as before; destruction callbacks are still not invoked. Fiber contract passes. It did not fix the throw. The full
+  native-loader suite was not run after these loader.c changes.
+- **Diagnostics added:** `BEER_API_RING=1` with `BEER_API_TRACE=1` keeps each thread's last 384 calls (Win32 and ID3D12Device
+  methods) in memory, printed on a C++ throw with `BEER_CXX_THROW_TRACE=1`. `BEER_CXX_FRAME_REGS=1` prints each frame's
+  registers and the data they point at. `BEER_API_TRACE_THREAD` now logs return values.
+- Noted, not a known problem: D3D12SerializeRootSignature returns Beer's private BEERRSIG blob, not a DXBC container.
+- Backup from before this work: /mnt/hdd2/beer-tools/fh6-fls-bak-1228.
+
+## FH6 loading: Win64 fibers (2026-12-28)
+
+- Implemented same-thread Win64 fiber creation, conversion, switching and
+  deletion. Switches commit after the outer API call finishes, with real
+  guest stacks, TEB bounds and nonvolatile register restoration. Native
+  tests exercise actual import thunks and worker return/cleanup. This is a
+  subset: no cross-thread migration, callback-nested switches, stack guard
+  growth or new fiber-local storage semantics.
+- `fh6-fiber-load.we3k7_29` confirmed thread 13 repeatedly switched fibers
+  and streamed `media/ShadersDXIL.zip`, beyond the UI/audio reads observed
+  on the prior spinner run. It hit an unhandled C++ exception at 114.733 s,
+  before the worker-50 deadline. Two follow-ups reproduced the failure:
+  `std::length_error` ("vector too long") from a guest resize of 16-byte
+  elements. In `fh6-fiber-unwind.4r02mtrc`, SEH unwound 22 guest frames
+  within the fiber stack and found no language handler before the entry
+  bridge. The oversized count's producer has not been established. Shader
+  reads happened nearby, but are not proven causal. No driving and no
+  change to shutdown timers or game files.
+
+## FH6 exit-decision checkpoints (2026-12-28)
+
+- Stage-matched run `fh6-driving-stage.7vlzqucq`: Enter on the verified
+  Continue menu at 113.121 s, then thread 13 hit the unsupported
+  `ConvertThreadToFiber` and `CreateFiber` calls at 114.253 s. The
+  driving-controls spinner matched from 116.549 through 129.669 s, with
+  no interactive driving observed. Once the spinner was visible, traced
+  `ReadFile` calls touched only a radio audio bank and the UI texture archive
+  `media/UI/Textures/Data_Bound/Anthem.zip`. All six queued archive reads
+  completed at full length in 0–35 ms at log resolution, last at 130.125 s.
+  That does not demonstrate guest consumption or a world-load read. Thread
+  50's startup wait timed out at 129.830 s, 56 μs beyond its requested
+  duration; the process ended with SIGSEGV at 132.188 s, with no logged
+  self-termination in this run. The repeated fiber failures are a concrete
+  loading-path compatibility gap, not evidence that they arm the exit timer.
+- Capture controls: `fh6-driving-stage.jevqfv9f` only sampled one early
+  unclassified frame, never sent input, and self-terminated at 140.071 s.
+  Switching to a visible window owned by the test unit's PID fixed capture
+  in `fh6-driving-stage.jpujgr4s`: Start Game and the local-save prompt
+  cleared, but the separate Continue menu remained until a clean guest
+  self-termination at 178.357 s, with no fiber calls logged. The same menu
+  was recognized and selected in the stage-matched run above. All three
+  EXE hashes matched their respective pre-launch hashes.
+- Loading follow-up: in `fh6-load-io-dec27.phb3g0wq`, all 10,367 queued
+  reads paired with successful worker completion records; the 99th percentile
+  was 1 ms and the largest logged interval 39 ms. The 18 reads after 140 s
+  all returned their requested byte count, but batches were submitted about
+  eight seconds apart. This doesn't demonstrate that the guest consumed
+  those completions or that the late batches were world assets. The video
+  continued advancing until immediately before exit.
+- Fixed `BEER_READ_TRACE` attribution: it now snapshots the path for each
+  read instead of reporting it only on first sight of a recycled numeric
+  handle. The native-loader contract reads two different paths using the
+  same handle number and verifies both labels. In `fh6-loading-path.guw7_035`
+  26 handle numbers were observed with multiple paths. This passive run
+  was not stage-matched to the driving-controls spinner: after 95 s it read
+  only the start-screen movie and two audio banks, with no logged fiber call.
+  The guest exited at 135.359 s; EXE hash matched. No loading or shutdown
+  fix is established. Use the corrected trace after Start Game to separate
+  movie reads from world asset requests rather than tuning worker count.
+- Fixed two AMD64 exception-frame layout discrepancies at the hook boundary:
+  Beer left the legacy `CONTEXT_EX` descriptor zeroed and placed the machine
+  frame at `0x588` instead of `0x590`. The reference is Wine's x64 exception
+  stack layout and legacy context descriptor. Extended XSAVE state is not
+  advertised or added by this change. A synthetic SIGILL against the actual
+  forwarding path failed on the old descriptor and passes with the corrected
+  descriptor, frame offsets, exception record, and stack canaries. Dispatcher
+  and native-loader suites passed. In `fh6-ki-frame.0ssg3epr`, all three
+  workers still returned through the same hooked-dispatch route, all six
+  scalar comparisons matched, and the 125.589 s private wait timed out as
+  requested. Helper at 130.184 s, clean guest self-exit at 130.900 s. EXE
+  hash matched. The layout defect is fixed; it was not sufficient to explain
+  this shutdown, and interactive driving remains unverified.
+- `fh6-dispatch-origin.w2tsw3l9`: after the common illegal-instruction
+  fault, Beer forwarded all three workers through the guest's hooked
+  `KiUserExceptionDispatcher`. Each second `NtContinue` came from the same
+  guest syscall site and used the exact context address Beer had forwarded,
+  now with a different RIP for each worker. Beer's built-in dispatcher did
+  not see that same frame in the observed interval. This places the rewrite
+  between delivery to the guest hook and the second syscall; it does not
+  identify the instruction that writes the RIP or the reason for choosing
+  it. The seven measured restore fields still matched on all six calls.
+  Helper at 185.780 s, guest self-exit at 186.459 s; EXE hash matched and
+  native-loader tests passed. Next Beer-owned check: validate the exception
+  record and frame supplied to the hook with an independent synthetic
+  contract. No guest code, timers, or trust results were changed.
+- `fh6-continue-compare._2xggy5x`: opt-in `BEER_EXIT_CONTINUE_COMPARE`
+  compared seven selected scalar fields (RIP, RSP, EFLAGS, RAX, RCX, RDX,
+  RBP) in the guest's input against the prepared Linux resume frame. All
+  six checkpoints across the three workers matched (`flags=0x10001f`).
+  Their respective RCX values 6/1/3 were already in the first requested
+  contexts at the common RIP and persisted across the common SIGILL. The
+  guest supplied distinct destination RIPs on the second request, before
+  Beer restored them. The next native services again differed (process
+  query, close, QPC). This rules out a discrepancy in the seven measured
+  fields at the restore boundary, not unmeasured register groups, the
+  instructions that produce those contexts, or the shutdown predicate.
+  Thread 50's 203.066 s wait timed out as requested; helper at 207.659 s,
+  guest self-exit at 208.259 s. EXE hash matched; native-loader suite passed.
+  No gameplay or causal fix. Investigate what prepares the second contexts
+  rather than repeating this comparison at the same boundary.
+- In 19 archived traces with paired native QPC readings bracketing thread
+  50's short wait/continuations, the guest measured 250.3084–250.5138 ms.
+  After the expected timeout, every trace logged the same successful
+  service sequence: QPC, signal notification event, create event, create
+  helper. No failed service result is visible in that window. In four
+  captures with the common fault and a second `NtContinue` marker on all
+  three workers, the first subsequent logged services already differed:
+  process query on 47, close on 48, QPC on 50. Thread 50 reached that QPC
+  within one millisecond at log resolution, so the first visible divergence
+  is before the counter is returned, not a result of that counter value.
+  A synthetic native-loader contract now checks redirecting RIP and RCX,
+  restoring the other selected registers, preserving the Linux FP frame
+  tail, and leaving integer/FP state untouched on control-only continuation.
+  The suite passed; this does not test execution inside the guest reservation
+  or prove the live context correct. No new game run or runtime change.
+- `fh6-natural-order.ckq927bk` added 32 startup samples. In each, both
+  selected wait handles matched their respective event-creation stack
+  candidates at `img+0x5369f9c`; exact thread-creation argument logging was
+  not enabled. All 32 were deliberately stopped after normal order was
+  detected, and the EXE hash matched. A broader search of 414 FH6 logs
+  found 77 paired startup traces overall and still only the one archived
+  reversal, with neither of those two waits observed returning. Do not
+  treat this as a completed test of the ordering hypothesis.
+- In 19 complete signal/helper/query sequences, thread 50's notification
+  event signal and helper creation share the same millisecond timestamp;
+  its debug-object query follows 150–151 ms later. That particular query
+  cannot explain helper creation. No runtime behavior changed.
+- Compared first-wait deadlines to distinguish the worker's role from
+  being last to wake. In the 21 archived startups with all three first
+  waits, the only reversal was `fh6-startup-order.1CQZ6EiT`: thread 50
+  was due 6.741 s before thread 48, but the capture stopped at 18.469 s,
+  before either deadline. In 16 completed captures with both long-wait
+  returns and a visible helper creation, the helper started 27.287–113.070 s
+  after thread 48's long wait returned. The condition remains unresolved.
+  Two bounded batches (`fh6-natural-order.4qr7rrcx` and
+  `fh6-natural-order.6ms2dgb8`) added 24 startups. All had normal order
+  and were deliberately stopped, not guest exits; both batches verified
+  the EXE hash. No deadlines, synchronization, or guest code were changed.
+- A case-insensitive inventory found none of the 40 repeatedly missing DLL
+  names in the active prefix's `Windows/System32` or either configured runtime
+  directory. The synthetic native-loader test now reopens the returned mapped
+  filename through `GLOBALROOT`: the absent file returns name-not-found;
+  placing a real fixture at the same path makes the native open succeed and
+  return the expected bytes. The native-loader suite passed. In the 18 s
+  `fh6-resolver-check.CPYQHPOu` launch the optimized resolver logged no
+  disagreements with its full component walk. All 40 names still failed
+  (192 attempts rather than 200; four paths had two fewer attempts each).
+  Thread 50 armed at 4.450 s and a swapchain appeared at 7.156 s. The
+  launch was stopped at the diagnostic cap, not by the timed shutdown, and
+  the EXE hash matched. This points to absent backing files, not a demonstrated
+  `GLOBALROOT` translation bug. The effect on the shutdown decision is unknown.
+- Batch comparison of `fh6-event-use.rfY6Svkp` and
+  `fh6-mapped-name.AxEobacE`: the creator thread's **2,719 logged
+  syscall-name/status pairs are identical in order** before thread 50's
+  first wait. This comparison does not include output buffer contents and
+  both captures eventually exited, so neither is a working control.
+  In each trace all 200 pre-arm `NtCreateFile` name-not-found results refer
+  to 40 distinct `GLOBALROOT` System32 DLL paths, five attempts per path;
+  none of those exact paths subsequently opened successfully before arming.
+  Examples are `wintrust.dll`, `d3d12.dll`, `crypt32.dll`, and `winhttp.dll`.
+  Beer can publish a System32 module name through its loader list even if
+  the module is an in-memory compatibility implementation with no backing
+  file. The missing paths are a concrete startup difference, not evidence
+  that the guest uses those failures to decide to exit. Do not create fake
+  system binaries or alter trust results. No production changes or live
+  rerun were made for this comparison.
+- Audited the pre-arm native APIs using the existing installation only.
+  Thread 8 made 168 successful `NtQueryVirtualMemory` class-2 mapped-name
+  queries before arming. An independent synthetic-image fixture reproduced
+  a host SIGSEGV in the old name wrapper on a buffer crossing into a
+  `PROT_NONE` page. The wrapper now checks both output spans and returns
+  `STATUS_ACCESS_VIOLATION` for inaccessible output; valid output and
+  undersized-buffer behavior are covered by the passing native loader suite.
+  In `fh6-mapped-name.AxEobacE` all 168 pre-arm queries still succeeded;
+  thread 50 armed at 4.309 s, started the helper at 193.108 s, and requested
+  self-exit at 193.699 s. This fixes a Beer API defect, not the observed
+  timed shutdown. The game EXE hash matched; driving remains unverified.
+- In 14 archived captures with the first thread-50 event and the shutdown
+  helper, the worker armed at 4.338–4.927 s, before the first BD12 game
+  swapchain (6.825–8.150 s). In the ten captures with a logged Forza HTTP
+  401, the first such response was at 97.562–145.324 s. In the full
+  event-use run, the first logged Steam ticket denial was at 41.282 s,
+  also after arming. The early `ownership: appid=` message only reports
+  app-ID selection; the provider later explicitly denied the ticket.
+  In `fh6-startup-order.1CQZ6EiT`, `game_session` and `games_played`
+  received transport replies and `SteamInternal_SteamAPI_Init` returned
+  OK at 3.135 s. The worker armed at 4.395 s. There was no logged base-app
+  `BIsSubscribedApp` call or Steam ticket RPC before arming; the first
+  logged subscription queries were for other IDs at 9.309 s. The run was
+  deliberately stopped at the startup cap and the EXE hash matched.
+  This excludes the observed late failures as the initial arm trigger,
+  not a possible early startup/authorization cause or later contribution.
+  A comparison via the official Linux Steam Library entry on an account
+  with verified access is still missing; shortcut tracking and API-init
+  success are not entitlement evidence.
+- `fh6-event-use.rfY6Svkp` enabled `BEER_EVENT_TRACE_USE=1` with creator
+  selection, adding scalar records for native creation naming, single/multiple
+  waits, local duplication and promotion to cross-process shared memory. Only
+  six of 128 available records were used: each of workers 47/48/50 created
+  one unnamed, initially unset manual-reset event and waited on its own
+  event. There was no other waiter, duplication, cross-process sharing, or
+  signal/reset/pulse/close logged for those events before shutdown. Thread 50's
+  event was `0x60000068`, not the `0x600003ac` seen for thread 50 in earlier
+  runs. It successfully signaled thread 8's distinct startup acknowledgment
+  `0x6000006c` at 4.344 s; thread 8's wait returned success. Thread 50's own
+  wait expired at 197.951 s after its requested 193.607 s, then the usual
+  250 ms wait expired, helper creation followed at 198.202 s, and self-exit
+  followed at 198.794 s. This is consistent with a private delay rather than
+  a missed acknowledgment. API tracing cannot rule out in-process publication
+  of the raw handle or establish why the guest armed the shutdown worker.
+  Build/native-sync passed; the EXE hash matched, and no event state or
+  timeout semantics were changed.
+- Across 13 archived captures containing the complete thread-50 sequence,
+  the guest requested a non-alertable relative wait of 156.076–206.306 s
+  on an initially unset manual-reset event. All returned `STATUS_TIMEOUT`,
+  55–62 µs after the requested duration. No set, pulse, reset or close
+  was logged on that event before the wait returned. The shared 250 ms
+  wait timed out 250–251 ms later; the helper-creation syscall followed
+  within one millisecond at the log's resolution. In the ten captures
+  with a logged self-termination, it followed helper creation by
+  0.791–0.990 s. The timing follows the guest's varying deadline, not an
+  early Beer wake-up. The native-sync fixture separately verifies an unset
+  timeout and a successful wake by `NtSetEvent` after a waiter has blocked.
+  This does not establish that a guest signal was expected or explain what
+  selects the helper path; prioritize those questions over late teardown.
+- `fh6-resume-owner.yBlhh1lN` matched the second destinations for threads
+  8/47/48/50 to the same Beer-tracked guest allocation at `0x14c300000`,
+  size `0x1008000`. None matched Beer's loaded-image registry; the probe
+  also positively identified the main image at other resumes. In the short
+  repeat `fh6-resume-origin.MD5dmzbh`, a guest `NtAllocateVirtualMemory`
+  at `img+0x548997e` created that exact reservation at 1.845 s with
+  `MEM_RESERVE | MEM_COMMIT` and `PAGE_EXECUTE_READWRITE` (requested base
+  `0x14c307000`). Threads 8 and 47 subsequently resumed into it in the same
+  run. The repeat was deliberately time-limited to startup, not a game exit.
+  The full ownership run started the usual helper at 180.103 s, then ended
+  with host SIGSEGV rather than a logged self-termination. The final native
+  records are in the thread-cleanup sequence; no fault RIP was captured,
+  so the crash's cause remains unknown. The guest allocation's purpose and
+  the shutdown decision are still unverified. Both EXE hashes matched;
+  the standalone VM fixture, loader build, and native-sync suite passed.
+- `BEER_EXIT_RESUME_MAP=1` adds a single-address Linux `PROCMAP_QUERY`
+  at the second restore when the post-wait fault observer is enabled.
+  In `fh6-resume-map.8rMKrPDY`, the second destinations for workers
+  47/48/50 were all inside **one** anonymous private RWX VMA,
+  `0x14c300000–0x14d308000` (flags `0x7`, inode `0`), not three
+  separate mappings or a file-backed image. A second resume on thread 8
+  used that same VMA at 3.082 s, before the three worker observations.
+  This is host VMA metadata; it neither identifies who allocated the region
+  nor rules out PE code copied into anonymous memory. The visible syscall
+  paths still diverged after the restore: thread 47 queried the debug-object
+  class, 48 closed handles, and 50 queried QPC, signaled and started the
+  helper, then requested self-exit at 168.827 s (status 0). The game EXE hash
+  matched, and the loader build and native-sync suite passed. This probe
+  did not read the destination bytes or change guest state. Next useful
+  evidence is creation/ownership of the VMA or a concrete exception-delivery
+  discrepancy on an independent guest fixture; the exit predicate is unknown.
+- `BEER_EXIT_RESUME_FAULTS=1` extends the post-wait observer through natural
+  faults and the next guest syscall. In `fh6-resume-signals.3azBV9RB` and
+  `fh6-second-continue.ZLnKAXom`, all three workers took SIGILL at the
+  exact first restored RIP (`img+0x538be20`), then successfully called
+  `NtContinue` again. The second restore preserved the worker's ECX and
+  stack pointer but sent each worker to a different address outside the
+  main PE image. Those addresses also changed across runs. The executable
+  image-only byte probe therefore did not capture the second destinations.
+  This supersedes the assumption that execution fell through to the nearby
+  linear selector: the observed path redirects via exception handling
+  first. The shared fault is not unique to the exiting worker. Thread 50
+  still started the helper and requested exit at 211.940 s and 161.996 s;
+  no shutdown predicate or driving was established. Native-sync passed,
+  both EXE hashes matched, and the probe changed no guest state.
+- `BEER_EXIT_POST_WAIT_SERVICE=1` observes the first native syscall after a
+  traced 250 ms timeout, including successful `NtContinue` calls missed by
+  ordinary per-thread logging. All three workers first called `NtContinue`
+  and restored the same RIP (`img+0x538be20`), EAX (`1`), EDX (`0`) and
+  EFLAGS (`0x10202`), but ECX carried their creation-time inputs `6/1/3`.
+  In `fh6-continue-target.SBlvshE5` the live resume windows matched for all
+  three workers. The entry bytes do not decode linearly, but the following
+  intact `sub ecx` / `je` sequence would select distinct case targets for
+  those inputs, including `img+0x538c06c` for `3`. This is stronger evidence
+  for role dispatch, not a retired branch trace or proof of the condition
+  that starts the helper inside that path. Thread 50 again queried QPC,
+  signaled the notification and started the helper, then requested exit at
+  200.760 s. Earlier captures hit a teardown SIGSEGV or self-exited at
+  161.569 s; all EXE hashes matched. No guest state or timing was modified.
+- Fixed the documented `NtFreeVirtualMemory(MEM_DECOMMIT)` zero-size case:
+  an exact tracked allocation base decommits the whole reservation, reports
+  its size, and remains reserved. The native-loader regression failed before
+  the fix and passed afterward; it checks non-base rejection, the reserved
+  state, and zeroed pages after recommit. Native-sync and the standalone
+  virtual-memory suite also passed. This did not fix the timed FH6 exit:
+  `fh6-native-decommit.qOVsMbn2` started the helper at 178.711 s and
+  requested exit at 179.577 s, with 75 successful teardown decommits of
+  `0xff000` bytes each, no recorded fault, and a matching EXE hash.
+- `BEER_EXIT_POST_WAIT_QPC=1` arms a one-shot code snapshot at the next
+  successful native clock query after an already traced 250 ms timeout.
+  It uses the active syscall RSP and checks at most 192 stack words and 12
+  executable candidates. In `fh6-post-wait-qpc.b1QxrCau` and
+  `fh6-post-wait-qpc.8lyKABh9`, only the original thread 50 queried QPC
+  immediately after the short wait. Both captures contained the candidate
+  `img+0x52dd744`, following a call and preceding a counter-like subtraction
+  and conversion. The deeper capture found `img+0x538c723` at guest stack
+  address `0x94ffd18`, where the established short-wait layout held
+  `img+0x538c713`. The subsequent notification trace independently found
+  `img+0x538c723` at that same address. This narrows the transition to the
+  intervening callback sequence; its bytes do not decode as an ordinary
+  linear x64 stream, and stack contents alone do not reveal the predicate.
+  Both runs started the helper. The first requested exit at 179.964 s;
+  the second faulted during teardown at 205.865 s. EXE hashes matched,
+  native-sync passed, and the probe changed no guest return values.
+- `fh6-worker-provenance.0u1pP02p` matched the candidate object address to
+  each original worker's `NtCreateThreadEx` argument. All three had entry
+  `img+0x5369f9c`, creator `img+0x546ca16`, and callback `img+0x538c4e0`.
+  The creator had already populated object + `0x10` with `6`, `1`, and `3`
+  before starting threads 47, 48, and 50, respectively. Compare by start
+  routine and object as well as TID: Beer reused 47 and 48 for unrelated
+  threads after the original workers exited. Thread 50 still created the
+  helper and requested exit at 198.738 s. In all four complete stack/argument
+  comparison runs, the worker carrying `3` also finished the shared wait
+  last, so the traces do not separate role from completion order.
+- `fh6-shared-event.kuGqkM9h` traced the shared event `0x60000014` and the
+  separate notification event `0x60000004`. Thread 49, created with a
+  different entry routine and a null argument in the provenance run, began
+  a 300 s wait on the shared event. No set or pulse was logged on that
+  event before shutdown. Threads 47, 48 and 50 all timed out on it after
+  their 250 ms waits. The first recorded set of the separate event came
+  from thread 50 immediately after its short wait and before helper creation,
+  with `img+0x538c723` among its stack candidates. Thread 50 requested exit
+  at 172.697 s. Neither capture identifies the predicate selecting the
+  helper path. Both EXE hashes matched; native-sync passed.
+- `BEER_EXIT_CALLBACK_ARGS=1` captures 48 inline bytes at the candidate
+  callback's `rdi+16` argument only when the expected call sequence is found
+  and the candidate target points inside executable main-image code.
+  In `fh6-callback-input.30F4Up5X`, the creator-selected waits captured all
+  three workers before they blocked. The first DWORD was already `6`, `1`,
+  and `3` for threads 47, 48, and 50, respectively. All 48 bytes were identical
+  at wait entry and return for each worker and matched the later short-wait
+  stack at raw RSP + `0xc8` byte for byte. The callback target's live prologue
+  also moves its incoming RCX to RDX and computes RSP + `0x50` in RCX, the
+  destination that matches that stack location under the candidate unwind.
+  This is evidence for a preexisting callback input, not a timeout-produced
+  status or proof that `3` selects shutdown. The three initially unset events
+  expired at their own deadlines; thread 50 still took the second QPC/helper
+  path and requested exit at 167.108 s. The EXE hash matched; native-sync
+  passed and no guest behavior was changed. Keep these opt-in logs private.
+- `BEER_EXIT_SHORT_WAIT_STACK=1` additionally captures raw syscall RSP, RBP,
+  resume RIP and at most 640 bytes inside the guest stack. The existing
+  short-wait probe supplies the rate limit. Keep these opt-in logs private.
+  In `fh6-short-stack.7q6cjrej` and `fh6-short-stack.OyCUDvVT`, the candidate
+  epilogues at stack offsets `0x10` and `0x40` independently lead to the next
+  candidate at `0x70`, putting the caller RSP at raw RSP + `0x78` if these
+  frames unwind normally. The caller prologue agrees with the captured RBP
+  at raw RSP + `0x178`. At the candidate continuation `img+0x538c713`, the
+  two loads would therefore read `[rbp+0xe0]` = 0 for all three workers and
+  `[rsp+0x50]` = 6, 1, 3 for threads 47, 48, 50 in **both** runs. The nearby
+  delay scalar varied between runs and matched the individual long waits.
+  Thread 50 again queried QPC and created the helper in both runs. It then
+  requested exit at 169.499 s in the first and the process faulted during
+  teardown in the second. An earlier attempt stopped at a 13 s low-RIP
+  fault before the comparison. All EXE hashes matched. This identifies a
+  stable per-worker value at a plausible continuation, not an executed
+  branch or a proven shutdown condition. Native-sync and the native syscall
+  frame contract test passed. No wait, authentication, or exit logic changed.
+- `BEER_EXIT_SHORT_WAIT_TRACE=1` with `BEER_EXIT_CODE_TRACE=1` now captures
+  bounded return snapshots for exact 250 ms relative native single waits.
+  In `fh6-short-return.rEHwUZ3n`, threads 47, 48 and 50 all timed out on
+  handle `0x60000014` at 9.897, 89.013 and 170.903 s. All five executable
+  stack candidates matched in both slot and code bytes across the three
+  workers. The innermost candidates resemble a return stub and a wrapper
+  that sets EAX to 1; the next candidate, `img+0x538c713`, starts by loading
+  frame-local values and is not fully decodable from the snapshot. This
+  narrows the trace gap to the continuation after the common wait; it does
+  not prove which branch executed. Thread 50 requested exit 0 at 171.853 s.
+  The EXE hash matched and the native-sync suite passed.
+- `BEER_SYSCALL_TRACE_THREAD` now accepts a comma-separated list and labels
+  each syscall with its guest thread ID; it also logs successful performance
+  counter outputs for selected threads. The syscall and native-sync tests passed.
+  In `fh6-exit-pair.FV0uovEQ`, threads 47, 48 and 50 all timed out, read the
+  performance counter, and then timed out on the **same** 250 ms wait. After
+  that wait, 47 queried the debug object and closed handles; 48 just closed
+  handles. Thread 50 read the counter again (250.3774 ms elapsed at 10 MHz),
+  signaled another event, and created the helper at `img+0x546dbe0` at
+  203.862 s. Its debug-object query returned the same `STATUS_PORT_NOT_SET`
+  as thread 47 but only **after** helper creation. Thread 50 requested exit 0
+  at 204.810 s; EXE hash matched. The first observable split is after the
+  common short wait, but the trace does not show the branch or operand that
+  selected the helper path. No timing or shutdown behavior was changed.
+- `BEER_EXIT_CODE_TRACE=1` captures small live instruction windows around
+  executable main-image stack candidates. Combine it with
+  `BEER_NATIVE_LONG_WAIT_TRACE=1`, `BEER_THREAD_WALK_TRACE_TID=50`, and
+  `BEER_SYSCALL_TRACE_THREAD=50` to compare wait returns, the first process
+  walks/suspends, and self-termination in a single run. Keep these logs
+  private; they contain live guest code bytes. Native-loader and native-sync
+  tests passed. This does not alter guest timeouts, registers, or shutdown.
+- Intel PT is present, but unprivileged `perf record` is denied on this host
+  (`perf_event_paranoid=4`). The fallback records checkpoints and candidate
+  code, not the path of retired branches or a verified stack unwind. A
+  conditional instruction in a snapshot is not necessarily the exit trigger.
+- In `fh6-exit-decision.XRQdHfcb`, both threads 48 and 50 returned
+  `STATUS_TIMEOUT` and had byte-identical windows at `img+0x5498842` and
+  `img+0x536a069`. The latter follows a direct call; the continuation loads
+  a callback from `[rdi+8]` and calls it with `rdi+16`, without first testing
+  the returned `eax`. Thread 48 timed out at 99.783 s and did not quit the
+  game. Thread 50 timed out at 196.932 s, added a short wait and started a
+  helper at 197.183 s, queried the process list and began suspending threads
+  at 198.107 s, then requested exit 0 at 198.129 s. EXE hash matched.
+- The callback probe checks the instruction pattern and logs the possible
+  target using the nonvolatile RDI saved at the syscall boundary. This is a
+  candidate, not proof of execution: an intervening wrapper can change RDI.
+  It read `img+0x538c4e0` at thread 50's timeout in
+  `fh6-exit-callback.9PH72zAe`; the game requested exit 0 about 1.10 s later
+  and the EXE hash matched. In `fh6-exit-entry.vePGYN9t`, it read the same
+  target at both entry and return for threads 48 and 50. All four callback
+  windows were byte-identical. Thread 48 timed out at 105.363 s; thread 50
+  timed out at 147.323 s and requested exit 0 at 148.566 s. EXE hash matched.
+  The snapshot is not fully decodable as a linear instruction stream. The
+  next unknown is the runtime inputs/control flow, not the common wait status
+  or the candidate callback pointer at these checkpoints.
+
+## FH6 Linux startup stall and D3D12 OPTIONS19 (2026-12-28)
+
+- Two launches exited on thread 7 with `NtTerminateProcess(self,0x12c)` at
+  75–76 s, before creating a game window. The second trace showed the main
+  thread stuck in `newfstatat` on an unrelated NTFS/FUSE volume's `Program Files`
+  directory. This was the registry's optional Java discovery, distinct from
+  the later thread-50 exit. Private traces: `fh6-options19.Zt9g55Jw` and
+  `fh6-options19-stat.nYUFU7Jx`.
+- Ordinary registry activity no longer scans mounts for Windows Java.
+  Discovery is attempted once on an open/create inside HKLM Software JavaSoft,
+  including the normalized WOW6432Node path. `BEER_WINDOWS_JAVA_HOME` still
+  takes precedence. Software enumeration shows discovered Java keys only
+  after the first such access. This does not alter separate font discovery.
+  The Win64 registry contract failed on eager registration before the fix;
+  it and the full native-loader suite passed afterward.
+- D3D12 OPTIONS19 now returns sampler capacities of 2048 and view capacity
+  of 1,000,000 rather than success with zero limits. The COM regression
+  checks the 40-byte layout, trailing canary and wrong-size rejection; the
+  D3D12 suite passed. This does not establish a cause for the later exit.
+- The post-fix syscall trace (`fh6-lazy-java.Gtfc5inJ`) had zero probes of
+  the blocked directory, returned the corrected OPTIONS19 values at 32.724 s,
+  and created the swapchain at 33.961 s. Thread 50 timed out at 148.315 s
+  and requested exit 0 at 151.136 s. No game input was sent in that run.
+- Without syscall tracing (`fh6-java-untraced.6wxfPCfT`), OPTIONS19 and the
+  swapchain appeared at 6.216 and 7.212 s. The Start Game screen responded
+  to Enter and advanced to the shrine/car loading screen, but thread 50
+  timed out at 143.927 s and the render thread faulted at 145.012 s. The
+  fault address equaled its RSP, inside the TEB's reported stack range; the
+  old signal dump stopped before it printed stack or instruction bytes.
+  Both EXE hashes matched. No interactive driving verified.
+- Hardened the optional fault dump to read stack and instruction bytes
+  through the kernel instead of dereferencing fault-time pointers. It also
+  records the guest thread ID and Linux page-fault context. Native-loader
+  tests passed, including readable, inaccessible and cross-page snapshots.
+  In the next run's live maps, the previous fault RIP corresponds to the
+  `ret` immediately after the syscall in glibc `__syscall_cancel_arch`;
+  the previous RSP falls in a writable mapping in those same live maps.
+  These are observations from a different process, not proof of the prior
+  mapping's permissions at the fault. The repeat (`fh6-fault-snapshot.grtDiURN`)
+  timed out at 153.612 s and self-exited at 154.692 s without a SIGSEGV.
+  Its EXE hash matched; driving was not verified.
+
+## FH6 sibling event deadlines and post-timeout branch (2026-12-27)
+
+- Creator-selected event tracing now records manual-reset/initial state, all
+  finite native single waits (bounded), and pulse/shared-set/final-close
+  paths. Loader build and native loader/sync tests passed. No wait, signal,
+  or shutdown behavior was changed.
+- Three runs established that threads 47, 48 and 50 create separate,
+  initially unset manual-reset events and wait at the same candidate return
+  addresses (`img+0x5498842` / `img+0x536a069`). All three waits expired at
+  their requested deadlines; no set, pulse, reset or close was traced for
+  those events during the waits. In the first run the durations were
+  3.302, 102.139 and 174.944 s respectively. The first two expirations did
+  not end the process; thread 50 requested exit 0 at 180.150 s. This shows
+  timeout alone is not unique to the exiting worker. It does not establish
+  that Windows normally signals any of these events.
+- Thread-47 and thread-50 syscall captures both show a successful
+  performance-counter query followed by another 250 ms wait that expires
+  on a separate event. Thread 47 closes its startup handles after the debug
+  object query. Thread 50 instead signals another event and starts a helper
+  at `img+0x546dbe0`. In the final run that helper actually started within the
+  same logged millisecond as creation (141.153 s), and thread 50 requested
+  exit 0 at 141.912 s. The helper is downstream of the first timeout; it
+  cannot explain why the original event wait expired. The sibling-trace run
+  ended in a separate SIGSEGV after thread 50's timeout, before a clean-exit
+  request was recorded. No gameplay verified; EXE hashes matched. Private
+  traces: `fh6-event-lifecycle.XfrBfiXA`, `fh6-short-sibling.VbLj4UNi`,
+  `fh6-timeout-helper.YbINEzsV`.
+- The retained Windows gameplay recordings do not contain syscall return
+  statuses; `windows-match.log` is a Beer run, not a native Windows capture.
+  The [Windows wait-capture procedure](docs/fh6-windows-wait-capture.md)
+  specifies a no-injection comparison and how to distinguish a different
+  wait outcome from a different branch after the timeout. It has not yet
+  been run on Windows.
+
+## FH6 GDK and XNetworking stack fixes; timeout unchanged (2026-12-27)
+
+- The previous direct launches used only `runtime-gdk` in `BEER_DLL_PATH`.
+  That omitted the standard `runtime` directory and left `ucrtbase.dll`
+  unresolved. Use the Manager's search order, `runtime-gdk:runtime`, with
+  the existing Steam provider, Xbox settings and default prefix. This
+  restored Steam initialization and swapchain creation. Use a byte-safe log
+  pipeline: an earlier UTF-8-only logger stopped reading at a guest byte and
+  made the run exit on a broken pipe.
+- Added opt-in `BEER_FAULT_HOST_STACK=1` with `BEER_FAULT_DUMP_RIP=av` to
+  report bounded loader return-address candidates. At 47.620 s, the
+  `xgameruntime.dll` probe had a return address immediately after the
+  real guest call in `gdk_trace_QueryApiImpl`. After fixing that entry, a
+  separate `playfabcore.dll` probe at 40.272 s had a return address after
+  the indirect guest call in `xnet_fire`. These were not WinHTTP callback
+  frames, despite both faults occurring after PlayFab HTTP responses.
+- Both paths now use the saved Windows stack when available, preserve the
+  syscall selector, and retain the existing fallback for other callers.
+  Each real-thunk stack regression failed before its fix. Loader build,
+  native loader/sync, WinHTTP transport and WebSocket tests pass.
+- With both fixes, PlayFab login returned HTTP 200 at 46.723 s and neither
+  stack fault occurred in that run. Thread 50 still returned `STATUS_TIMEOUT`
+  at 134.988 s after the requested 130.657 s, then requested exit 0 at
+  135.830 s. The selected event's trace shows creation, but no signal.
+  An independent corrected launch before the two fixes timed out at
+  127.784 s and self-exited at 128.627 s. The game EXE hash was unchanged;
+  gameplay is unverified. The intended producer of that event remains
+  unknown. Private traces: `fh6-fault-owner.9fkDSDbF`,
+  `fh6-fault-owner-repeat.H1UdA54Q`, `fh6-gdk-query-fixed.MpXi3AJo`,
+  `fh6-gdk-xnet-fixed.84z6dyli`.
+
+## FH6 nested WinHTTP callback stack (2026-12-27)
+
+- Rechecking the 50.844 s fault against the actual private stack mapping
+  put RSP `0x7ff368656680` at offset `0xff680` in the 1 MiB mapping, above
+  its temporarily lowered dispatch cursor `0x7ff368652880`. The old
+  `host_call_stack=0` report did not mean it was outside the mapping. The
+  fault diagnostic now checks the whole mapping, as the import thunk does.
+- Added a native regression that enters WinHTTP through a real nested
+  import thunk while a direct guest call has lowered the dispatch cursor.
+  It failed before the fix because the notification's RSP was outside its
+  TEB bounds. The callback bridge now recognizes live frames above that
+  cursor, switches to the saved Windows stack, and never raises the active
+  cursor for reentrant imports. Loader build, native loader/sync, WinHTTP
+  transport and WebSocket tests pass.
+- Live verification is incomplete: the first launch lacked the Xbox runtime
+  configuration; two retries with the runtime configured stopped about 1.8 s
+  into startup at the previously recorded `img+0x5497a6a` fault, before
+  reaching the WinHTTP callbacks or the long wait. The follow-up above
+  identified the incomplete runtime search path. All EXE hashes matched.
+  Private traces: `fh6-nested-http-dec27.Oe2iRA8o`,
+  `fh6-nested-http-matched-dec27.ClYcQQlC`,
+  `fh6-nested-http-retry-dec27.qsOncSuM`. The timed exit is still open;
+  the expected producer of thread 50's event has not been identified.
+
+## FH6 local-save prompt and fiber provenance (2026-12-27)
+
+- A passive run showed the same actionable **Continuing With Local Save**
+  prompt in all four captures (95, 115, 130, 150 s). Thread 50 still returned
+  `STATUS_TIMEOUT` at 160.732 s and requested exit at 161.704 s without any
+  traced fiber conversion/creation. An additional run exited at 134.323 s
+  without those calls. They are therefore not required to trigger the timed
+  exit; they may still affect progress after loading starts. Private traces:
+  `fh6-fiber-visual-dec27.8tj429sl`, `fh6-fiber-repeat-dec27.3puqf0qx`.
+- Added bounded, opt-in `BEER_FIBER_TRACE` for the existing unsupported
+  calls; their return values and last-error behavior are unchanged. Native
+  loader regression suite passed. In `fh6-confirm-repeat-dec27.x3j7qdpo`,
+  guest thread 13 requested `ConvertThreadToFiber` (`img+0x48d5ab4`) and
+  `CreateFiber` (`img+0x48d5b25`, entry `img+0x48d5de0`, stack 128 KiB) at
+  132.428 s. No switch or callback execution was established. The run
+  reached the driving-controls spinner by 140 s, remained there through
+  165 s, timed out at 178.266 s and self-exited at 179.112 s.
+- The planned one-press comparison did **not** inject input. The first
+  attempt faulted at 50.844 s in `xgameruntime.dll+0xf2a17` before any
+  capture; the retry never matched the exact prompt in its samples (it
+  showed Start Game at 55/70 s and loading at 80 s; source of that transition
+  is unverified). Another early fault hit `playfabcore.dll+0xa3f57` at
+  43.611 s. Both probed one page below the active TEB limit with RSP outside
+  that TEB range. The old diagnostic checked the movable cursor, not the
+  entire private stack mapping (see follow-up above). No gameplay confirmed;
+  all game EXE hashes matched.
+
+## FH6 startup handoff and late loading I/O (2026-12-27)
+
+- At 4.740 s thread 50 signaled thread 8's startup event (slot 234);
+  thread 8's wait succeeded. Thread 50 then waited on its own event (slot
+  235 in this run). Thread 48 used the same worker entry and successfully
+  signaled its separate acknowledgment. The observed startup handshake is
+  not stuck. Thread 8 stayed active but did not reference slot 235 in its
+  traced syscalls. Thread 50 timed out after its requested 152.731 s, then
+  self-exited at 158.594 s. At 155 s the driving-controls loading screen
+  showed the controller artwork and background with the spinner still
+  visible; earlier missing artwork was not a stable symptom. No driving
+  verified. Private trace: `fh6-event-handoff-dec27.19floie8`.
+- Independent loading trace paired 10,367 queued `ReadFile` records with
+  successful async worker completions (no unmatched requests); the last
+  traced ZIP read was around 136.8 s, last worker completion at 184.532 s,
+  and self-exit at 201.913 s. This does not cover all guest I/O or prove
+  application-side consumption. The late path rejected `ConvertThreadToFiber`
+  and `CreateFiber` and WIC rejected a real 25,526-byte PNG with
+  `WINCODEC_ERR_COMPONENTNOTFOUND`. Private trace: `fh6-load-io-dec27.phb3g0wq`.
+- WIC now routes stream and filename PNGs through Beer's existing bounded
+  8-bit, non-interlaced decoder and reports the PNG container GUID. The
+  guest COM fixture failed before the fix and passes afterward, including
+  straight alpha, frame lifetime and a truncated-header failure. Native
+  loader and synchronization suites pass. Live retry decoded the actual
+  PNG as 424x424 at 128.889 s, but still hit thread 50's timeout at 184.429 s
+  and self-exited at 185.276 s. The waiter used a different handle in this
+  retry, so do not use a fixed handle/slot as identity. The fiber calls
+  remain unsupported and are the next observed compatibility gap to
+  isolate. Private trace: `fh6-wic-png-repeat-dec27.prs2_t2n`.
+- The first PNG validation attempt stopped before reaching that image:
+  at 46.114 s `xgameruntime.dll+0xf2a17` probed one page below TEB StackLimit
+  despite a fault RSP outside the recorded TEB range. The original private
+  stack classification used the movable dispatch cursor (see follow-up
+  above). This is separate from the timed exit. Private trace:
+  `fh6-wic-png-dec27.gnt9bl8f`. All four launches retained the EXE hash.
+
+## FH6 timed exit: startup event wait measured (2026-12-27)
+
+- At 4.558 s, guest thread 50 created event `0x600003ac` (Beer slot 235),
+  signaled a different event, and entered `NtWaitForSingleObject` with a
+  copied relative timeout of **157.822 s**. The native wait measured 157.822065 s
+  and returned `STATUS_TIMEOUT` at 162.380 s. The guest requested
+  `NtTerminateProcess(self, 0)` at 163.542 s, 1.162 s after expiration, after
+  the same short waits, file loop and thread cleanup seen previously. The
+  selected event had one recorded creation and no `SetEvent` trace in this
+  run. Candidate stack addresses were `img+0x5369f9c` / `img+0x5369fc4` at
+  creation and `img+0x5498842` / `img+0x536a069` at wait entry.
+- Earlier traces show the same long timeout followed by 250/150/350 ms
+  timeouts and two successful thread waits; the long requested duration
+  varies (~130–206 s in the reviewed captures). Thread 48 also used the
+  same candidate wait caller on a different event and timed out at 91.975 s
+  without ending the process. The identified delay is requested at startup
+  and Beer honors it; it is not the service runtime limit or a fixed
+  wall-clock timer. The intended producer/meaning of the thread-50 event
+  is still unknown. Do not signal it artificially, change its deadline,
+  or suppress teardown. Compare the event's normal lifecycle on Windows
+  or trace the real startup work that could release it.
+- The game-only visual baseline reached the local-save notice at 115 s and
+  the driving-controls loading spinner at 135/160 s, then self-exited at
+  171.159 s. The long-wait run still displayed the shrine/car loading screen
+  at 145 s. No run here confirmed interactive driving; both diagnostic
+  launches left the EXE hash unchanged. Private traces:
+  `fh6-visual-dec27.50qk7mng`, `fh6-long-wait-dec27.zogxp_bl`.
+- Fixed D3D12 `FORMAT_INFO` and verified its ABI with the Win64 COM test
+  (fails before the change, passes after). The first 32 logged live queries
+  were formats 10 and 99, both returning one plane; this did not prevent
+  self-exit (168.594 s in `fh6-exit-timeline-dec27.o_gv1y6y`). The opt-in
+  `BEER_NATIVE_LONG_WAIT_TRACE` records copied finite relative waits of at
+  least 30 s, elapsed time, result and candidate stack addresses. Loader,
+  native synchronization and D3D12/Vulkan tests passed.
+
+## FH6 fault-context repeats (2026-12-27)
+
+- Two bounded launches with the fault-time RSP/TEB diagnostic enabled reached
+  swapchain resize and then requested `NtTerminateProcess(self, 0)` on
+  thread 50 after 135.975 s and 149.024 s. The traces show 75 and 76 successful
+  stack decommits, respectively. Neither the GDK stack-probe fault nor the
+  cleanup kernel trap recurred, so these launches did not exercise the new
+  fault diagnostic. Neither run confirmed gameplay. The EXE SHA-256 matched
+  before and after each launch; the production mount was not changed.
+- Both traces again show unmap, close, close, and two successful protection
+  calls immediately before class-5 enumeration on the traced thread. The
+  number of file-size queries before that boundary varied (243 vs. 300), so
+  shutdown is not tied to a fixed count of those queries. Reported physical
+  allocation was below EOF in 60 and 75 queries respectively; that difference
+  remains observable, but there is no evidence that it triggered shutdown.
+- Private traces: `fh6-fault-context-dec27.QE76sQ4s` and
+  `fh6-fault-repeat-dec27.FgzAimFV`. For the consistent clean exit, a
+  stage-matched comparison of API outputs before process enumeration is more
+  useful than another unchanged baseline run. Keep fault diagnostics enabled
+  on future runs in case either intermittent fault recurs.
+
+## FH6 genuine Linux Steam shortcut (2026-12-27)
+
+- Launched the existing shortcut unchanged with the official Linux Steam
+  client using its saved session. The client logged a successful sign-in
+  before Proton started. The shortcut used Proton 11.0-3, not Experimental.
+  Private copy-on-write game storage and a separate Proton prefix kept the
+  original installation untouched; one game file was written in the overlay
+  and the original EXE hash matched. The Steam Runtime sandbox was not disabled.
+- Steam tracked the executable-bearing launch under the official FH6 app ID
+  at 04:20:55 and recorded exit code 0 for that tracked PID at 04:21:04.
+  No gameplay was confirmed. The later scope timeout applied to the Steam
+  client, not the already-exited game launch.
+- Proton still logged `steamclient_init_registry: Failed to connect to Steam`
+  before the game EXE load, despite the client sign-in. The game later loaded
+  native Steam API/client DLLs, but the trace did not capture the game's
+  `SteamAPI_Init` return. This rules out simply having no Steam client running
+  as a complete explanation of the shortcut failure; it does not distinguish
+  an isolation-related bridge problem from a title-specific one. Next use a
+  known-working Steam title as a control for that early warning in the same
+  runtime setup before attributing it to FH6. No entitlement, app ID, or
+  authentication behavior changed. Private trace: `fh6-steam-session-dec27.H68n7lvt`.
+
+## FH6 standalone Proton comparison (2026-12-27)
+
+- Tested Proton Experimental `experimental-11.0-20261221-x86_64` with its
+  matching Steam Linux Runtime 4, a separate compatibility prefix, and a
+  private copy-on-write overlay of the existing game directory. Proton's
+  game-directory write (the executable's `:4` path) stayed in the overlay.
+  The original EXE hash matched before and after. The bind/overlay setup did
+  not remount the production volume and does not reproduce native NTFS streams.
+- Both standalone runs loaded the game, initialized D3D12/Vulkan, loaded
+  native `xgameruntime.dll`, and reached `SteamAPI_Init`. Proton's client
+  bridge logged `Failed to connect to Steam`; the native Steam client DLL
+  loading successfully is not proof of working Steam IPC. The process-traced
+  repeat explicitly called `NtTerminateProcess(self, 0)` about 0.135 s after
+  the Steam init debug marker. Wrapper wall times were 16.76 s (first prefix
+  setup) and 12.84 s. Neither run established gameplay or a matched reason for
+  Beer's much later exit. No official Steam client was running, and no FH6
+  manifest was found in its configured library.
+- The previously reviewed Windows captures resolve the launch-route question:
+  the direct EXE with Steam running reached gameplay but was observed exiting
+  around 223 s in the Dec 21 run. The genuine Steam non-Steam shortcut reached
+  reported gameplay and remained alive longer; Steam tracking observed exit
+  around 748 s, with unknown cause. The two Windows routes used the same EXE
+  hash and executable-only command line. The closest Proton comparison is
+  therefore a genuine non-Steam shortcut launched by a signed-in Linux Steam
+  client with Proton enabled (not a standalone Proton invocation or a Steam
+  Store app launch). A direct run with that client already running is a useful
+  control. Do not infer ownership or copy/invent shortcut IDs or credentials.
+  Private traces: `fh6-proton-scope-dec27.jAP6HD0D` and
+  `fh6-proton-exit-dec27.3s5FD1HZ`.
+- User follow-up: launching from the Windows non-Steam shortcut made the
+  official FH6 library entry show Playing. The user already tried the Linux
+  Steam shortcut; the official entry did not show Playing there. This is a
+  reported difference in app tracking, not an ownership or authentication
+  result. The missing Steam connection in the standalone run was in Proton,
+  not in Beer, which had a signed-in provider. Next compare existing Steam
+  process-tracking records for those shortcut launches, if retained, rather
+  than repeating the UI check or changing app identity.
+- The retained Linux Steam console log links the FH6 shortcut metadata to
+  launch actions on Dec 2 by the same shortcut identifier. At the same times
+  (02:17:02 and 02:17:14), the process log attributed FH6/Proton records to
+  the official app ID. This distinguishes shortcut launch tracking from
+  process attribution. Neither log records the library UI state or establishes
+  that these are the exact attempts the user remembers. Do not treat an app ID
+  in either log as a license, authentication result, or gameplay evidence.
+
+## FH6 pre-cleanup transition (2026-12-27)
+
+- Four selected-thread traces show the same final sequence before class-5
+  process enumeration: file-size operations, section create/map/unmap, two
+  successful closes, and two successful `NtProtectVirtualMemory` calls from
+  `img+0x5489a5c`. That ordering is stable even though the traced native create
+  count ranged from 70 to 189. The only nonzero native statuses on that thread
+  between its first create and the first enumeration were the two early
+  `STATUS_OBJECT_NAME_NOT_FOUND` returns; no new NTSTATUS failure marks the
+  transition. Success statuses do not prove all emulated semantics are correct.
+- Added successful protection output scalars to the selected-thread trace,
+  replacing direct diagnostic pointer reads with `process_vm_readv`. The
+  matched launch showed the last two calls target the same executable `.text`
+  page at `img+0x5371000`: RX to RWX, then RWX to RWX. Both predate enumeration;
+  they are a repeatable boundary, not proof of what caused it. No guest code or
+  shutdown behavior changed.
+- The game requested exit 0 on thread 50 after 182.371 s, with 75 logged
+  successful decommits, zero logged fault markers, and unchanged EXE SHA-256.
+  The mount was not changed. No gameplay confirmed. Private trace:
+  `fh6-pre-cleanup-dec27.2rED0RMc`.
+
+## FH6 live disposition and cleanup follow-up (2026-12-27)
+
+- Three bounded launches used the existing provider, installation, and mount.
+  The EXE SHA-256 matched before and after each run. The first stopped at
+  45.820 s with an access violation in the stack probe at
+  `xgameruntime.dll+0xf2a17`; it emitted no selected-thread create records.
+  Private trace: `fh6-create-disposition-dec27.QugucUvz`.
+- The repeat reached shutdown cleanup, then faulted at 167.163 s, after 93
+  successful suspends and during the stack decommit loop. The kernel trap was
+  a `ret` with an unreadable stack slot outside the private host-call stack;
+  it did not have the earlier futex-wait overwrite signature. This run did
+  not capture the faulting RSP or prove it overlapped a decommit. Private
+  trace: `fh6-create-repeat-dec27.f2Rlwtka`.
+- Added opt-in faulting RSP/guest-stack bounds and successful decommit ranges.
+  With those diagnostics, FH6 resized the swapchain, completed 91 decommits
+  of `0xff000` bytes, and requested exit 0 on thread 50 after 199.058 s.
+  Neither fault appeared. Across the two runs that reached the file loop,
+  traced thread 50 used only `FILE_OPEN` and `FILE_CREATE`, not the dispositions
+  corrected below. This rules out the corrected result as a fix for the traced
+  path, not untraced threads. Cleanup can complete without a crash, and the
+  decision to shut down remains unexplained. No gameplay confirmed. Private
+  trace: `fh6-cleanup-stack-dec27.5q4IFEUp`.
+
+## Native file create disposition (2026-12-27)
+
+- A disposable-file contract failed on `FILE_OPEN_IF` reopening an existing
+  file: Beer returned `FILE_CREATED` in `IO_STATUS_BLOCK.Information`.
+  Beer now distinguishes open, exclusive creation, and overwrite using the
+  successful host operation. Win32 `OPEN_ALWAYS` and `CREATE_ALWAYS` report
+  `ERROR_ALREADY_EXISTS` when appropriate, including for overlapped handles.
+- The fixture covers missing paths, collisions, preservation on reopen and EOF
+  after overwrite. Native `FILE_SUPERSEDE` still uses the existing approximation;
+  no file replacement or allocation policy changed in this work.
+- The prior traced FH6 run recorded 245 native create calls but did not log their
+  dispositions or returned actions. The selected-thread syscall trace now
+  includes those scalars. Reopen and mapping also passed on the disposable
+  NTFS image, read-only and read/write. This is a verified compatibility fix,
+  not an identified cause of the shutdown. Fixture work did not change the game
+  mount; see the live follow-up above.
+
+## FH6 true NTFS stream backing isolated (2026-12-27)
+
+- Created a disposable NTFS image with different unnamed data and a 128 KiB
+  named stream. `ntfscat` independently verified the payload. Mounting the
+  image via `ntfs-3g` with `streams_interface=windows` exposed the stream as
+  a regular file descriptor without the Linux xattr size limit.
+- Added opt-in native-loader integration contracts for a disposable mounted
+  fixture. Beer opened the stream via the native `GLOBALROOT` volume path,
+  reported its correct EOF, created a section, and mapped matching bytes even
+  after closing the file handle. Read-only and read/write mounts both passed.
+  The writable section test flushed a changed byte and verified it through a
+  separate native open. After restoring that byte and unmounting, `ntfscat`
+  confirmed that both the named stream and unnamed data matched the originals.
+- No production loader behavior, installation files, or game mounts changed.
+  The real volume's block device is not readable by the current user, and the
+  existing colon-named sidecar must be accounted for in any privileged mount
+  comparison. The fixture establishes a backend that works, not that it fixes
+  FH6's exit. No FH6 run was made with a different mount configuration.
+
+## FH6 native file allocation metadata (2026-12-27)
+
+- Treat the user's working Windows run of the same installation as the
+  compatibility reference; no alternate account is available. The thread-50
+  file loop repeatedly queries `FileStandardInformation`. Beer rounded EOF
+  to 4 KiB instead of returning allocation independently and always returned one
+  link. The native regression failed before the fix on a 7-byte file with
+  128 KiB reserved and two hard links. It now passes, including short/null
+  buffers, a canary, and directory results. Build, native startup contracts,
+  and the syscall/dispatcher tests passed.
+- Added size-only diagnostics under the existing per-thread syscall trace.
+  With corrected allocation reporting, the same account and installation
+  still requested exit 0 on thread 50 after 186.021 s, without either old stack
+  probe signature. The game EXE SHA-256 was unchanged. Private trace:
+  `fh6-file-standard-dec27.GY2ZEnWb`.
+- The class-19 allocation setter is still a no-op. All 240 requests matched a
+  preceding successful EOF set on the same handle. All next queries reported
+  that EOF, but 59 reported fewer allocated bytes than requested. A disposable
+  file on the installation's NTFS mount returned `ENOTSUP` for Linux allocation
+  calls (with and without `KEEP_SIZE`); the same probe worked on tmpfs. Do not
+  use an EOF-changing fallback to emulate allocation. The mount exposes a real
+  stream through xattrs, distinct from Beer's colon-named sidecar. Its size
+  probe returned 65536; reading with that capacity returned `E2BIG`. A simple
+  xattr copy therefore isn't a reliable stream backend on this mount. Native
+  stream backing and allocation fidelity remain open; neither is established
+  as the shutdown trigger. No entitlement or termination behavior was changed.
+
+## FH6 timestamped clean-exit follow-up (2026-12-27)
+
+- Matched run with thread-50 syscall, Steam provider and HTTP response tracing:
+  enumeration at ~212.352 s (size probe followed by success), first suspend at
+  ~212.353 s, and guest-requested exit 0 at ~212.375 s. Service runtime was
+  212.647 s. Neither earlier WinHTTP stack-probe signature recurred.
+- All six Steam provider calls received transport replies, but the four ticket
+  requests were denied by the provider's local ownership check. The last denial
+  was at ~200.974 s, 11.4 s before exit. There were 24 HTTP 200 and three HTTP 101
+  response records, no observed 401; the last logged response was at ~207.259 s.
+  These timings neither prove a launch entitlement nor identify the exit trigger.
+- The two `STATUS_OBJECT_NAME_NOT_FOUND` returns immediately before the file
+  loop were both for the same native `GLOBALROOT` path ending in the executable's
+  `:4` stream. The same spelling then opened successfully 186 times in this run
+  and 983 times in the earlier thread-basic trace. The current Linux colon path
+  is a literal directory entry, not evidence that Beer opened the NTFS stream
+  exposed as `user.4`. This rules out a persistent namespace-resolution failure
+  for that path; it does not establish equivalent stream semantics or causality.
+  No runtime or game-file changes were made. Private trace:
+  `fh6-exit-timeline-dec27.vxll4pmf`.
+
+## FH6 WinHTTP callback stack and shutdown traces (2026-12-27)
+
+- Added bounded, opt-in stack scans for process enumeration and thread suspend
+  (`BEER_THREAD_WALK_TRACE_TID`). These report candidate addresses, not an unwind.
+  Two attempts stopped before those hooks: `libhttpclient.dll+0x27017` faulted
+  while probing from `gs:[0x10]` at 50.475 s and 93.473 s, then recursive UCRT
+  probes faulted. Private traces: `fh6-thread-walk-dec27.dfbnTkfr` and
+  `fh6-thread-walk-dec27.mjuVSXjx`.
+- WinHTTP could invoke a guest notification inline on the private host-call
+  stack while the TEB still described the Windows stack. A regression calls
+  `WinHttpConnect` through an emitted import thunk and received an RSP outside
+  the TEB bounds before the fix. Inline callbacks now reuse the guest-stack
+  bridge when an active guest stack is available; ordinary worker callbacks
+  run directly. The test also checks notification arguments and nested import
+  reentry. The loader build, native startup contracts, WinHTTP transport and
+  WebSocket tests passed.
+- Two matched live runs resized the swapchain and then self-terminated with
+  exit 0 on thread 50 after 150.634 s and 177.051 s, with neither of the prior
+  probe signatures. Both emitted identical enumeration and suspend scans.
+  Their shared image candidates are already present at enumeration time, before
+  any traced suspend. The older mapped-image capture does not decode several
+  candidates consistently, so it cannot establish the initiating branch. The
+  delayed exit is still unresolved; gameplay is not confirmed. Private traces:
+  `fh6-winhttp-stack-dec27.jOkTGxy0`, `fh6-winhttp-stack-repeat-dec27.4lzlATM8`.
+
+## FH6 exits without the worker-stack faults (2026-12-27)
+
+- Disassembly of the captured caller shows it obtaining `ThreadBasicInformation`,
+  then taking `StackLimit` and `StackBase` directly from the returned TEB. Live
+  thread-50 syscall tracing found the watched host-stack base immediately after
+  that query, as the address passed to `NtFreeVirtualMemory(MEM_DECOMMIT)`.
+  Beer’s import trampoline was publishing host bounds while an API was in flight.
+- Ordinary imports now leave the Windows bounds visible. The existing direct
+  FMOD load callback still receives matching bounds while executing on the host
+  stack. A regression test exercises the real Win64 thunk and stack switch.
+  The TEB-only live run had no bad libc returns; worker 24's decommit now targeted
+  its guest stack and succeeded. Four host wait polls then faulted on decommitted
+  guest argument arrays. The running-thread suspend implementation can defer
+  parking until the host implementation returns.
+- Multiple-object waits now snapshot handle arrays before blocking. Alertable
+  wait slices reuse a private snapshot; optional wait logging also takes its
+  input before blocking. A native test revokes the caller's array page after
+  wait registration and then signals the event. Build, `test-input`,
+  `test-native-sync` and `test-ki-dispatcher` passed.
+- Two runs with both changes reached swapchain creation and requested exit 0
+  on thread 50 after 131.594 s and 138.916 s, with no logged host-return trap or
+  worker fault. The traced run issued 77 successful suspends before the stack
+  cleanup pass. The same pre-suspend sequence (file/section operations, then
+  process enumeration) occurs with and without the fixes. Trace upstream of the
+  first suspend for the exit trigger; the worker faults were not required.
+  Private traces: `fh6-thread-basic-dec27.2gdRtFJN`, `fh6-teb-fix-dec27.GmhC0HrS`,
+  `fh6-wait-snapshot-dec27.rFcT2dxh`, `fh6-shutdown-final-dec27.kl9l0Hjj`.
+
+## FH6 worker-stack writer identified (2026-12-27)
+
+- A temporary read-only page watch on Windows thread 24's Beer host-call stack caught
+  **thread 50** writing into that page. The fault is at `vcruntime140.dll+0x12769`,
+  where `rep stosb` is filling with byte `0xcc`. The recorded registers describe a
+  1 MiB fill: the original destination and size were still in `R9` and `R8`, and
+  `RDI` was at its final page. The immediate guest caller was `img+0x536d94d`.
+  The deliberately induced write fault led to FHE01; it is not the normal exit.
+- Removed the page watch. With the normal writable stack, the installed GDK and
+  bundled CRT, Steam initialization and Vulkan swapchain creation succeeded. All
+  16 sampled words were `0xcc` on each of five affected waiters; a sixth fault
+  was outside the sampled path. Thread 50 then called `NtTerminateProcess(self, 0)`
+  at 150.926 s. This ties the bad return addresses to the fill, but does not establish
+  how the destination was obtained or why the game had entered the exit path.
+- The passive `BEER_WAIT_STACK_TID` option (with `BEER_KERNEL_TRAP_TRACE=1`) saw no
+  `VirtualQuery` or class-0 `NtQueryVirtualMemory` result covering the watched
+  stack base after worker 24 registered it. This does not cover earlier calls,
+  queries starting at an interior page, or non-query paths. No game or runtime DLL
+  changed. Private traces: `fh6-write-page-dec27.W1a0ojS2` and
+  `fh6-stack-query-dec27.1ihRMjuV`.
+
+## FH6 worker-stack overwrite spans at least 128 bytes (2026-12-27)
+
+- Expanded the opt-in shared wait snapshot to 16 words on dedicated host stacks,
+  checking mapping bounds and retaining the original four-word fingerprint.
+  It still tail-jumps to libc without adding a return slot. Only masks and
+  fingerprint equality are reported; no stack contents are logged by the probe.
+- In a matching signed-in run, all 16 words had changed on each of five worker
+  stacks, starting at the libc return address (offset `0x608` within each page).
+  The first four replacement words again matched across workers. The sixth
+  return fault was outside this shared wait probe. This is a lower bound on the
+  changed span, not proof of a single write, of where it started, or of who wrote it.
+- FH6 initialized Steam, created a Vulkan swapchain, and self-terminated with
+  code 0 on thread 50 after 130.774 s. Loader build, native sync and exception
+  dispatcher tests passed. Private trace: `fh6-wide-wait-dec27.TDMnB7m8`.
+
 ## DLL thread notifications no longer reread PE headers (2026-12-27)
 
 - The first native self-write run also hit a separate host fault in
@@ -13,9 +1134,13 @@
   and thread detach; both thread notifications run with the header inaccessible.
   Loader build, focused regression, `test-input`, `test-native-sync`, and
   `test-ki-dispatcher` passed.
-- No comparable FH6 rerun: the existing Steam provider reported `signed_out`.
-  This repair does not explain the separate matching host-stack overwrites or
-  the delayed code-0 self-exit. Writer and causal relationship remain unknown.
+- After Steam sign-in recovered, a bounded FH6 rerun initialized Steam and
+  created a Vulkan swapchain, then called `NtTerminateProcess(self, 0)` on
+  thread 50 after 199.274 s. Five worker wait returns again showed the same
+  four-word overwrite pattern; another host return fault was unsampled.
+  No DLL-thread-notification fault was identified in this run. The provider
+  stayed signed in after exit. The writer and its relationship to the exit
+  are still unknown. Private trace: `fh6-dll-notify-dec27.iwW2DUGv`.
 
 ## FH6 native self-write negative control (2026-12-26) — writer still unknown
 

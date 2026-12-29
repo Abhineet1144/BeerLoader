@@ -417,6 +417,7 @@ waiting (existing tools: `bd12_gpuprof`, shader-cache stats), then fix the bigge
 5. GPU frame ~30% heavier than vkd3d-proton in an earlier comparison; root push costs ~10% GPU at the title screen.
 6. `BEER_BD12_SAMPLE` startup crash on Onimusha.
 7. `make test-media` does not link (pre-existing: missing vulkan_presenter symbols).
+8. `VK_EXT_descriptor_heap` instead of `VK_EXT_descriptor_buffer` on NVIDIA: benched offline 2026-12-29, not worth porting now (at best ~1 fps in PBZ), see "2026-12-29 Descriptor heap bench".
 
 ## What -O2 does
 
@@ -1567,3 +1568,232 @@ screenshots ~0.6 s apart; "span" = first to last of the 14,669 pipelines created
 - Suites: d3d12v 18 PASS (copy queue default / 0 / both queues), bd12-rt 1 PASS, d3d12 exit 0. test-d3d11 and test-renderer do not link
   (missing loader-only symbols, no relation to this change).
 - RE8, no switches (d1, while the clamp was still a default): no hang at 1.3x + RT, load span 3.0 s (was 3.5-3.7), 141-149 fps.
+
+### Copy queue default: no fps cost in PBZ (2026-12-27, six launches, order 1 0 0 1 1 0)
+
+`beer-tools/scripts/copyab.sh`, bamboo spot, RT, last 9 windows of 120 frames, same loader (605ba3f5c47ef830), all six pictures complete:
+`BEER_BD12_ASYNC_COPY=1` 45.8 / 44.5 / 44.4 fps (mean 44.9), `=0` 46.3 / 42.2 / 42.9 (mean 43.8). Spread inside each side (1.4 and 4.1)
+is larger than the difference: no cost, no proven gain. The default stays on.
+- Launch 6 (copy off) showed "Compiling Shaders" for ~10 min; the other five did not. Trigger still unknown.
+- Frame time sits at two levels, ~21.6 and ~23.7 ms, and run 3 switched between them mid-run with a still camera. Unexplained lead.
+
+### PBZ two frame-time levels: not the card, probably the desktop (2026-12-28, three launches)
+
+`beer-tools/scripts/twospeed.sh` + `twospeed_join.py` (GPU state every 0.5 s, per-process GPU and CPU use), data in
+`/mnt/hdd2/beer-trace/pbz-twospeed-1228`, loader 840fc9bdf5d933da, bamboo spot, RT. Median 45.7 / 45.9 / 45.6 fps; no Xid.
+- Only run 3 had slow stretches (20:49:25-20:49:53 and 20:50:35-20:50:41, 40.6-44.3 fps). Clocks (2685/10501 MHz), temperature (69 C) and
+  limit flags (none) were the same as in the fast windows, so clocks, power and heat are ruled out.
+- Over 89 windows frame time correlates with CPU use of browser/VS Code (r = 0.52, permutation p < 0.001), not with gnome-shell or the game.
+  Correlation only: some slow windows had little app CPU, some busy ones were fast. Controlled on/off test owed. Yesterday's 42-43 fps runs
+  have no such record, so their cause is not known.
+- It does not explain the gap: undisturbed is ~46 fps against Windows' 60.
+- Launches 1 and 2 were stopped by the low-memory guard (free < 1024 MB; the game alone held 9.2-9.4 GB of its scope): launch 1 paused after
+  ~45 s in the scene, launch 2 during the load until it was continued. Check MEMGUARD lines before reading any "froze" or fps result.
+
+## 2026-12-29 Lead, not tested: `VK_EXT_descriptor_heap` on NVIDIA
+
+No measurement yet. The idea: bind D3D12 heaps through the Vulkan feature made for them, in case part of the gap to Windows is in how
+descriptors are reached.
+
+**What we have.** The PC's driver (610.57.04, Vulkan 1.4.341) offers `VK_EXT_descriptor_heap` revision 1. Beer has no code for it: heaps are
+descriptor buffers with mutable descriptors (`bd12_heapdb.c`), so this would replace a newer path than classic descriptor sets.
+
+**Why it may help**
+- ComputerBase, 2026-12-01, 19 games under Proton (geometric means, 1440p and 4K): RX 9070 XT, Windows ahead by 0-1% without ray tracing and
+  5-7% with it; RTX 5070 Ti, Windows ahead by 15-20% and 13-17%. The article names no cause. The same Proton on both cards points at
+  NVIDIA's driver or how the translation layer uses it.
+- Beer's gaps on this card are of that order: RE8 ~148 vs 182 fps, PBZ with RT ~45 vs 60 (separate runs, rough).
+- vkd3d-proton has merged support, and DXVK 3.0 reportedly uses it by default on NVIDIA (driver 595.84 or newer) to reduce a GPU-side cost.
+- Binding has cost us before: dynamic sampler indices, ~2.4 us per dispatch (2026-12-11).
+
+**Why it may not**
+- Buffer access is ruled out: all five ways within 3% (2026-12-13, classic sets).
+- The sampler cost already has a workaround (`BEER_BD12_SAMPLER_SETS=1`), which gave PBZ its gain and RE8 none.
+- Reports elsewhere conflict: some gains, one lower fps on a 4090 laptop, and driver bugs. No controlled Linux/Windows numbers found.
+
+**Test before any work in Beer** (extend `hotbench` / `bindbench` in `/mnt/hdd2/beer-tools/dispbench`): the same shaders through classic sets,
+descriptor buffers and descriptor heap, measuring
+1. texture reads with a dynamic heap index (never measured, the main question),
+2. sampler heap access with a dynamic index: does the ~2.4 us per dispatch go away without the table-set workaround?
+3. launch cost per dispatch and per draw, and the cost of changing root constants between them.
+
+If the heap path is not clearly faster in 1-3, stop here. If it is: opt-in switch, both translators (dxil-spirv, BSC), then A/B in PBZ and RE8
+with pictures checked.
+
+**Wider question (the user's view: drivers hold back Linux and Android).** To be looked at later. So far both kinds of cause are on record:
+driver side, the sampler cost above and, on phones, hangs with Adreno's own driver that Turnip does not have, and no BC textures on Mali;
+Beer side, SIFU 51 -> ~250 fps and RDR2 DX12 31 -> 58 on an unchanged driver.
+
+Sources: computerbase.de "Linux vs. Windows 11 im Test" (2026-12-01); phoronix.com "VKD3D-Proton Merges Vulkan Descriptor Heap Support";
+gamingonlinux.com on DXVK 3.0 (2026-06); github.com/recompdev/tequila issue 250. All but the first read as search summaries only.
+
+## 2026-12-29 Descriptor heap bench: not the gap to Windows
+
+Answers the "2026-12-29 Lead" above. `/mnt/hdd2/beer-tools/dispbench/heapbench` (heapbench..4.c): the same SPIR-V through classic sets,
+descriptor buffers (Beer's mutable layout) and `VK_EXT_descriptor_heap` (shader bindings mapped onto the heap at pipeline creation, so no new
+SPIR-V is needed). Driver 610.57.04, texture values checked, 0 wrong, no Xid. Medians, ns per dispatch or draw:
+
+| case | descriptor buffer | heap, output by address | heap, storage buffer from the heap |
+|---|---|---|---|
+| empty dispatches back to back | 240 | 33-46 | 600 |
+| 1 group, barrier after each | 1,220-1,250 | 1,075-1,085 | 1,135 |
+| 256 groups, barrier after each | 2,400-2,670 | 2,350-2,380 | 2,410 |
+| draws, constants change | 19 | 18 | 18 |
+
+(sampler-heap rows; an embedded static sampler on the heap path also costs ~600 back to back.)
+- Texture reads cost the same all three ways (1M threads, 16 reads each, index per thread: 1.965 / 1.952 ms), although a descriptor-buffer image
+  is 4 bytes and a heap image 32.
+- Upper bound for PBZ: ~3,100 dispatches x 0.1-0.2 us = 0.3-0.6 ms of a 21.8 ms frame, about 1 fps; can turn into a loss with storage buffers.
+  Decision: do not port now. Not covered: ray tracing shaders, real game shaders, uniform buffers through the heap.
+- The 2026-12-11 sampler cost still exists (`hotbench samp.spv` 1.4-1.6 us vs ~0.1) but heapbench's descriptor-buffer shader does not
+  trigger it; why the two differ is not known. SAMPLER_SETS stays needed.
+
+**Side finding: memory traffic on the PC slows GPU launches.** Same GPU clock (2,700 MHz) and PCIe gen4 x16. Round 3, the only one without another
+session compiling: empty dispatches 241 ns idle, 246 with 6 arithmetic threads, 975 with 6 memory-copy threads (heap path 608 / 610 / 2,847).
+With a barrier after each dispatch the descriptor-buffer path hardly changes (1,249 / 1,244 / 1,316). So the GPU waits for something in system
+RAM per launch, presumably the command stream. Possible cause of PBZ's slow stretches when the desktop is busy (2026-12-28); not shown in
+game. Do not run these benches, or fps A/Bs, while something compiles.
+
+## 2026-12-29 PBZ: BSC against dxil-spirv for all shaders (six launches, order d b b d d b)
+
+RT, bamboo spot, still camera, the five PBZ switches, one frozen build (7684955616791011). Mean of the last 20 fps windows (~54 s) per launch:
+
+| | fps per launch | mean | live pipelines |
+|---|---|---|---|
+| dxil-spirv | 43.5, 44.2, 42.9 | 43.5 | 8,477-8,990 |
+| BSC | 44.6, 44.7, 47.0 | 45.4 | 2,082-2,818 |
+
+- All six pictures complete, 0 Xid, no memory-guard pause. In the last run five BSC shaders or groups fell back to dxil-spirv (UAV counters in
+  three RT shaders, 2D compute derivatives, DXIL op 165).
+- **Not a clean comparison:** BSC had its own new cache folder, dxil-spirv the user's old one (RT pipeline cache 828 MB against 42-113 MB) and
+  3-4 times as many live pipelines. The gain may come from that instead of the shader code. Also, dxil-spirv reached 45.6-45.9 (medians) on 12-28.
+- Control owed: dxil-spirv with a new cache folder of its own. If that is as fast, the old cache / pipeline count is the lead, not BSC.
+- The unmeasured cache-filling launch (empty cache) still lacked the player character and bushes ~150 s after the load: its 46-48 fps is invalid.
+- The third BSC launch showed the long "Compiling Shaders" screen (menu after 511 s, 41 s in the others); trigger still unknown.
+- One other session's memory-ballast test overlapped the last ~15 s of the first dxil-spirv run; its fps did not change.
+- `/mnt/hdd2/beer-tools/scripts/bscab.sh` + `bscab_sum.py`; data and frozen build in `/mnt/hdd2/beer-trace/pbz-bsc-1229`.
+
+## 2026-12-29 RE8, Proton 11 against Beer: reference run (in progress)
+
+- User's Proton run at the save view (654-665 dispatches, 874k groups per frame, 1.3x, RT on, vkcount and MangoHud loaded): 50 windows, median
+  158.6 fps, mostly 156-160 by eye; 250 W, 2,685 MHz, 99% busy. Beer at this view in recent runs: 140-149 fps. So ~0.5-0.8 ms per frame is Beer's own.
+- vkcount extended (`/mnt/hdd2/beer-tools/vkcount`): `BEER_VKCOUNT_TS=2`, or `~/.cache/vkcount-ts` containing `2`, stamps every pass and every
+  barrier outside passes and writes them in order with running dispatch/draw counts to `~/.cache/vkcount-<pid>.seq` (one frame in eight), so
+  the two frames can be lined up. Remove `~/.cache/vkcount-ts` afterwards. Next: one Proton run, then Beer with the same tool.
+- **Proton hung too:** 18:53:23, Xid 109 CTX SWITCH TIMEOUT in Proton's re8.exe (the run above, 1.3x + RT, about 5 minutes in, as the user
+  restarted/reloaded; frame counts were changing from the save view). Same Xid and settings as Beer's RE8 hang, so that hang is probably the game's stray buffer index
+  rather than Beer's fault; the shader was not identified under Proton. Only the old counting layer was loaded, no timestamps.
+
+### RE8 frame lined up step by step: Beer's 0.6 ms located (2026-12-29, 18:55-19:02)
+
+Save view, 1.3x + RT, vkcount level 2 (stamps at every pass and every barrier outside passes) in both. Proton 11: ~161 fps. Beer
+(HEAP_CLAMP_BUFFERS=1, frozen loader 7684955616791011): 149 fps at best (145-149) in two runs. Medians over 334-366 identical frames; Beer's
+main block repeats within 0.01 ms between its runs. Data `/mnt/hdd2/beer-trace/re8-cmp-1229`, scripts `vkcount/seqcmp.py`, `seqalign.py`.
+
+| command buffer | Proton ms | Beer ms |
+|---|---|---|
+| culling + small dispatches | 0.70 | 0.56 |
+| depth / first G-buffer | 0.79 | 0.93 |
+| main | 4.44 | 5.04 |
+
+Main block, where the difference sits (ms, Proton -> Beer):
+
+| step | Proton | Beer | note |
+|---|---|---|---|
+| two depth-stencil copies | 0.090, 0.083 | 0.168, 0.153 | Beer copies depth and stencil separately; DS_COPY_MERGE=1 exists |
+| four 2048x2048 shadow passes | 0.009, 0.034, 0.010, 0.010 | 0.052, 0.062, 0.050, 0.050 | exactly one more draw per pass in Beer; Beer issues no draws of its own |
+| second compute step after the deferred passes (32,535 groups) | 0.040 | 0.184 | same group count; shader not identified |
+| full-screen draw into 1 target + depth, then 2 targets | 0.327, 0.058 | 0.432, 0.076 | same draw count |
+| G-buffer (4 targets + depth) | 0.450 | 0.487 | 459 against 463 draws |
+| clears before the shadows | 0.194 (compute, 219k groups) | 0.116 | Beer cheaper |
+
+- Everything else matches within ~0.03 ms per step, bloom chain included. So the gap is a few specific steps, not a general cost per operation.
+- The depth-only pass in the second block is slower too (0.365 -> 0.403). Full-screen work with depth being ~10-30% dearer fits lost depth or
+  colour compression (images are MUTABLE_FORMAT without a format list); guess, to be tested with IMAGE_FORMATS=1 per step.
+- Next: per-step timing with DS_COPY_MERGE=1 and IMAGE_FORMATS=1; identify the extra shadow draw and the slow compute shader from a frame trace.
+
+**Four more Beer runs (19:04-19:11, 0 Xid):**
+- `BEER_BD12_DS_COPY_MERGE=1`: both depth copies drop to about Proton's level; main block 5.04 -> 4.89 ms, 149 -> 152.5 fps. Confirmed per step.
+- `BEER_BD12_IMAGE_FORMATS=1`: no step changes (153 with both). The compression guess for the full-screen draws is wrong.
+- Trace: the slow compute step is 1b7cad8aebb74bbf (5 texel fetches, image writes, no buffers, so the buffer clamp does not touch it). The extra
+  draw at the start of each shadow pass is not an indirect or indexed draw (plain draws were not traced).
+- Two leads, not yet run in the game: (1) Beer answers DepthBoundsTestSupported = 0, vkd3d-proton 1; `BEER_BD12_DEPTH_BOUNDS=1` was judged by
+  noisy total fps on 12-08. (2) vkd3d-proton clears UAV images with a compute shader (its clear step has 195k more groups, 0.19 ms), Beer with
+  vkCmdClearColorImage (~0.01 ms); a fast clear may make later storage writes dearer (guess).
+- Test copy `/mnt/hdd2/beer-trace/re8-cmp-1229/beer-trace-build` (main folder untouched): `BEER_BD12_UAV_CLEAR_CS=1` (compute clear, 2D images),
+  plain draws, targets and UAV clears in the frame trace, `bd12_clear_test.c`. Suite 18 PASS off and on; clear test 5 formats right, no
+  validation messages. Runner: `beer-tools/scripts/re8step.sh`.
+
+**Five more Beer runs with the test copy (19:15-19:23, 0 Xid; all with DS_COPY_MERGE=1):**
+- `BEER_BD12_DEPTH_BOUNDS=1`: RE8 creates depth-bounds pipelines, but the slow full-screen draw stays 0.431 ms (Proton 0.327). ~153.4 fps against
+  152.5, one run: not a proven gain.
+- `BEER_BD12_UAV_CLEAR_CS=1`: ~151.6 fps, 1-2 fps slower. Dropped; it exists only in the test copy.
+- Without the timing tool: ~155 fps, so level-2 timing costs about 2-3 fps.
+- Frame trace (trace3.log): the extra draw in each of the four 2048x2048 shadow passes is a game DrawInstanced(3), pipeline 22fe94caab24bdba,
+  depth target only. It costs ~0.045 ms per pass, ~0.18 ms per frame. Proton's passes lack it, and the vkd3d-proton source has nothing that
+  would replace such a draw, so the game itself takes another path. pass-clears is 7 per frame in both.
+- Lead: RE8 loads `C:\Windows\System32\nvapi64.dll` by full path; Beer answers "does not resolve" although it implements NVAPI. Proton 11 puts
+  the file there unless the title is on its disable list. Whether NVAPI causes the extra draw is NOT shown yet.
+- Test copy: `BEER_NVAPI_SYSTEM32=1` makes that path load Beer's NVAPI (checked with a small exe: load, query, init OK; off = fails as before).
+
+**NVAPI found (19:29-19:32, 2 runs, 0 Xid, DS_COPY_MERGE=1 + BEER_NVAPI_SYSTEM32=1):** cause confirmed. The four extra shadow draws are gone in
+the timing and in the trace; shadow passes match Proton. Main block 4.86 -> 4.71 ms (Proton 4.44). ~155 fps with the timing tool (152.5 before),
+~156.5 without it (155 before). Same picture. The game asks for four NVAPI entries Beer lacks (0xAD298D3F, 0x593E8644, 0x351DA224, 0x33C7358C).
+`BEER_NVAPI_SYSTEM32=1` is now in the main loader.c too, default off (exe check: off fails, on loads; logical-GPU self test PASS).
+- Left against Proton: lighting shader 406e5ebc4c038a3a 0.427 vs 0.327 ms, 966e7a0718ea2361 0.077 vs 0.058, compute step after 1b7cad8a 0.15,
+  another full-screen draw 0.100 vs 0.078, G-buffer 0.498 vs 0.450.
+- Next lead: Proton pushes ~571 descriptors per frame (root CBVs as uniform buffers), Beer 0 (raw addresses). `BEER_BD12_CBV_PUSH=1` does the
+  same; its "no gain" verdict came from PBZ, no RE8 measurement is on record. It changes every pipeline, so the first run only warms the cache.
+
+**Both fixes made the default on 2026-12-29** (user: valid improvements should not sit behind a switch):
+- Depth+stencil in one copy: default on, `BEER_BD12_DS_COPY_MERGE=0` turns it off. Readback test: depth and stencil exact in both modes, no
+  validation messages.
+- nvapi64.dll by its System32 path: default on when an NVIDIA driver is installed (/proc/driver/nvidia/version), `BEER_NVAPI_SYSTEM32=0` turns
+  it off, `BEER_NO_NVAPI=1` still hides NVAPI entirely. Other games not played with it yet.
+
+**`BEER_BD12_CBV_PUSH=1` in RE8 (19:37-19:45, new default build, 0 Xid): a real gain.** Root CBVs as pushed uniform buffers, as vkd3d-proton.
+- Main block 4.70 -> 4.58 ms per whole frame (Proton 4.44). The first figure given, 4.45, was a sum of per-step medians and hid a moving stall. Lighting draw 0.427 -> 0.395 (Proton 0.327), the 73k-group compute step
+  0.293 -> 0.152 (Proton 0.142), the 36k-group step 0.384 -> 0.341 (0.410), a full-screen draw 0.100 -> 0.080 (0.078). 529 pushes per frame (Proton 571).
+- fps: ~157.5 with the timing tool (155 before), 159-159.5 without it (~156.5 before). Proton ~161 with the tool, not measured without.
+- The earlier "no gain" verdict came from PBZ, where two cold runs also ended early (0xFFFF7001, cause unknown). Still opt-in: it changes every
+  root-signature pipeline, so each game recompiles once. Owed: PBZ again, Pragmata, one more RE8 pair.
+- The automatic save loading failed in these runs: loadrec.py only knows an executable named `loader`, the frozen copy was `loader-main`. The save
+  view was reached anyway (650.5 dispatches per frame, same step list as before).
+
+**Where the rest of the RE8 gap is (offline, 19:50): a second-queue stall.** Sums of per-step medians mislead; use whole-buffer medians.
+- Each frame has stalls of ~0.145 ms that land in whichever step is running. Beer: mean 1.93 per frame, at ~1.0 ms and at ~3.5 or ~4.5 ms after the
+  frame's first list. Proton: 1.16, nearly all at ~1.0-1.5 ms.
+- They match when RE8's other queues run: the copy list at ~1.1 ms (Beer) / 0.7 (Proton), three compute lists at 3.37 or 4.36 ms (Beer) / 2.5 (Proton).
+  All four lists are empty: no command in the trace, 0-3 us long. The match is by timing statistics (the tool records one frame in eight), so the
+  game run below has to confirm it. Beer's compute queue sits in the graphics family; I assume vkd3d-proton uses the async compute family (not checked).
+- The depth pass runs at two speeds (0.23 / 0.41 ms) in both; the total stays the same, so that is where a stall lands, not a gain to chase.
+- Undisturbed steps still dearer in Beer: G-buffer +0.04, lighting +0.07 and +0.02. Cheaper: clears -0.07, the 36k-group step -0.07.
+- **New, opt-in `BEER_BD12_SKIP_EMPTY=1`** (bd12_com.c queue_execute, bd12_com_list.c LIST_CUR_STATE): a list that recorded only state is not submitted.
+  With `BEER_BD12_SIGNAL_CPU=1` the Signal after it needs no submission either. `bd12_empty_test.c`: 500 rounds over three queues pass in five
+  switch combinations, no validation messages; suite 18 PASS with and without.
+- RE8, 20:01 (`skipplain`, with CBV_PUSH): picture right, 0 Xid, fps not decided. The run ended while RE8 was still building pipelines (11,600 of
+  ~25,000): median 158-160 in quiet windows, with 24 slow windows. The earlier cold run `cbvwarm` had the same hitches and gained ~2 fps once built.
+  Settled reference without the skip: 159.3 (`cbvplain`). A settled run and a timed run are owed.
+- 19:58 run `skip` is INVALID (dark, wrong picture): the loader copy sat in a folder without third_party/dxil-spirv, so the DXIL translator was
+  missing. `re8step.sh` now refuses such a copy and reports runs whose pipelines had not finished building.
+- **RE8 settled, 20:07-20:11: 159.3 -> 163.3 fps** (`skipwarm`, CBV_PUSH + SKIP_EMPTY + SIGNAL_CPU against `cbvplain`, 25,000 pipelines built in
+  both, no slow window in the 85 s steady stretch). With the timing tool (`skipts`): ~161 (157.5 before), the same as Proton's ~161 with it.
+  Stalls per frame in the view 1.01 -> 0.03 (Proton 0.31, same counting; the older 1.93 / 1.16 used another threshold), main block 4.58 -> 4.435 ms
+  (Proton 4.439). So the stall came from the second-queue submissions. Pictures right, 0 Xid.
+- Open: which of the two switches does it (SKIP_EMPTY alone not run; SIGNAL_CPU alone cost PBZ ~1.5 fps on 12-13, so it should not become a global
+  default as it is), Proton's fps without the timing tool, other games.
+- **SKIP_EMPTY alone, 20:17 (`skiponly`, with CBV_PUSH, no SIGNAL_CPU): 163.9 fps median (10th-90th percentile 162.3-164.2, best 164.5)**, no slow window, 0 Xid. The skip gives
+  the whole gain; SIGNAL_CPU adds nothing here (163.2 with it) and stays off. Proton: 164 max (read by the user, no timing tool). Level.
+- **The skip is now the default** (`BEER_BD12_SKIP_EMPTY=0` submits empty lists again); off with the GPU profiler and in list barrier mode. In-game
+  only RE8 has run with it. `BEER_BD12_CBV_PUSH=1` is still opt-in and these numbers need it.
+- Lighting draw 406e5ebc4c038a3a: 0.393 ms with CBV_PUSH, 0.396 in `skipts`, Proton 0.327, so root constant reads are not its cost. Next: how its target,
+  depth and input images are created and bound.
+- Lead for the lighting and G-buffer passes: with ASYNC_COPY (default) every Beer image is CONCURRENT over all families, copy family included;
+  vkd3d-proton keeps render targets and depth to its image family list, or EXCLUSIVE when the driver guarantees implicit sharing (resource.c 1010-1055).
+  Whether NVIDIA drops compression for it is not known. Test: `BEER_BD12_ASYNC_COPY=0` (all images EXCLUSIVE) with the step timing.
+- **Image sharing ruled out, 20:31 (`nocopyq`, `BEER_BD12_ASYNC_COPY=0`, timed):** lighting 0.396 -> 0.396 ms and G-buffer +0.036 against Proton in both,
+  so CONCURRENT images are not their cost. It was slower overall: 157.8 against 160.9 fps, main block 4.435 -> 4.746 ms, the extra time in three
+  steps outside passes (+0.137, +0.129, +0.029). Keep ASYNC_COPY on.
+- The Xid 109 at 20:30:23 was a different re8.exe, started through Steam (most likely the user's Proton session), 25 s before this run. None in Beer.
+- Next to compare for these passes: depth and colour image layouts in the pass (Beer uses mostly GENERAL plus the depth layouts of bd12_image.c;
+  vkd3d-proton picks per resource and picks GENERAL with unified_image_layouts), then the shading-rate attachment.

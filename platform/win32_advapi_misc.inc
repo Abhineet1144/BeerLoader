@@ -599,6 +599,61 @@ static u64 __attribute__((ms_abi)) impl_MapViewOfFile(u64 mapping, u32 access, u
 static u64 __attribute__((ms_abi)) impl_UnmapViewOfFile(void *base)
     { return beer_nt_section_unmap(base) == 0 ? 1 : (g_last_error = 487, 0); }
 
+/* MapViewOfFile3(mapping, process, base, offset, bytes, MEM_*, PAGE_*, MEM_EXTENDED_PARAMETER *, count) maps with a
+ * page protection instead of FILE_MAP_* rights, and can replace a placeholder of VirtualAlloc2.
+ * Contract: Microsoft Learn MapViewOfFile3, UnmapViewOfFile2, MapViewOfFileNuma2, CreateFileMapping2. */
+static int beer_view_own_process(u64 process) { return process == (u64)-1 || process == (u64)(u32)getpid(); }
+static u64 __attribute__((ms_abi)) impl_MapViewOfFile3(u64 mapping, u64 process, void *base, u64 offset, u64 bytes,
+                                                       u32 type, u32 protect, const u64 *params, u32 count)
+{
+    if (!beer_view_own_process(process)) { g_last_error = 6; return 0; }
+    const int replace = (type & BEER_MEM_REPLACE_PLACEHOLDER) != 0;
+    if (type & ~(BEER_MEM_RESERVE | BEER_MEM_REPLACE_PLACEHOLDER)) { g_last_error = 87; return 0; }
+    if (offset & (replace ? 0xfffu : 0xffffu)) { g_last_error = 1132; return 0; }             /* ERROR_MAPPED_ALIGNMENT */
+    if (!replace && ((u64)(uintptr_t)base & 0xffffu)) { g_last_error = 1132; return 0; }
+    for (u32 i = 0; params && i < count; ++i) {
+        const u32 kind = (u32)(params[i * 2] & 0xff);
+        const u64 *need = kind == 1 ? (const u64 *)(uintptr_t)params[i * 2 + 1] : NULL;       /* lowest, highest, alignment */
+        if ((need && (base ? (need[0] || need[1] || need[2]) : (need[0] || need[1] || need[2] > 0x10000u))) || (kind != 1 && kind != 5 /* NUMA node */)) {
+            g_last_error = 87;
+            return 0;
+        }
+    }
+    s64 at = (s64)offset;
+    size_t size = (size_t)bytes;
+    void *address = base;
+    const u32 status = beer_nt_section_map(mapping, &address, 0, &at, &size, 1, type, protect);
+    if (getenv("BEER_NT_SECTION_DIAGNOSTICS"))
+        fprintf(stderr, "[MAPPING] MapViewOfFile3 handle=0x%llx base=%p offset=%llu size=%llu type=0x%x protect=0x%x -> status=0x%x base=%p\n",
+                (unsigned long long)mapping, base, (unsigned long long)offset, (unsigned long long)bytes, type, protect, status, address);
+    if (status) {
+        g_last_error = status == BEER_STATUS_INVALID_HANDLE ? 6u : status == BEER_STATUS_ACCESS_DENIED ? 5u :
+                       status == BEER_STATUS_INVALID_PARAMETER ? 87u : status == BEER_STATUS_CONFLICTING_ADDRESSES ? 487u : 8u;
+        return 0;
+    }
+    g_last_error = 0;
+    return (u64)(uintptr_t)address;
+}
+static u64 __attribute__((ms_abi)) impl_MapViewOfFileNuma2(u64 mapping, u64 process, u64 offset, void *base, u64 bytes,
+                                                           u32 type, u32 protect, u32 node)
+    { (void)node; return impl_MapViewOfFile3(mapping, process, base, offset, bytes, type, protect, NULL, 0); }
+static u64 __attribute__((ms_abi)) impl_UnmapViewOfFile2(u64 process, void *base, u32 flags)
+{
+    if (!beer_view_own_process(process)) { g_last_error = 6; return 0; }
+    if (flags & ~3u) { g_last_error = 87; return 0; }                 /* 1: MEM_UNMAP_WITH_TRANSIENT_BOOST, a scheduling hint */
+    const u32 status = flags & BEER_MEM_PRESERVE_PLACEHOLDER ? beer_nt_section_unmap_to_placeholder(base) : beer_nt_section_unmap(base);
+    if (status) { g_last_error = status == BEER_STATUS_NO_MEMORY ? 8u : 487u; return 0; }
+    return 1;
+}
+static u64 __attribute__((ms_abi)) impl_UnmapViewOfFileEx(void *base, u32 flags) { return impl_UnmapViewOfFile2((u64)-1, base, flags); }
+static u64 __attribute__((ms_abi)) impl_CreateFileMapping2(u64 file, void *attributes, u32 access, u32 protect, u32 allocation,
+                                                           u64 size, const u16 *name, const u64 *params, u32 count)
+{
+    (void)access; (void)params;
+    if (count || (allocation & 0x80000000u)) { g_last_error = count ? 87u : 1314u; return 0; }      /* SEC_LARGE_PAGES needs a privilege Beer never grants */
+    return impl_CreateFileMappingW(file, attributes, protect | allocation, (u32)(size >> 32), (u32)size, name);
+}
+
 /* ---- Event Log (advapi32) ----
  * Beer has no Windows event log. Event sources and logs are handles that accept writes and read as empty: ReportEvent
  * succeeds and prints the message strings, as a log sink. Programs register a source at start-up and report errors

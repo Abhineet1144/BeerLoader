@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "win32_nt_section.h"
+#include "win32_virtual_memory.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -19,14 +20,7 @@
 #define BEER_NT_SECTION_HANDLE_BASE UINT64_C(0xb3000000)
 #define BEER_NT_SECTION_HANDLE(slot) (BEER_NT_SECTION_HANDLE_BASE + (uint64_t)(slot) * 4u)   /* like NT: multiples of 4 */
 #define BEER_NT_SECTION_HANDLE_END BEER_NT_SECTION_HANDLE(BEER_NT_SECTION_CAPACITY)
-#define BEER_PAGE_NOACCESS          UINT32_C(0x01)
-#define BEER_PAGE_READONLY          UINT32_C(0x02)
-#define BEER_PAGE_READWRITE         UINT32_C(0x04)
 #define BEER_PAGE_WRITECOPY         UINT32_C(0x08)
-#define BEER_PAGE_EXECUTE           UINT32_C(0x10)
-#define BEER_PAGE_EXECUTE_READ      UINT32_C(0x20)
-#define BEER_PAGE_EXECUTE_READWRITE UINT32_C(0x40)
-#define BEER_PAGE_EXECUTE_WRITECOPY UINT32_C(0x80)
 
 void *beer_mmap_granular(size_t length, int prot, int flags, int fd, long offset)
 {
@@ -71,7 +65,9 @@ typedef struct {
     int used;
     void *base;
     size_t size;
-    int commit_protection; /* initial view rights; zero for SEC_IMAGE views */
+    int commit_protection; /* initial view rights */
+    int image;             /* a SEC_IMAGE view: nothing to commit */
+    int placeholder;       /* replaced a placeholder and may become one again */
 } BeerNtView;
 
 static BeerNtSection g_sections[BEER_NT_SECTION_CAPACITY];
@@ -332,8 +328,8 @@ uint32_t beer_nt_section_map(uint64_t handle, void **base_address,
                              uint32_t allocation_type, uint32_t protection)
 {
     (void)inherit_disposition;
-    (void)allocation_type;
-    if (!base_address || !view_size || zero_bits > 21)
+    const int replace = (allocation_type & BEER_MEM_REPLACE_PLACEHOLDER) != 0;
+    if (!base_address || !view_size || zero_bits > 21 || (replace && !*base_address))
         return BEER_STATUS_INVALID_PARAMETER;
     int prot = protection_to_posix(protection);
     if (prot < 0) return BEER_STATUS_INVALID_PARAMETER;
@@ -371,6 +367,10 @@ uint32_t beer_nt_section_map(uint64_t handle, void **base_address,
         return BEER_STATUS_INVALID_PARAMETER;
     }
     size_t available = section.size - (size_t)offset_value;
+    if ((section.attributes & BEER_SEC_IMAGE) && replace) {
+        pthread_mutex_unlock(&g_section_mutex);
+        return BEER_STATUS_INVALID_PARAMETER;                    /* data and page-file sections only */
+    }
     if (section.attributes & BEER_SEC_IMAGE) {
         int image_slot = -1;
         for (int candidate = 0; candidate < BEER_NT_VIEW_CAPACITY; ++candidate)
@@ -383,7 +383,7 @@ uint32_t beer_nt_section_map(uint64_t handle, void **base_address,
         size_t image_length = 0;
         uint32_t image_status = map_image_view(section.fd, base_address, &image_length, &image);
         if (!image_status)
-            g_views[image_slot] = (BeerNtView){.used = 1, .base = image, .size = image_length};
+            g_views[image_slot] = (BeerNtView){.used = 1, .base = image, .size = image_length, .image = 1};
         pthread_mutex_unlock(&g_section_mutex);
         if (image_status) return image_status;
         *base_address = image;
@@ -407,7 +407,7 @@ uint32_t beer_nt_section_map(uint64_t handle, void **base_address,
     int flags = copy ? MAP_PRIVATE : MAP_SHARED;
     void *requested = *base_address;
 #ifdef MAP_FIXED_NOREPLACE
-    if (requested) flags |= MAP_FIXED_NOREPLACE;
+    if (requested && !replace) flags |= MAP_FIXED_NOREPLACE;
 #endif
     /* A view can later be made writable with NtProtectVirtualMemory up to the section's own protection, so
      * map with the section's maximum rights and drop to the requested ones afterwards. */
@@ -426,6 +426,17 @@ uint32_t beer_nt_section_map(uint64_t handle, void **base_address,
             return BEER_STATUS_ACCESS_DENIED;
         }
     }
+    /* A placeholder must be replaced as a whole. Its pages stay mapped until the view lands on them, so the range is
+     * never free for another thread's mapping. */
+    if (replace) {
+        length = (length + (size_t)page - 1) & ~((size_t)page - 1);
+        if (!beer_placeholder_take(requested, length)) {
+            if (map_fd != section.fd) close(map_fd);
+            pthread_mutex_unlock(&g_section_mutex);
+            return BEER_STATUS_CONFLICTING_ADDRESSES;
+        }
+        flags |= MAP_FIXED;
+    }
     void *mapped = requested ? mmap(requested, length, map_prot, flags, map_fd, (off_t)offset_value)
                              : beer_mmap_granular(length, map_prot, flags, map_fd, (long)offset_value);
     int map_errno = errno;
@@ -435,8 +446,12 @@ uint32_t beer_nt_section_map(uint64_t handle, void **base_address,
                 (unsigned long long)handle, protection, section.protection, fd_mode, mapped, length);
     if (mapped != MAP_FAILED && map_prot != prot && mprotect(mapped, length, prot) != 0) {
         map_errno = errno;
-        munmap(mapped, length);
+        if (!replace) munmap(mapped, length);
         mapped = MAP_FAILED;
+    }
+    if (mapped == MAP_FAILED && replace) {                           /* the placeholder is still there afterwards */
+        (void)mmap(requested, length, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+        (void)beer_placeholder_put(requested, length);
     }
     if (mapped == MAP_FAILED) {
         pthread_mutex_unlock(&g_section_mutex);
@@ -452,7 +467,7 @@ uint32_t beer_nt_section_map(uint64_t handle, void **base_address,
 #endif
 
     g_views[view_index] = (BeerNtView){.used = 1, .base = mapped, .size = length,
-                                    .commit_protection = prot};
+                                    .commit_protection = prot, .placeholder = replace};
     pthread_mutex_unlock(&g_section_mutex);
     *base_address = mapped;
     *view_size = length;
@@ -479,7 +494,7 @@ int beer_nt_section_commit(void *address, size_t size, uint32_t protection)
         size_t remaining = view->size - (start - (uintptr_t)view->base);
         /* The host mapping rounds the last file page up as well. */
         remaining = (remaining + (size_t)page - 1) & ~((size_t)page - 1);
-        if (length > remaining || !view->commit_protection || prot < 0 ||
+        if (length > remaining || view->image || prot < 0 ||
             (prot & ~view->commit_protection)) {
             pthread_mutex_unlock(&g_section_mutex);
             errno = EINVAL;
@@ -493,6 +508,25 @@ int beer_nt_section_commit(void *address, size_t size, uint32_t protection)
     }
     pthread_mutex_unlock(&g_section_mutex);
     return 0;
+}
+
+uint32_t beer_nt_section_unmap_to_placeholder(void *base_address)
+{
+    if (!base_address) return BEER_STATUS_INVALID_PARAMETER;
+    uint32_t status = BEER_STATUS_INVALID_PARAMETER;
+    pthread_mutex_lock(&g_section_mutex);
+    for (int i = 0; i < BEER_NT_VIEW_CAPACITY; ++i) {
+        BeerNtView *view = &g_views[i];
+        if (!view->used || view->base != base_address) continue;
+        if (!view->placeholder) break;
+        if (mmap(base_address, view->size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) != base_address ||
+            !beer_placeholder_put(base_address, view->size)) { status = BEER_STATUS_NO_MEMORY; break; }
+        view->used = 0;
+        status = BEER_STATUS_SUCCESS;
+        break;
+    }
+    pthread_mutex_unlock(&g_section_mutex);
+    return status;
 }
 
 uint32_t beer_nt_section_unmap(void *base_address)

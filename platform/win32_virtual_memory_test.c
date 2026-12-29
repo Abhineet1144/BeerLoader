@@ -9,6 +9,26 @@
 #include <stdlib.h>
 #include <unistd.h>
 
+static void test_tracked_range(void)
+{
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    void *host = mmap(NULL, page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(host != MAP_FAILED);
+    uintptr_t base = 0;
+    size_t size = 0;
+    assert(beer_virtual_try_tracked_range((uintptr_t)host, &base, &size) == 0);
+    assert(base == 0 && size == 0);
+    assert(munmap(host, page) == 0);
+
+    void *guest = beer_virtual_alloc(NULL, page, BEER_MEM_RESERVE, BEER_PAGE_READWRITE);
+    assert(guest);
+    const uintptr_t address = (uintptr_t)guest;
+    assert(beer_virtual_try_tracked_range(address + page - 1, &base, &size) == 1);
+    assert(base == address && size >= page);
+    assert(beer_virtual_free(guest, 0, BEER_MEM_RELEASE));
+    assert(beer_virtual_try_tracked_range(address, &base, &size) == 0);
+}
+
 static void test_string_pointer_probes(void)
 {
     size_t page = (size_t)sysconf(_SC_PAGESIZE);
@@ -119,25 +139,25 @@ static void test_tracked_only_decommit(void)
 {
     const size_t page = (size_t)sysconf(_SC_PAGESIZE);
     volatile unsigned char stack_sentinel = 0x5a;
-    assert(!beer_virtual_free_tracked((void *)&stack_sentinel, 1, BEER_MEM_DECOMMIT));
+    assert(!beer_virtual_free_tracked((void *)&stack_sentinel, 1, BEER_MEM_DECOMMIT, NULL));
     assert(errno == EINVAL && stack_sentinel == 0x5a);
     unsigned char *host = mmap(NULL, page, PROT_READ | PROT_WRITE,
                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     assert(host != MAP_FAILED);
     memset(host, 0xa5, page);
-    assert(!beer_virtual_free_tracked(host, page, BEER_MEM_DECOMMIT) && errno == EINVAL);
+    assert(!beer_virtual_free_tracked(host, page, BEER_MEM_DECOMMIT, NULL) && errno == EINVAL);
     for (size_t i = 0; i < page; ++i) assert(host[i] == 0xa5);
     assert(!munmap(host, page));
     unsigned char *guest = beer_virtual_alloc(NULL, page,
         BEER_MEM_RESERVE | BEER_MEM_COMMIT, BEER_PAGE_READWRITE);
     assert(guest);
     guest[0] = 0x7b;
-    assert(beer_virtual_free_tracked(guest, page, BEER_MEM_DECOMMIT));
+    assert(beer_virtual_free_tracked(guest, page, BEER_MEM_DECOMMIT, NULL));
     BeerMemoryBasicInformation info;
     assert(beer_virtual_query(guest, &info, sizeof(info)) && info.state == BEER_MEM_RESERVE);
     assert(beer_virtual_alloc(guest, page, BEER_MEM_COMMIT, BEER_PAGE_READWRITE) == guest);
     assert(!guest[0]);
-    assert(beer_virtual_free_tracked(guest, 0, BEER_MEM_RELEASE));
+    assert(beer_virtual_free_tracked(guest, 0, BEER_MEM_RELEASE, NULL));
 }
 
 static void test_reserve_and_validation(void)
@@ -225,6 +245,40 @@ static void test_many_allocations(void)
     free(regions);
 }
 
+/* Placeholders: reserved without being committable, split, joined, replaced as a whole and restored. */
+static void test_placeholders(void)
+{
+    const size_t unit = 65536;
+    BeerMemoryBasicInformation info;
+    unsigned char *base = beer_placeholder_reserve(NULL, unit * 4, 0);
+    assert(base && !((uintptr_t)base & (unit - 1)));
+    assert(beer_virtual_query(base + unit + 5, &info, sizeof(info)) && info.state == BEER_MEM_RESERVE);
+    assert(info.allocation_base == (uintptr_t)base && info.region_size == unit * 3);
+    assert(!beer_virtual_alloc(base, unit, BEER_MEM_COMMIT, BEER_PAGE_READWRITE));             /* cannot be committed */
+    assert(!beer_placeholder_reserve(base, unit, 0) && errno == EEXIST);                       /* the range is taken */
+    assert(!beer_placeholder_split(base, unit * 4) && !beer_placeholder_split(base + unit, unit * 4));
+    const uint32_t preserve = BEER_MEM_RELEASE | BEER_MEM_PRESERVE_PLACEHOLDER, join = BEER_MEM_RELEASE | BEER_MEM_COALESCE_PLACEHOLDERS;
+    assert(beer_virtual_free(base + unit, unit, preserve));                                     /* 1 | 1 | 2 units */
+    assert(!beer_placeholder_allocate(base + unit * 2, unit, BEER_MEM_RESERVE | BEER_MEM_COMMIT, BEER_PAGE_READWRITE));  /* only part of one */
+    assert(!beer_placeholder_allocate(base, unit * 2, BEER_MEM_RESERVE | BEER_MEM_COMMIT, BEER_PAGE_READWRITE));         /* more than one */
+    assert(beer_placeholder_allocate(base + unit, unit, BEER_MEM_RESERVE | BEER_MEM_COMMIT, BEER_PAGE_READWRITE) == base + unit);
+    memset(base + unit, 7, unit);
+    assert(!beer_virtual_free(base, unit * 4, join));                                           /* memory in between */
+    assert(beer_virtual_query(base + unit, &info, sizeof(info)) && info.state == BEER_MEM_COMMIT && info.region_size == unit);
+    assert(beer_virtual_free(base + unit, unit, preserve));                                     /* private memory back to a placeholder */
+    assert(!beer_virtual_free(base, unit * 3, join));                                           /* ends inside one */
+    assert(beer_virtual_free(base, unit * 4, join) && !beer_virtual_free(base, unit * 4, join));
+    assert(beer_placeholder_allocate(base, unit * 4, BEER_MEM_RESERVE | BEER_MEM_COMMIT, BEER_PAGE_READWRITE) == base);
+    assert(base[unit] == 0);                                                                    /* fresh memory */
+    assert(beer_virtual_free(base, 0, BEER_MEM_RELEASE));
+    assert(beer_placeholder_reserve(base, unit * 2, 0) == base);
+    assert(!beer_virtual_free(base + unit, 0, BEER_MEM_RELEASE) && beer_virtual_free(base, 0, BEER_MEM_RELEASE));
+    assert(beer_virtual_query(base, &info, sizeof(info)) && info.state == BEER_MEM_FREE);
+    /* A collector reserves far more than there is memory. */
+    unsigned char *large = beer_placeholder_reserve(NULL, (size_t)1 << 40, 1u << 21);
+    assert(large && !((uintptr_t)large & ((1u << 21) - 1)) && beer_virtual_free(large, 0, BEER_MEM_RELEASE));
+}
+
 static uintptr_t g_test_image;
 static size_t g_test_image_size;
 static int test_image_lookup(uintptr_t address, uintptr_t *base, size_t *size)
@@ -303,6 +357,7 @@ int main(void)
 {
     test_write_watch();
     test_many_allocations();
+    test_placeholders();
     test_forward_query_and_commit_boundaries();
     size_t page = (size_t)sysconf(_SC_PAGESIZE);
     unsigned char *memory = beer_virtual_alloc(NULL, page * 2,
@@ -337,6 +392,7 @@ int main(void)
     test_decommit_validation();
     test_tracked_only_decommit();
     test_reserve_and_validation();
+    test_tracked_range();
     test_string_pointer_probes();
     test_image_pages();
     beer_virtual_memory_reset();

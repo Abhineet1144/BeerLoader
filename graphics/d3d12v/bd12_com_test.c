@@ -135,6 +135,24 @@ int main(void)
         if (f_cross) ((uint32_t(MS *)(void *))V(f_cross, 2))(f_cross);
         if (queue_b) ((uint32_t(MS *)(void *))V(queue_b, 2))(queue_b);
     }
+    {   /* Evict / MakeResident / SetResidencyPriority on a committed buffer the GPU writes: it stays usable */
+        uint32_t props[5] = { 1, 0, 0, 1, 1 };
+        struct { uint32_t dim, pad; uint64_t align, width; uint32_t h; uint16_t d, m; uint32_t fmt, sc, sq, layout, flags; }
+            big = { 1, 0, 0, 16u << 20, 1, 1, 1, 0, 1, 0, 1, 4 };
+        void *r = NULL;
+        CHECK(((HR(MS *)(void *, const void *, uint32_t, const void *, uint32_t, const void *, const uint8_t *, void **))V(dev, 27))(
+                  dev, props, 0, &big, 0, NULL, com_iid_iunknown, &r) == 0 && r, "committed buffer with UAV flag");
+        if (r) {
+            void *objects[2] = { r, NULL };
+            const uint32_t priority[2] = { 0x28000000u, 0x78000000u };
+            CHECK(((HR(MS *)(void *, uint32_t, void *const *))V(dev, 35))(dev, 2, objects) == 0, "Evict");
+            CHECK(((HR(MS *)(void *, uint32_t, void *const *, const uint32_t *))V(dev, 46))(dev, 2, objects, priority) == 0,
+                  "SetResidencyPriority");
+            CHECK(((HR(MS *)(void *, uint32_t, void *const *))V(dev, 34))(dev, 2, objects) == 0, "MakeResident");
+            CHECK(((HR(MS *)(void *, uint32_t, void *const *))V(dev, 34))(dev, 0, NULL) == 0, "MakeResident of nothing");
+            ((uint32_t(MS *)(void *))V(r, 2))(r);
+        }
+    }
     {
         void *resident_fence = NULL;
         CHECK(((HR(MS *)(void *, uint64_t, uint32_t, const uint8_t *, void **))V(dev, 36))(
@@ -156,6 +174,75 @@ int main(void)
     /* Barycentrics ([4]) follows the device (fragment shader barycentric); the others stay off. */
     CHECK(options3[0] == 0 && options3[2] == 0 && options3[3] == 0 && options3[4] <= 1,
           "OPTIONS3 unsupported fields remain disabled");
+
+        {
+          typedef HR(MS *CheckFeatureFn)(void *, uint32_t, void *, uint32_t);
+          CheckFeatureFn check = (CheckFeatureFn)V(dev, 13);
+          uint32_t options19[11];
+          memset(options19, 0xcc, sizeof(options19));
+          CHECK(check(dev, 48, options19, 40) == HR_OK &&
+              options19[6] == 2048 && options19[7] == 2048 && options19[8] == 1000000 &&
+              options19[10] == 0xccccccccu, "OPTIONS19 reports supported descriptor heap capacities");
+          memset(options19, 0xcc, sizeof(options19));
+          CHECK(check(dev, 48, options19, 36) == HR_E_INVALIDARG &&
+              check(dev, 48, options19, 44) == HR_E_INVALIDARG &&
+              options19[0] == 0xccccccccu && options19[10] == 0xccccccccu,
+              "OPTIONS19 rejects incorrect sizes without writing output");
+        }
+
+        {
+          typedef HR(MS * CheckFeatureFn)(void *, uint32_t, void *, uint32_t);
+          CheckFeatureFn check_feature = (CheckFeatureFn)V(dev, 13);
+          const struct { uint32_t format; uint8_t planes; } cases[] = {
+            {0, 1}, {28, 1}, {40, 1}, {71, 1}, {19, 2}, {20, 2}, {45, 2}, {47, 2},
+          };
+          struct { uint32_t format; uint8_t planes, padding[3]; uint32_t canary; } info;
+          for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+            memset(&info, 0xcc, sizeof(info));
+            info.format = cases[i].format;
+            CHECK(check_feature(dev, 5, &info, 8) == HR_OK && info.format == cases[i].format &&
+                info.planes == cases[i].planes && info.padding[0] == 0xcc && info.padding[1] == 0xcc &&
+                info.padding[2] == 0xcc && info.canary == 0xccccccccu, "FORMAT_INFO Win64 output");
+          }
+          memset(&info, 0xcc, sizeof(info));
+          info.format = 28;
+          CHECK(check_feature(dev, 5, &info, 7) == HR_E_INVALIDARG &&
+              check_feature(dev, 5, &info, 9) == HR_E_INVALIDARG && info.planes == 0xcc,
+              "FORMAT_INFO requires exact ABI size");
+          info.format = 103; /* NV12 has no BD12 format mapping. */
+          CHECK(check_feature(dev, 5, &info, 8) == HR_E_INVALIDARG && info.format == 103 && info.planes == 0xcc,
+              "FORMAT_INFO rejects unmapped format without changing output");
+        }
+
+    /* MipLevels 0 asks for the full chain; GetDesc has to report the real count, as Windows does. */
+    {
+        static const struct { uint32_t dim; uint64_t width; uint32_t height; uint16_t layers, mips, expected; } cases[] = {
+            { 3, 256, 256, 6, 0, 9 }, { 3, 640, 360, 1, 0, 10 }, { 4, 64, 32, 16, 0, 7 }, { 3, 256, 256, 1, 3, 3 } };
+        for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+            uint8_t desc[64] = { 0 }, back[56], props[20] = { 1, 0, 0, 0 };
+            const uint32_t format = 26, samples = 1;
+            memcpy(desc, &cases[i].dim, 4); memcpy(desc + 16, &cases[i].width, 8); memcpy(desc + 24, &cases[i].height, 4);
+            memcpy(desc + 28, &cases[i].layers, 2); memcpy(desc + 30, &cases[i].mips, 2);
+            memcpy(desc + 32, &format, 4); memcpy(desc + 36, &samples, 4);
+            void *texture = NULL;
+            HR hr = i == 0 ?
+                ((HR(MS *)(void *, const void *, uint32_t, const void *, uint32_t, const void *, const void *, uint32_t,
+                           const void *, const uint8_t *, void **))V(dev, 76))(dev, props, 0, desc, 0, NULL, NULL, 0, NULL,
+                                                                             com_iid_iunknown, &texture) :
+                ((HR(MS *)(void *, const void *, uint32_t, const void *, uint32_t, const void *, const uint8_t *,
+                           void **))V(dev, 27))(dev, props, 0, desc, 0, NULL, com_iid_iunknown, &texture);
+            uint16_t reported = 0xffff, asked = 0xffff;
+            memset(back, 0xcc, sizeof(back));
+            if (hr == 0 && texture) {
+                ((void *(MS *)(void *, void *))V(texture, 10))(texture, back);
+                ((uint32_t(MS *)(void *))V(texture, 2))(texture);
+            }
+            memcpy(&reported, back + 30, 2); memcpy(&asked, desc + 30, 2);
+            CHECK(hr == 0 && texture && reported == cases[i].expected && asked == cases[i].mips &&
+                      !memcmp(back, desc, 30) && !memcmp(back + 32, desc + 32, 24),
+                  "GetDesc reports the texture's real mip count");
+        }
+    }
 
     /* Reserved resources are emulated with fully resident backing until BD12
      * grows a sparse-binding backend.  The COM contract must still create a

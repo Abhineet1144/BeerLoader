@@ -1,7 +1,12 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "win32_seh.h"
 
 #include <stddef.h>
 #include <stdio.h>
+#include <sys/uio.h>
+#include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -41,6 +46,29 @@ void beer_seh_set_handler_caller(BeerSehHandlerCaller caller)
     g_handler_caller = caller;
 }
 
+/* BEER_CXX_FRAME_REGS=1: for an MSVC C++ throw, the nonvolatile registers of each frame and the data they point at.
+ * Reads go through the kernel, so a stale pointer only leaves a gap. */
+static void seh_trace_frame_registers(uint32_t frame, const uint8_t *context)
+{
+    static const struct { const char *name; uint32_t offset; } registers[] = {
+        {"rbx", 0x90}, {"rbp", 0xa0}, {"rsi", 0xa8}, {"rdi", 0xb0},
+        {"r12", 0xd8}, {"r13", 0xe0}, {"r14", 0xe8}, {"r15", 0xf0}, {"rsp", 0x98} };
+    fprintf(stderr, "[CXXREG] frame %u pc=0x%llx\n", frame,
+            (unsigned long long)context_u64(context, CONTEXT_RIP_OFFSET));
+    for (size_t i = 0; i < sizeof(registers) / sizeof(*registers); ++i) {
+        const uint64_t value = context_u64(context, registers[i].offset);
+        uint64_t words[24];
+        const size_t count = registers[i].offset == 0x98 ? 24 : 8;
+        struct iovec local = {words, count * 8}, remote = {(void *)(uintptr_t)value, count * 8};
+        fprintf(stderr, "[CXXREG]   %s=%llx", registers[i].name, (unsigned long long)value);
+        if (value > 0xffff && process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == (ssize_t)(count * 8)) {
+            fprintf(stderr, " ->");
+            for (size_t word = 0; word < count; ++word) fprintf(stderr, " %llx", (unsigned long long)words[word]);
+        }
+        fputc('\n', stderr);
+    }
+}
+
 int beer_seh_dispatch(BeerExceptionRecord64 *record, void *context_record,
                       BeerSehLookupFunction lookup,
                       BeerSehAddressValidator executable_address,
@@ -56,6 +84,7 @@ int beer_seh_dispatch(BeerExceptionRecord64 *record, void *context_record,
 
     uint8_t walk_context[CONTEXT_AMD64_SIZE] __attribute__((aligned(16)));
     memcpy(walk_context, context_record, sizeof(walk_context));
+    const int trace_registers = record->code == 0xe06d7363u && getenv("BEER_CXX_FRAME_REGS") != NULL;
 
     for (uint32_t frame_index = 0; frame_index < max_frames; ++frame_index) {
         uint64_t control_pc = context_u64(walk_context, CONTEXT_RIP_OFFSET);
@@ -63,6 +92,7 @@ int beer_seh_dispatch(BeerExceptionRecord64 *record, void *context_record,
         if (!control_pc || !stack_contains(stack_low, stack_high, old_rsp, 8))
             return 0;
 
+        if (trace_registers && frame_index < 12) seh_trace_frame_registers(frame_index, walk_context);
         uint64_t image_base = 0;
         const BeerRuntimeFunction *entry = lookup(control_pc, &image_base, opaque);
         if (!entry && getenv("BEER_EXCEPTION_DIAGNOSTICS"))

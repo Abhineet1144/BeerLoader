@@ -47,6 +47,18 @@ typedef uint64_t (__attribute__((ms_abi)) *BeerWin32SyscallFn)(
 extern __thread uint8_t beer_win32_syscall_selector;
 extern __thread uint64_t beer_win32_syscall_resume_rip;
 extern __thread uint64_t beer_win32_syscall_guest_rsp;
+extern __thread uint64_t beer_win32_syscall_guest_rdi;
+
+typedef struct {
+    uint64_t rsp, rbp, rip;
+} BeerWin32SyscallFrame;
+
+/* Valid only during the active native service, including nested callbacks. */
+extern __thread const BeerWin32SyscallFrame *beer_win32_syscall_frame;
+/* Optional one-shot observer of the next guest service, before dispatch.
+ * Successful NtContinue also reports its restored frame as NtContinue-resume. */
+typedef void (*BeerWin32SyscallObserver)(const char *, const BeerWin32SyscallFrame *);
+extern __thread BeerWin32SyscallObserver beer_win32_syscall_next_observer;
 
 /* Returns the service number for a native routine. Nt<Name> and Zw<Name>
  * share one number, as on Windows. A NULL implementation is valid: the service

@@ -13,9 +13,9 @@ import beer_manager as manager
 
 
 class ManagerLaunchTest(unittest.TestCase):
-    def launch_environment(self, values=None, inherited=None, extra_env=""):
+    def launch_environment(self, values=None, inherited=None, extra_env="", **game_settings):
         game = {"name": "Local listen server", "exe": "/games/Game With Spaces/game.exe",
-                "steam_mode": "official", "env": extra_env}
+                "steam_mode": "official", "env": extra_env, **game_settings}
         if values is not None:
             game["values"] = copy.deepcopy(values)
         with tempfile.TemporaryDirectory() as logs:
@@ -64,6 +64,21 @@ class ManagerLaunchTest(unittest.TestCase):
         self.assertEqual(manager.PATH_VALUES["steam_networking_library"], (False, None))
         self.assertIn("BEER_STEAM_NETWORKING_LIBRARY",
                       [entry[2] for entry in manager.LAUNCH_VALUES if entry[0] == "steam_networking_library"])
+
+    def test_steam_launch_environment_is_only_preserved_when_requested(self):
+        key = "BEER_STEAM_INHERIT_LAUNCH_ENV"
+        normal = self.launch_environment(steam_appid=123)
+        self.assertEqual((normal["SteamAppId"], normal["SteamGameId"]), ("123", "123"))
+        for options in ({"flags": {"steam_inherit_launch_env": True}}, {"extra_env": key + "=1"}, {}):
+            with self.subTest(options=options):
+                inherited = {"SteamAppId": "client-supplied", "SteamOverlayGameId": "client-overlay"}
+                if not options:
+                    inherited[key] = "1"
+                env = self.launch_environment(inherited=inherited, steam_appid=123, **options)
+                self.assertEqual(env[key], "1")
+                self.assertEqual(env["SteamAppId"], "client-supplied")
+                self.assertEqual(env["SteamOverlayGameId"], "client-overlay")
+                self.assertNotIn("SteamGameId", env)
 
 
 if __name__ == "__main__":

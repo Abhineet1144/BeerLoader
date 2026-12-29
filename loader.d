@@ -52,20 +52,21 @@ loader.o: loader.c platform/beer_env.h graphics/d3d11/d3d11_compat.h \
  platform/win32_display_config.inc platform/win32_nvapi.inc \
  platform/../graphics/d3d12v/bd12_cuda.h platform/win32_ngx.inc \
  platform/win32_d3dkmt.inc platform/win32_file_search.inc \
- platform/win32_cabinet.inc platform/win32_missing_exports.inc \
- platform/win32_chromium_compat.inc platform/win32_file_stream.inc \
- platform/win32_ftm.inc platform/win32_credentials.inc \
- platform/win32_service_manager.inc platform/win32_alpc_attributes.inc \
- platform/win32_native_info.inc platform/win32_native_sync.inc \
- platform/win32_native_registry.inc platform/win32_uxtheme.inc \
- platform/win32_user_misc.inc platform/win32_crypt32.inc \
- platform/win32_missing_exports_table.inc platform/beer_extra_exports.inc \
- platform/win32_process_security.inc platform/win32_xbox_signin.inc \
- platform/win32_gdk_trace.inc platform/win32_xnetworking.inc \
- platform/wow32.inc platform/wow32_win32.inc platform/wow32_math.h \
- platform/wow32_crt.inc platform/wow32_shelllink.inc \
- platform/wow32_dsound.inc platform/wow32_7zip.inc \
- platform/wow32_signatures.inc platform/wow32_dll.inc
+ platform/win32_cabinet.inc platform/win32_fiber.inc \
+ platform/win32_missing_exports.inc platform/win32_chromium_compat.inc \
+ platform/win32_file_stream.inc platform/win32_ftm.inc \
+ platform/win32_credentials.inc platform/win32_service_manager.inc \
+ platform/win32_alpc_attributes.inc platform/win32_native_info.inc \
+ platform/win32_native_sync.inc platform/win32_native_registry.inc \
+ platform/win32_uxtheme.inc platform/win32_user_misc.inc \
+ platform/win32_crypt32.inc platform/win32_missing_exports_table.inc \
+ platform/beer_extra_exports.inc platform/win32_process_security.inc \
+ platform/win32_xbox_signin.inc platform/win32_gdk_trace.inc \
+ platform/win32_xnetworking.inc platform/wow32.inc \
+ platform/wow32_win32.inc platform/wow32_math.h platform/wow32_crt.inc \
+ platform/wow32_shelllink.inc platform/wow32_dsound.inc \
+ platform/wow32_7zip.inc platform/wow32_signatures.inc \
+ platform/wow32_dll.inc
 platform/beer_env.h:
 graphics/d3d11/d3d11_compat.h:
 graphics/d3d12/d3d12_shader_translator.h:
@@ -180,6 +181,7 @@ platform/win32_ngx.inc:
 platform/win32_d3dkmt.inc:
 platform/win32_file_search.inc:
 platform/win32_cabinet.inc:
+platform/win32_fiber.inc:
 platform/win32_missing_exports.inc:
 platform/win32_chromium_compat.inc:
 platform/win32_file_stream.inc:

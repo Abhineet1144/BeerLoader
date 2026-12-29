@@ -263,6 +263,8 @@ test-native-loader: $(filter-out loader.o,$(OBJS))
 	$(CC) -O2 -Wall -Wextra -Iplatform platform/win32_static_tls_test.c -o /tmp/beer-win32-static-tls-test
 	/tmp/beer-win32-static-tls-test
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections tests/native_loader_contract_test.c $(filter-out loader.o,$(OBJS)) $(LDFLAGS) -o /tmp/beer-native-loader-contract-test
+	/tmp/beer-native-loader-contract-test --fiber-contract
+	/tmp/beer-native-loader-contract-test --java-registry-contract
 	/tmp/beer-native-loader-contract-test $(NATIVE_LOADER_TEST_ARGS)
 	rm -f /tmp/beer-native-loader-contract-test
 	rm -f /tmp/beer-win32-native-heap-test /tmp/beer-win32-static-tls-test
@@ -521,7 +523,7 @@ test-input: test-native-loader test-shell-strings test-adapter-info
 	/tmp/beer-win32-ip-adapter-test
 	$(CC) -O2 -Wall -Wextra -pthread -Iplatform platform/win32_shared_data_test.c platform/win32_shared_data.c platform/beer_time.c -lm -o /tmp/beer-win32-shared-data-test
 	/tmp/beer-win32-shared-data-test
-	$(CC) -O2 -Wall -Wextra -pthread -Iplatform platform/win32_nt_section_test.c platform/win32_nt_section.c -o /tmp/beer-win32-nt-section-test
+	$(CC) -O2 -Wall -Wextra -pthread -Iplatform platform/win32_nt_section_test.c platform/win32_nt_section.c platform/win32_virtual_memory.c -o /tmp/beer-win32-nt-section-test
 	/tmp/beer-win32-nt-section-test
 	$(CC) -O2 -Wall -Wextra -pthread -Iplatform platform/win32_virtual_memory_test.c platform/win32_virtual_memory.c -o /tmp/beer-win32-virtual-memory-test
 	/tmp/beer-win32-virtual-memory-test

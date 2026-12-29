@@ -427,7 +427,14 @@ static u64 nt_open_common(u64 *out, u32 access, const u8 *attributes, void *iosb
         return status;
     }
     *out = handle;
-    nt_set_iosb(iosb, 0, disposition == 1 ? 1 : 2);        /* FILE_OPENED / FILE_CREATED */
+    enum { FILE_OPENED = 1, FILE_CREATED, FILE_OVERWRITTEN };
+    u32 action = FILE_CREATED;
+    if (disposition == 1 || (disposition == 3 && g_last_error == 183))
+        action = FILE_OPENED;
+    else if (disposition == 4 || (disposition == 5 && g_last_error == 183))
+        action = FILE_OVERWRITTEN;
+    /* FILE_SUPERSEDE is still the legacy CREATE_ALWAYS approximation. */
+    nt_set_iosb(iosb, 0, action);
     return 0;
 }
 
@@ -544,12 +551,18 @@ static u64 __attribute__((ms_abi)) beer_NtQueryInformationFile(u64 h, void *iosb
         nt_set_iosb(iosb, 0, sizeof(basic));
         return 0;
     }
-    if (klass == 5 && length >= 24) {                       /* FileStandardInformation */
+    if (klass == 5) {                                       /* FileStandardInformation */
+        if (length < 24) return 0xC0000004u;                 /* STATUS_INFO_LENGTH_MISMATCH */
+        if (!info) return 0xC0000005u;                       /* STATUS_ACCESS_VIOLATION */
         memset(info, 0, 24);
-        *(s64 *)(info + 0) = (s64)((st.st_size + 4095) & ~(off_t)4095);
-        *(s64 *)(info + 8) = (s64)st.st_size;
-        *(u32 *)(info + 16) = 1;
-        info[21] = S_ISDIR(st.st_mode) ? 1 : 0;
+        const int directory = S_ISDIR(st.st_mode);
+        if (!directory) {
+            /* Linux reports blocks in 512-byte units, independent of EOF and st_blksize. */
+            *(u64 *)(info + 0) = (u64)st.st_blocks * 512;
+            *(s64 *)(info + 8) = (s64)st.st_size;
+        }
+        *(u32 *)(info + 16) = directory ? 1u : (u32)st.st_nlink;
+        info[21] = (u8)directory;
         nt_set_iosb(iosb, 0, 24);
         return 0;
     }

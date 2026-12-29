@@ -90,9 +90,16 @@ static BeerWinHttpSetErrorFn g_set_error;
 static _Thread_local uint32_t g_trace_error; /* Diagnostic mirror; never reads or changes guest last error. */
 static BeerWinHttpWorkerStartFn g_start_worker;
 static uint64_t (*g_caller)(void);
+static void (*g_invoke_callback)(BeerWinHttpStatusCallback, void *, uint64_t, uint32_t, void *, uint32_t);
 
 void beer_winhttp_set_caller(uint64_t (*caller)(void)) { g_caller = caller; }
 static unsigned long long caller(void) { return g_caller ? (unsigned long long)g_caller() : 0; }
+
+void beer_winhttp_set_callback_invoker(void (*invoke)(BeerWinHttpStatusCallback, void *, uint64_t,
+                                                     uint32_t, void *, uint32_t))
+{
+    g_invoke_callback = invoke;
+}
 
 void beer_winhttp_configure(BeerWinHttpSetErrorFn set_error, BeerWinHttpWorkerStartFn start_worker)
 {
@@ -147,8 +154,9 @@ static Handle *acquire(void *opaque, uint32_t types)
 static void notify(Handle *h, uint32_t status, void *info, uint32_t length)
 {
     BeerWinHttpStatusCallback callback = h->callback;
-    if (callback && callback != INVALID_STATUS_CALLBACK && (h->notify & status))
-        callback(h, h->context, status, info, length);
+    if (!callback || callback == INVALID_STATUS_CALLBACK || !(h->notify & status)) return;
+    if (g_invoke_callback) g_invoke_callback(callback, h, h->context, status, info, length);
+    else callback(h, h->context, status, info, length);
 }
 
 static void ws_cleanup(CURL *curl);

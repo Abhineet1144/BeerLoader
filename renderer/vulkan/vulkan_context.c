@@ -313,6 +313,13 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL debug_utils_message(
     if (!g_context.name) goto fail; \
 } while (0)
 
+static PFN_vkSetDeviceMemoryPriorityEXT g_set_memory_priority;   /* BEER_BD12_PAGEABLE: NULL when off */
+int beer_vulkan_pageable_memory(void) { return g_set_memory_priority != NULL; }
+void beer_vulkan_set_memory_priority(VkDeviceMemory memory, float priority)
+{
+    if (g_set_memory_priority && memory) g_set_memory_priority(g_context.device, memory, priority);
+}
+
 int beer_vulkan_context_initialize(void)
 {
     pthread_mutex_lock(&g_context_lock);
@@ -530,7 +537,7 @@ int beer_vulkan_context_initialize(void)
      * execution uses to preserve D3D's upward-Y clip space. */
     const char *device_extensions[48] = { "VK_KHR_swapchain" };
     int rt_ext_as = 0, rt_ext_rtp = 0, rt_ext_rq = 0, rt_ext_dho = 0, nvx_binary = 0, nvx_view = 0;
-    int rt_ext_lib = 0, rt_libraries = 0;
+    int rt_ext_lib = 0, rt_libraries = 0, pageable_ext = 0;
     VkPhysicalDevicePipelineLibraryGroupHandlesFeaturesEXT rt_library_handles = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_LIBRARY_GROUP_HANDLES_FEATURES_EXT,
         .pipelineLibraryGroupHandles = VK_TRUE
@@ -574,6 +581,8 @@ int beer_vulkan_context_initialize(void)
             rt_ext_dho |= !strcmp(ext, "VK_KHR_deferred_host_operations");
             rt_ext_lib |= !strcmp(ext, "VK_KHR_pipeline_library") ? 1 :
                           !strcmp(ext, "VK_EXT_pipeline_library_group_handles") ? 2 : 0;
+            pageable_ext |= !strcmp(ext, VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME) ? 1 :
+                            !strcmp(ext, VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME) ? 2 : 0;
             nvx_binary |= !strcmp(ext, "VK_NVX_binary_import");
             nvx_view   |= !strcmp(ext, "VK_NVX_image_view_handle");
             if (!maintenance10 && queue_info_count > 1 && !strcmp(ext, "VK_KHR_maintenance10")) {
@@ -1172,7 +1181,37 @@ int beer_vulkan_context_initialize(void)
         }
     }
 #undef BEER_ENABLE_FEATURE
-    const void *device_features = feature_chain;
+    /* Let the driver move video memory to system memory when the card is full, least important first, as Windows
+     * does. Without it NVIDIA's Linux driver refuses the allocation, and what is created last lands in system memory
+     * for good. On by default for cards with their own memory; BEER_BD12_PAGEABLE=0 turns it off, =1 forces it. It
+     * needs the reserve in bd12_device.c (BEER_BD12_VRAM_RESERVE_MB): alone it made Pragmata slower at 8 GB. */
+    VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT pageable_features = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT,
+        .pNext = (void *)feature_chain, .pageableDeviceLocalMemory = VK_TRUE
+    };
+    VkPhysicalDeviceMemoryPriorityFeaturesEXT priority_features = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT,
+        .pNext = &pageable_features, .memoryPriority = VK_TRUE
+    };
+    const char *pageable_env = getenv("BEER_BD12_PAGEABLE");
+    int own_memory = 0;             /* a heap outside video memory exists: not a phone or integrated GPU */
+    {
+        VkPhysicalDeviceMemoryProperties heaps;
+        PFN_vkGetPhysicalDeviceMemoryProperties get_heaps = (PFN_vkGetPhysicalDeviceMemoryProperties)
+            g_context.GetInstanceProcAddr(g_context.instance, "vkGetPhysicalDeviceMemoryProperties");
+        if (get_heaps) {
+            get_heaps(g_context.physical_device, &heaps);
+            for (uint32_t h = 0; h < heaps.memoryHeapCount; ++h)
+                own_memory |= !(heaps.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT);
+        }
+    }
+    const int pageable = (pageable_env && *pageable_env ? strcmp(pageable_env, "0") != 0 : own_memory) && pageable_ext == 3 &&
+                         device_extension_count + 2 <= sizeof(device_extensions) / sizeof(device_extensions[0]);
+    if (pageable) {
+        device_extensions[device_extension_count++] = VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME;
+        device_extensions[device_extension_count++] = VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME;
+    }
+    const void *device_features = pageable ? (const void *)&priority_features : (const void *)feature_chain;
     VkDeviceCreateInfo device_info = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .pNext = device_features,
@@ -1185,6 +1224,11 @@ int beer_vulkan_context_initialize(void)
     if (g_context.CreateDevice(g_context.physical_device, &device_info, NULL,
                                &g_context.device) != VK_SUCCESS)
         goto fail;
+    if (pageable) {
+        g_set_memory_priority = (PFN_vkSetDeviceMemoryPriorityEXT)
+            g_context.GetDeviceProcAddr(g_context.device, "vkSetDeviceMemoryPriorityEXT");
+        fprintf(stderr, "[VULKAN] pageable video memory %s\n", g_set_memory_priority ? "on" : "unavailable");
+    }
     LOAD_DEVICE(DestroyDevice);
     LOAD_DEVICE(GetDeviceQueue);
     LOAD_DEVICE(DeviceWaitIdle);

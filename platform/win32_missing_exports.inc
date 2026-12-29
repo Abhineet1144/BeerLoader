@@ -1105,10 +1105,6 @@ static u64 __attribute__((ms_abi)) beer_GetAcceptExSockaddrs(void *buffer, u32 r
 }
 
 /* Kernel32 */
-static u64 __attribute__((ms_abi)) beer_CreateFiber(u64 stack_size, u64 start, u64 parameter)
-    { (void)stack_size; (void)start; (void)parameter; beer_unsupported_once("CreateFiber"); g_last_error = 50; return 0; }
-static u64 __attribute__((ms_abi)) beer_ConvertThreadToFiber(u64 parameter)
-    { (void)parameter; beer_unsupported_once("ConvertThreadToFiber"); g_last_error = 50; return 0; }
 static u64 __attribute__((ms_abi)) beer_GetNumaNodeProcessorMask(u8 node, u64 *mask)
 {
     if (!mask) { g_last_error = 87; return 0; }
@@ -1125,6 +1121,28 @@ static u64 __attribute__((ms_abi)) beer_AssignProcessToJobObject(u64 job, u64 pr
     { (void)process; if (!job) { g_last_error = 6; return 0; } return 1; }
 static u64 __attribute__((ms_abi)) beer_SetInformationJobObject(u64 job, u32 info_class, void *info, u32 length)
     { (void)info_class; (void)info; (void)length; if (!job) { g_last_error = 6; return 0; } return 1; }
+/* IsProcessInJob(process, job, BOOL *result). Beer runs no process inside a job, whatever job is asked about. */
+static u64 __attribute__((ms_abi)) beer_IsProcessInJob(u64 process, u64 job, s32 *result)
+{
+    (void)job;
+    if (!process) { g_last_error = 6; return 0; }
+    if (!result) { g_last_error = 87; return 0; }
+    *result = 0;
+    return 1;
+}
+/* GetProcessGroupAffinity(process, USHORT *count, USHORT *groups): every processor Beer reports is in group 0. */
+static u64 __attribute__((ms_abi)) beer_GetProcessGroupAffinity(u64 process, u16 *count, u16 *groups)
+{
+    if (!process) { g_last_error = 6; return 0; }
+    if (!count) { g_last_error = 87; return 0; }
+    const u16 room = *count;
+    *count = 1;
+    if (!room || !groups) { g_last_error = 122; return 0; }           /* ERROR_INSUFFICIENT_BUFFER, count says how many */
+    groups[0] = 0;
+    return 1;
+}
+/* The ANSI code page is single-byte: no lead bytes. */
+static u64 __attribute__((ms_abi)) beer_IsDBCSLeadByte(u8 byte) { (void)byte; return 0; }
 static u64 __attribute__((ms_abi)) beer_ReOpenFile(u64 file, u32 access, u32 share, u32 flags)
 {
     (void)share; (void)flags;

@@ -459,6 +459,7 @@ int bd12_cmd_list_begin(BD12CmdList *list)
     list->gfx.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     list->gfx.index_type = VK_INDEX_TYPE_UINT16;
     list->recording = 1;
+    list->empty = 0;
     return 1;
 }
 

@@ -28,6 +28,9 @@
 __thread uint8_t beer_win32_syscall_selector;
 __thread uint64_t beer_win32_syscall_resume_rip;
 __thread uint64_t beer_win32_syscall_guest_rsp;   /* RSP of the guest call being served (diagnostics) */
+__thread uint64_t beer_win32_syscall_guest_rdi;   /* nonvolatile guest register at the active service boundary */
+__thread const BeerWin32SyscallFrame *beer_win32_syscall_frame;
+__thread BeerWin32SyscallObserver beer_win32_syscall_next_observer;
 
 /* Re-enter guest code after a serviced call: block guest system calls again
  * and continue at the saved address. No register or flag is changed. */
@@ -671,9 +674,33 @@ static void beer_win32_syscall_signal(int sig, siginfo_t *info, void *context)
             memset(stack, 0, sizeof(stack));
     }
 
+    BeerWin32SyscallObserver observer = beer_win32_syscall_next_observer;
+    if (observer) {
+        const BeerWin32SyscallFrame frame = {(uint64_t)regs[REG_RSP], (uint64_t)regs[REG_RBP], rip};
+        beer_win32_syscall_next_observer = NULL;
+        observer(service ? service->name : "unknown", &frame);
+    }
+
     if (service && g_continue && !strcmp(service->name, "NtContinue")) {
         const uint64_t context = (uint64_t)regs[REG_R10];
         status = g_continue(uc, context, (uint64_t)regs[REG_RDX]);
+        if (observer && status == 0) {
+            const int saved_errno = errno;
+            const uint64_t tid = teb ? ((const volatile uint64_t *)(uintptr_t)teb)[9] : 0;
+            char line[288];
+            const int n = snprintf(line, sizeof(line),
+                "[SYSCALL-OBSERVED-CONTINUE] tid=%llu rip=%llx rsp=%llx rbp=%llx eax=%x ecx=%x edx=%x eflags=%llx\n",
+                (unsigned long long)tid, (unsigned long long)regs[REG_RIP],
+                (unsigned long long)regs[REG_RSP], (unsigned long long)regs[REG_RBP],
+                (unsigned)regs[REG_RAX], (unsigned)regs[REG_RCX], (unsigned)regs[REG_RDX],
+                (unsigned long long)regs[REG_EFL]);
+            if (n > 0 && (size_t)n < sizeof(line)) (void)!write(2, line, (size_t)n);
+            const BeerWin32SyscallFrame resumed = {
+                (uint64_t)regs[REG_RSP], (uint64_t)regs[REG_RBP], (uint64_t)regs[REG_RIP],
+            };
+            observer("NtContinue-resume", &resumed);
+            errno = saved_errno;
+        }
         if (g_trace < 0) g_trace = (getenv("BEER_API_TRACE") != NULL && !getenv("BEER_API_TRACE_THREAD") && !getenv("BEER_API_TRACE_MODULE")) || getenv("BEER_SYSCALL_DIAGNOSTICS") != NULL;
         if (g_trace) {
             char line[160];
@@ -688,47 +715,134 @@ static void beer_win32_syscall_signal(int sig, siginfo_t *info, void *context)
         }
     } else if (service && service->fn) {
         beer_win32_syscall_guest_rsp = (uint64_t)regs[REG_RSP];   /* diagnostics: the caller's stack */
+        const uint64_t outer_rdi = beer_win32_syscall_guest_rdi;
+        beer_win32_syscall_guest_rdi = (uint64_t)regs[REG_RDI];
+        const BeerWin32SyscallFrame frame = {
+            (uint64_t)regs[REG_RSP], (uint64_t)regs[REG_RBP], rip,
+        };
+        const BeerWin32SyscallFrame *outer_frame = beer_win32_syscall_frame;
+        beer_win32_syscall_frame = &frame;
         status = (uint32_t)service->fn((uint64_t)regs[REG_R10], (uint64_t)regs[REG_RDX],
                                        (uint64_t)regs[REG_R8], (uint64_t)regs[REG_R9],
                                        stack[0], stack[1], stack[2], stack[3],
                                        stack[4], stack[5], stack[6], stack[7]);
+        beer_win32_syscall_guest_rdi = outer_rdi;
+        beer_win32_syscall_frame = outer_frame;
     } else if (service) {
         status = BEER_STATUS_NOT_IMPLEMENTED;
     }
 
     if (g_trace < 0) g_trace = (getenv("BEER_API_TRACE") != NULL && !getenv("BEER_API_TRACE_THREAD") && !getenv("BEER_API_TRACE_MODULE")) || getenv("BEER_SYSCALL_DIAGNOSTICS") != NULL;
-    /* BEER_SYSCALL_TRACE_THREAD=<windows thread id>: every service call of that thread (TEB ClientId.UniqueThread). */
-    static long trace_thread = -2;
-    if (trace_thread == -2) { const char *v = getenv("BEER_SYSCALL_TRACE_THREAD"); trace_thread = v ? atol(v) : -1; }
-    const int thread_traced = trace_thread >= 0 && teb && ((const volatile uint64_t *)(uintptr_t)teb)[9] == (uint64_t)trace_thread;
+    /* BEER_SYSCALL_TRACE_THREAD=<tid>[,<tid>...], using TEB ClientId.UniqueThread. */
+    static __thread int trace_match = -1;
+    static __thread uint64_t trace_tid;
+    const uint64_t tid = teb ? ((const volatile uint64_t *)(uintptr_t)teb)[9] : 0;
+    if (trace_match < 0 || trace_tid != tid) {
+        const int saved_errno = errno;
+        const char *p = getenv("BEER_SYSCALL_TRACE_THREAD");
+        trace_tid = tid;
+        trace_match = 0;
+        while (tid && p && *p >= '0' && *p <= '9') {
+            char *end;
+            errno = 0;
+            const unsigned long long id = strtoull(p, &end, 10);
+            if (!errno && id == tid && (!*end || *end == ',')) { trace_match = 1; break; }
+            if (*end != ',') break;
+            p = end + 1;
+        }
+        errno = saved_errno;
+    }
+    const int thread_traced = trace_match;
     if (g_trace || thread_traced || !service || !service->fn) {
         static _Atomic uint8_t invalid_reported[BEER_WIN32_SYSCALL_CAPACITY];
         int first = service ? !service->reported
                             : number >= BEER_WIN32_SYSCALL_CAPACITY || !atomic_exchange(&invalid_reported[number], 1);
         if (g_trace || thread_traced || first) {
-            char line[256];
+            char line[320];
             int length = snprintf(line, sizeof(line),
-                                  "[SYSCALL] 0x%x %s(%llx, %llx, %llx, %llx, [%llx]) rip=%llx -> 0x%llx%s\n",
+                                  "[SYSCALL] 0x%x %s(%llx, %llx, %llx, %llx, [%llx]) rip=%llx -> 0x%llx%s tid=%llu\n",
                                   number, service ? service->name : "<no Beer service>",
                                   (unsigned long long)regs[REG_R10], (unsigned long long)regs[REG_RDX],
                                   (unsigned long long)regs[REG_R8], (unsigned long long)regs[REG_R9],
                                   (unsigned long long)stack[0], (unsigned long long)rip, (unsigned long long)status,
-                                  service && !service->fn ? " (not implemented)" : "");
+                                  service && !service->fn ? " (not implemented)" : "", (unsigned long long)tid);
             if (length > 0) (void)!write(2, line, (size_t)length);
             if (service) {
                 service->reported = 1;
                 trace_object_name(service->name, regs, line, sizeof(line));
-                /* NtProtectVirtualMemory(process, &base, &size, protect, &old): the values behind the pointers. */
-                if (g_trace && !strcmp(service->name, "NtProtectVirtualMemory") && regs[REG_RDX] && regs[REG_R8]) {
-                    const uint64_t base = *(const uint64_t *)(uintptr_t)regs[REG_RDX];
-                    const uint64_t size = *(const uint64_t *)(uintptr_t)regs[REG_R8];
-                    const uint32_t old = stack[0] ? *(const uint32_t *)(uintptr_t)stack[0] : 0;
-                    length = snprintf(line, sizeof(line), "[SYSCALL]   base=%llx size=%llx old=0x%x\n",
-                                      (unsigned long long)base, (unsigned long long)size, old);
-                    if (length > 0) (void)!write(2, line, (size_t)length);
+                /* Read only successful in/out values, without dereferencing guest pointers. */
+                if ((g_trace || thread_traced) && !status && !strcmp(service->name, "NtProtectVirtualMemory")) {
+                    uint64_t range[2];
+                    uint32_t old;
+                    const struct iovec local[] = {{range, sizeof(range)}, {&old, sizeof(old)}};
+                    const struct iovec remote[] = {{(void *)(uintptr_t)regs[REG_RDX], 8},
+                                                   {(void *)(uintptr_t)regs[REG_R8], 8},
+                                                   {(void *)(uintptr_t)stack[0], 4}};
+                    if (process_vm_readv(getpid(), local, 2, remote, 3, 0) == (ssize_t)(sizeof(range) + sizeof(old))) {
+                        length = snprintf(line, sizeof(line), "[SYSCALL-PROTECT] rip=0x%llx base=0x%llx size=0x%llx old=0x%x new=0x%x\n",
+                                          (unsigned long long)rip, (unsigned long long)range[0], (unsigned long long)range[1],
+                                          old, (uint32_t)regs[REG_R9]);
+                        if (length > 0) (void)!write(2, line, (size_t)length);
+                    }
                 }
                 /* Query results and affinity arguments, as hex (diagnostic). */
                 const char *nm = service->name;
+                if (thread_traced) {
+                    if (!status && !strcmp(nm, "NtQueryPerformanceCounter")) {
+                        uint64_t values[2] = {0};
+                        const struct iovec local = {values, sizeof(values)};
+                        const struct iovec remote[] = {{(void *)(uintptr_t)regs[REG_R10], 8},
+                                                       {(void *)(uintptr_t)regs[REG_RDX], 8}};
+                        const unsigned count = regs[REG_RDX] ? 2 : 1;
+                        if (process_vm_readv(getpid(), &local, 1, remote, count, 0) == (ssize_t)(count * 8)) {
+                            length = snprintf(line, sizeof(line), "[SYSCALL-QPC] tid=%llu counter=%llu frequency=%llu\n",
+                                              (unsigned long long)tid, (unsigned long long)values[0],
+                                              (unsigned long long)values[1]);
+                            if (length > 0) (void)!write(2, line, (size_t)length);
+                        }
+                    }
+                    if (!strcmp(nm, "NtCreateFile")) {
+                        uint64_t iosb[2];
+                        const struct iovec local = { iosb, sizeof(iosb) };
+                        const struct iovec remote = { (void *)(uintptr_t)regs[REG_R9], sizeof(iosb) };
+                        if (!status && process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == (ssize_t)sizeof(iosb))
+                            length = snprintf(line, sizeof(line), "[SYSCALL-FILE-CREATE] disposition=%u status=0x%x action=%llu\n",
+                                              (uint32_t)stack[3], status, (unsigned long long)iosb[1]);
+                        else
+                            length = snprintf(line, sizeof(line), "[SYSCALL-FILE-CREATE] disposition=%u status=0x%x action=unavailable\n",
+                                              (uint32_t)stack[3], status);
+                        if (length > 0) (void)!write(2, line, (size_t)length);
+                    }
+                    if (!status && (uint32_t)regs[REG_R9] == 0x4000 && !strcmp(nm, "NtFreeVirtualMemory")) {
+                        uint64_t range[2];
+                        const struct iovec local = { range, sizeof(range) };
+                        const struct iovec remote[] = {{(void *)(uintptr_t)regs[REG_RDX], 8},
+                                                       {(void *)(uintptr_t)regs[REG_R8], 8}};
+                        if (process_vm_readv(getpid(), &local, 1, remote, 2, 0) == (ssize_t)sizeof(range)) {
+                            length = snprintf(line, sizeof(line), "[SYSCALL-DECOMMIT] base=0x%llx size=0x%llx\n",
+                                              (unsigned long long)range[0], (unsigned long long)range[1]);
+                            if (length > 0) (void)!write(2, line, (size_t)length);
+                        }
+                    }
+                    const uint32_t cls = (uint32_t)stack[0];
+                    const int set_size = (cls == 19 || cls == 20) && !strcmp(nm, "NtSetInformationFile");
+                    const int query_size = cls == 5 && !status && !strcmp(nm, "NtQueryInformationFile");
+                    const size_t size = query_size ? 16 : set_size ? 8 : 0;
+                    if (size && (uint32_t)regs[REG_R9] >= size) {
+                        int64_t sizes[2];
+                        const struct iovec local = { sizes, size };
+                        const struct iovec remote = { (void *)(uintptr_t)regs[REG_R8], size };
+                        if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == (ssize_t)size) {
+                            if (query_size)
+                                length = snprintf(line, sizeof(line), "[SYSCALL-FILE-SIZE] query allocation=%lld eof=%lld\n",
+                                                  (long long)sizes[0], (long long)sizes[1]);
+                            else
+                                length = snprintf(line, sizeof(line), "[SYSCALL-FILE-SIZE] set %s=%lld status=0x%x\n",
+                                                  cls == 19 ? "allocation" : "eof", (long long)sizes[0], status);
+                            if (length > 0) (void)!write(2, line, (size_t)length);
+                        }
+                    }
+                }
                 const uint8_t *buffer = NULL;
                 size_t bytes = 0;
                 if (status == 0 && !strcmp(nm, "NtQuerySystemInformation")) {

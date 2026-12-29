@@ -244,13 +244,14 @@ static void startup(u32 id, int source_launcher, int original_app, size_t app_le
 int main(int argc, char **argv)
 {
     if (argc == 1) {
-        const char *modes[] = {"absent", "", "0", "true", "01", "1suffix", "1"};
+        const char *modes[] = {"absent", "", "0", "true", "01", "1suffix", "1", "inherit"};
         for (size_t i = 0; i < sizeof(modes) / sizeof(*modes); ++i) {
             pid_t pid = fork();
             assert(pid >= 0);
             if (!pid) {
                 if (!strcmp(modes[i], "absent")) assert(!unsetenv("BEER_STEAM_LAUNCH_TRACE"));
-                else assert(!setenv("BEER_STEAM_LAUNCH_TRACE", modes[i], 1));
+                else assert(!setenv("BEER_STEAM_LAUNCH_TRACE", !strcmp(modes[i], "inherit") ? "1" : modes[i], 1));
+                assert(!setenv("BEER_STEAM_INHERIT_LAUNCH_ENV", !strcmp(modes[i], "inherit") ? "1" : "0", 1));
                 execl(argv[0], argv[0], "--child", modes[i], (char *)NULL);
                 _exit(127);
             }
@@ -261,12 +262,27 @@ int main(int argc, char **argv)
         return 0;
     }
     assert(argc == 3 && !strcmp(argv[1], "--child"));
-    tracing = !strcmp(argv[2], "1");
+    const int inherit = !strcmp(argv[2], "inherit");
+    tracing = !strcmp(argv[2], "1") || inherit;
     capture = tmpfile();
     assert(capture && dup2(fileno(capture), STDERR_FILENO) == STDERR_FILENO);
     /* Keep fixtures independent of any inherited launcher environment. */
     for (size_t i = 0; i < sizeof(names) / sizeof(*names); ++i)
         assert(beer_win32_environment_set(names[i], NULL));
+    if (inherit) {
+        errno = ERANGE;
+        g_last_error = 4321;
+        beer_steam_launch_environment_fallback(480, 0);
+        assert(errno == ERANGE && g_last_error == 4321);
+        assert(!getenv("SteamAppId") && !getenv("SteamGameId"));
+        expect_log("[STEAM_LAUNCH_TRACE] startup name=SteamAppId original_found=0 original_value_length=0 found=0 value_length=0 launcher=0 appmetadata=0\n"
+                   "[STEAM_LAUNCH_TRACE] startup name=SteamGameId original_found=0 original_value_length=0 found=0 value_length=0 launcher=0 appmetadata=0\n");
+        assert(!setenv("SteamAppId", secret, 1));
+        assert(!setenv("SteamGameId", "", 1));
+        startup(0, 0, 1, sizeof(secret) - 1, 1, 0);
+        assert(!strcmp(getenv("SteamAppId"), secret) && !*getenv("SteamGameId"));
+        return 0;
+    }
     wrapper_contracts();
     environment_surfaces();
     setter_trace();

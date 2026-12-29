@@ -11,8 +11,81 @@ static u64 __attribute__((ms_abi)) thread_probe(u64 argument)
     return 42;
 }
 
+static void *wait_with_caller_array(void *handles)
+{
+    return (void *)(uintptr_t)beer_wait_multiple_raw(1, handles, 0, 5000);
+}
+
+static void *wait_on_native_event(void *arg)
+{
+    const s64 timeout = -50000000; /* five seconds */
+    const u64 event = *(const u64 *)arg;
+    return (void *)(uintptr_t)impl_NtWaitForSingleObject(event, 0, &timeout);
+}
+
+static void native_single_event_deadline_test(void)
+{
+    u64 event = 0;
+    assert(impl_NtCreateEvent(&event, 0x1f0003, NULL, 0, 0) == 0);
+    const s64 interval = -200000; /* twenty milliseconds */
+    struct timespec before, after;
+    assert(clock_gettime(CLOCK_MONOTONIC, &before) == 0);
+    assert(impl_NtWaitForSingleObject(event, 0, &interval) == 0x102);
+    assert(clock_gettime(CLOCK_MONOTONIC, &after) == 0);
+    assert((after.tv_sec - before.tv_sec) * INT64_C(1000000000) +
+           after.tv_nsec - before.tv_nsec >= INT64_C(20000000));
+
+    const int id = event_id_from_handle(event);
+    assert(id >= 0);
+    pthread_t waiter;
+    assert(pthread_create(&waiter, NULL, wait_on_native_event, &event) == 0);
+    assert(clock_gettime(CLOCK_MONOTONIC, &before) == 0);
+    for (;;) {
+        pthread_mutex_lock(&g_events[id].mtx);
+        const u32 blocked = g_events[id].waiter_count;
+        pthread_mutex_unlock(&g_events[id].mtx);
+        if (blocked) break;
+        assert(clock_gettime(CLOCK_MONOTONIC, &after) == 0);
+        assert(after.tv_sec - before.tv_sec < 4);
+        sched_yield();
+    }
+    s32 previous = -1;
+    assert(impl_NtSetEvent(event, &previous) == 0 && previous == 0);
+    void *result = (void *)1;
+    assert(pthread_join(waiter, &result) == 0 && result == NULL);
+    const s64 poll = 0;
+    assert(impl_NtWaitForSingleObject(event, 0, &poll) == 0); /* manual-reset remains set */
+    assert(beer_NtClose(event) == 0);
+}
+
+static void wait_handle_snapshot_test(void)
+{
+    const u64 event = impl_CreateEventA(0, 1, 0, 0);
+    u64 *handles = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(event && handles != MAP_FAILED);
+    *handles = event;
+    assert(wait_global_wake());
+    pthread_t thread;
+    assert(!pthread_create(&thread, NULL, wait_with_caller_array, handles));
+    const u64 start = beer_wait_now_ms();
+    while (!atomic_load(&g_wait_multi_waiters)) {
+        assert(beer_wait_now_ms() - start < 2000);
+        sched_yield();
+    }
+    assert(!mprotect(handles, 4096, PROT_NONE));
+    assert(impl_SetEvent(event));
+    void *result;
+    assert(!pthread_join(thread, &result) && result == NULL);
+    assert(!munmap(handles, 4096) && impl_CloseHandle(event));
+    puts("multiple wait caller-array snapshot: PASS");
+}
+
 int main(void)
 {
+    unsetenv("BEER_WAIT_PER_OBJECT");
+    unsetenv("BEER_WAIT_GLOBAL_WAKE");
+    wait_handle_snapshot_test();
+    native_single_event_deadline_test();
     {   /* WaitForMultipleObjects(bWaitAll): returns only when every object is signaled, and then takes them all
          * (FH6's frame pipeline waits on {manual signaled, manual unsignaled, semaphore}). */
         u64 a = impl_CreateEventA(0, 1, 1, 0), b = impl_CreateEventA(0, 1, 0, 0);

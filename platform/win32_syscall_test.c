@@ -11,6 +11,18 @@
 #include <unistd.h>
 
 static uint64_t seen[6];
+static BeerWin32SyscallFrame seen_frame;
+static uint64_t seen_stack_arg;
+static BeerWin32SyscallFrame observed_frame;
+static unsigned observer_count;
+
+static void observe_next(const char *name, const BeerWin32SyscallFrame *frame)
+{
+    assert(!beer_win32_syscall_next_observer && !seen[0]);
+    assert(!strcmp(name, "NtBeerTestService"));
+    observed_frame = *frame;
+    ++observer_count;
+}
 
 static void redirect_guest_fault(int sig, siginfo_t *info, void *ucontext)
 {
@@ -31,6 +43,9 @@ service_six(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t
 {
     (void)g; (void)h; (void)i; (void)j; (void)k; (void)l;
     seen[0] = a; seen[1] = b; seen[2] = c; seen[3] = d; seen[4] = e; seen[5] = f;
+    assert(beer_win32_syscall_frame);
+    seen_frame = *beer_win32_syscall_frame;
+    memcpy(&seen_stack_arg, (const void *)(uintptr_t)(seen_frame.rsp + 0x28), sizeof(seen_stack_arg));
     return 0x12345678u;
 }
 
@@ -38,6 +53,18 @@ service_six(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t
  * trailing ret with RAX set, as a CONTEXT naming that address would. */
 static uint8_t *continue_ret;
 static uint64_t continue_context, continue_alert;
+static unsigned continue_observer_count;
+
+static void observe_continue(const char *name, const BeerWin32SyscallFrame *frame)
+{
+    assert(!beer_win32_syscall_next_observer);
+    assert(frame->rip == (uintptr_t)continue_ret);
+    if (continue_observer_count++ == 0) {
+        assert(!strcmp(name, "NtContinue") && !continue_context);
+    } else {
+        assert(!strcmp(name, "NtContinue-resume") && continue_context == 0x7000);
+    }
+}
 
 static uint32_t continue_to(void *ucontext, uint64_t context, uint64_t test_alert)
 {
@@ -116,10 +143,15 @@ int main(void)
     beer_win32_syscall_write_stub(code + 0xC0, 0x100, 39);
 
     assert(beer_win32_syscall_install());
+    beer_win32_syscall_next_observer = observe_next;
     uint64_t status = call_as_guest(code, 0x1111, 0x2222, 0x3333, 0x4444, 0x5555, 0x6666);
     assert(status == 0x12345678u);
     assert(seen[0] == 0x1111 && seen[1] == 0x2222 && seen[2] == 0x3333 &&
            seen[3] == 0x4444 && seen[4] == 0x5555 && seen[5] == 0x6666);
+    assert(!beer_win32_syscall_frame && seen_stack_arg == 0x5555);
+    assert(seen_frame.rip == (uintptr_t)(code + 20));
+        assert(observer_count == 1 && observed_frame.rsp == seen_frame.rsp &&
+            observed_frame.rbp == seen_frame.rbp && observed_frame.rip == seen_frame.rip);
     assert(call_as_guest(code + 0x40, 0, 0, 0, 0, 0, 0) == BEER_STATUS_NOT_IMPLEMENTED);
     assert(call_as_guest(code + 0x80, 0, 0, 0, 0, 0, 0) == BEER_STATUS_INVALID_SYSTEM_SERVICE);
     assert(call_as_guest(code + 0xC0, 0, 0, 0, 0, 0, 0) == BEER_STATUS_NOT_IMPLEMENTED);
@@ -140,7 +172,9 @@ int main(void)
     beer_win32_syscall_write_stub(code + 0x100, 0x100, 0x43);
     continue_ret = code + 0x100 + 20;                   /* the stub's ret after syscall */
     beer_win32_syscall_set_continue(continue_to);
+    beer_win32_syscall_next_observer = observe_continue;
     assert(call_as_guest(code + 0x100, 0x7000, 1, 0, 0, 0, 0) == 0x600DF00D);
+    assert(continue_observer_count == 2);
     assert(continue_context == 0x7000 && continue_alert == 1);
     assert(call_as_guest(code + 0x100, 0, 0, 0, 0, 0, 0) == 0xC0000005u);
 

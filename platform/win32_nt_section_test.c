@@ -1,4 +1,5 @@
 #include "win32_nt_section.h"
+#include "win32_virtual_memory.h"
 
 #include <assert.h>
 #include <stdint.h>
@@ -158,8 +159,43 @@ static void test_many_sections(void)
     }
 }
 
+/* One section in several placeholders at once, moved and restored: how a collector remaps its heap. */
+static void test_placeholder_views(void)
+{
+    const size_t unit = 65536;
+    uint64_t section = 0;
+    int64_t offset = 0;
+    size_t size = unit;
+    assert(beer_nt_section_create(&section, -1, (int64_t)unit * 2, 0x04, 0x08000000) == 0);
+    unsigned char *space = beer_placeholder_reserve(NULL, unit * 3, 0);
+    assert(space && beer_placeholder_split(space, unit) && beer_placeholder_split(space + unit, unit));
+    void *view = space;
+    assert(beer_nt_section_map(section, &view, 0, &offset, &size, 1, BEER_MEM_REPLACE_PLACEHOLDER, 0x04) == 0 && view == space);
+    view = space + unit;
+    assert(beer_nt_section_map(section, &view, 0, &offset, &size, 1, BEER_MEM_REPLACE_PLACEHOLDER, 0x04) == 0);
+    space[5] = 42;
+    assert(space[unit + 5] == 42);                                                               /* the same memory twice */
+    assert(beer_nt_section_map(section, &view, 0, &offset, &size, 1, BEER_MEM_REPLACE_PLACEHOLDER, 0x04) == BEER_STATUS_CONFLICTING_ADDRESSES);
+    assert(space[unit + 5] == 42);                                                               /* and left as it was */
+    size = unit / 2;
+    view = space + unit * 2;
+    assert(beer_nt_section_map(section, &view, 0, &offset, &size, 1, BEER_MEM_REPLACE_PLACEHOLDER, 0x04) == BEER_STATUS_CONFLICTING_ADDRESSES);
+    assert(beer_nt_section_unmap_to_placeholder(space) == 0 && beer_nt_section_unmap_to_placeholder(space + unit) == 0);
+    assert(beer_nt_section_unmap_to_placeholder(space) != 0);
+    assert(beer_placeholder_coalesce(space, unit * 3));
+    assert(beer_virtual_free(space, 0, BEER_MEM_RELEASE));
+    /* A view that never was a placeholder cannot become one, and an inaccessible view can still be committed. */
+    view = NULL;
+    size = unit;
+    assert(beer_nt_section_map(section, &view, 0, &offset, &size, 1, 0, 0x01) == 0);
+    assert(beer_nt_section_unmap_to_placeholder(view) != 0);
+    assert(beer_nt_section_commit(view, unit, 0x01) == 1 && beer_nt_section_commit(view, unit, 0x04) == -1);
+    assert(beer_nt_section_unmap(view) == 0 && beer_nt_section_close(section));
+}
+
 int main(void)
 {
+    test_placeholder_views();
     test_anonymous_section_is_shared();
     test_file_backed_section();
     test_image_section_identity();

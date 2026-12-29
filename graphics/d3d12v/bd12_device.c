@@ -919,6 +919,20 @@ extern uint64_t g_bd12_block_bytes[4], g_bd12_dedicated_bytes[4];   /* defined w
  * memory once the process uses 80% of its budget. Engines fill VRAM to the budget with their texture pools; upload
  * heaps kept in VRAM on top of that (~0.7 GB in Onimusha) pushed it over. */
 extern uint64_t g_bd12_rebar_bytes;
+/* Less than 10 GiB of video memory for this process, at its start: a small card, or other programs hold the rest.
+ * Engines fill what there is, so upload heaps stay out of video memory then (rebar_upload_cap). */
+static int vram_is_small(void)
+{
+    static int small = -1;
+    if (small < 0) {
+        uint64_t budget = 0, usage = 0;
+        if (!beer_vulkan_memory_budget(&budget, &usage) || !budget) return 0;
+        small = budget < (10ull << 30);
+        fprintf(stderr, "[BD12] %llu MiB of video memory available: %s\n", (unsigned long long)(budget >> 20),
+                small ? "upload heaps in system memory" : "normal placement");
+    }
+    return small;
+}
 /* Upload memory in resizable-BAR VRAM is capped (BEER_BD12_REBAR_UPLOAD_MB, default 1/16 of the VRAM heap, the
  * heuristic vkd3d-proton uses): without a cap Onimusha kept ~1.2-1.8 GB of upload heaps in VRAM, most of Beer's
  * VRAM overhead over vkd3d-proton. Hot constant data is created early and stays fast; later upload heaps use system
@@ -932,6 +946,9 @@ static uint64_t rebar_upload_cap(BD12Device *device)
         else {
             const int32_t t = device->memory_type[BD12_HEAP_UPLOAD];
             cap = t >= 0 ? device->memory.memoryHeaps[device->memory.memoryTypes[t].heapIndex].size / 16 : 0;
+            /* A small card gets none: 750 MB of upload heaps pushed out memory the GPU needs every frame (RE9 with
+             * 8 GB: 30 fps, 41 without them). System memory is where Windows keeps upload heaps. */
+            if (vram_is_small()) cap = 0;
         }
         if (!cap) cap = 1;
         fprintf(stderr, "[BD12] upload heaps in resizable-BAR VRAM capped at %llu MiB\n", (unsigned long long)(cap >> 20));
@@ -966,13 +983,24 @@ static int32_t upload_memory_type(BD12Device *device, VkDeviceSize size)
     }
     return rebar;
 }
+/* Memory priorities (pageable video memory, vulkan_context.c): what the driver keeps in video memory when the card is full. Blocks mix
+ * small buffers, acceleration structures and small images, so they rank above large streamed textures. */
+int beer_vulkan_pageable_memory(void);
+#define BD12_PRIORITY_DEFAULT 0.5f
+#define BD12_PRIORITY_BLOCK   0.75f
+_Thread_local float t_heap_priority;     /* set by the image code around its own allocation; 0 = default */
+static uint64_t g_vram_allocated;         /* bytes ever allocated for DEFAULT heaps in video memory (texture_leaves_vram) */
 static BD12MemBlock *block_create(BD12Device *device, BD12HeapType type)
 {
     const VkDeviceSize size = type == BD12_HEAP_DEFAULT ? BLOCK_DEFAULT : BLOCK_HOST;
     BD12MemBlock *b = calloc(1, sizeof(*b));
     if (!b) return NULL;
+    const VkMemoryPriorityAllocateInfoEXT priority = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT, .priority = BD12_PRIORITY_BLOCK
+    };
     VkMemoryAllocateFlagsInfo flags = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+        .pNext = beer_vulkan_pageable_memory() ? &priority : NULL,
         .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT
     };
     VkMemoryAllocateInfo allocate = {
@@ -983,6 +1011,7 @@ static BD12MemBlock *block_create(BD12Device *device, BD12HeapType type)
                                                                : device->memory_type[type])
     };
     if (device->vk.AllocateMemory(device->device, &allocate, NULL, &b->memory) != VK_SUCCESS) goto fail;
+    if (type == BD12_HEAP_DEFAULT) __atomic_add_fetch(&g_vram_allocated, size, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_bd12_block_bytes[type == BD12_HEAP_DEFAULT ? 1 : 2], size, __ATOMIC_RELAXED);
     if (type == BD12_HEAP_UPLOAD && allocate.memoryTypeIndex == (uint32_t)device->memory_type[BD12_HEAP_UPLOAD] &&
         device->memory_type[BD12_HEAP_UPLOAD] != device->upload_sysmem_type) {
@@ -1440,6 +1469,44 @@ static int32_t sysmem_fallback_type(BD12Device *device)
     return best;
 }
 
+/* Only for drivers without pageable video memory (see below), or when BEER_BD12_VRAM_RESERVE_MB asks for it:
+ * once little video memory is left, ordinary textures go straight to system memory, so that images the GPU writes
+ * every frame still fit in video memory. First come, first served put those in system memory as well: Pragmata with
+ * 8 GB had 82 MiB of them there and wrote 3-5 GB/s over PCIe (45 fps; 52-59 with the reserve). The reserve is 1/16 of
+ * the card, 512 MiB at most; BEER_BD12_VRAM_RESERVE_MB sets it, 0 = off. Without memory outside video memory
+ * (phones, integrated GPUs) it does nothing. Only image allocations are affected (t_heap_priority: which kind). */
+static int texture_leaves_vram(BD12Device *device, BD12HeapType type, VkDeviceSize size)
+{
+    static int64_t reserve = -1;
+    if (reserve < 0) {
+        const char *v = getenv("BEER_BD12_VRAM_RESERVE_MB");
+        if (v && *v) reserve = (int64_t)(strtoull(v, NULL, 10) << 20);
+        else if (beer_vulkan_pageable_memory()) {
+            /* The driver moves the least important memory out, and back in when there is room; what Beer puts in system
+             * memory stays there. At 8 GB: RE9 61-91 fps with the driver's choice, 49-61 with a reserve; Pragmata
+             * 49-67 against 23-41 (2026-12-30). */
+            reserve = 0;
+        } else {
+            const uint32_t t = (uint32_t)device->memory_type[BD12_HEAP_DEFAULT];
+            const uint64_t part = device->memory.memoryHeaps[device->memory.memoryTypes[t].heapIndex].size / 16;
+            reserve = (int64_t)(part < (512ull << 20) ? part : 512ull << 20);
+        }
+    }
+    if (!reserve || type != BD12_HEAP_DEFAULT || !(t_heap_priority > 0.0f && t_heap_priority < 1.0f)) return 0;
+    uint64_t budget = 0, usage = 0;
+    if (!beer_vulkan_memory_budget(&budget, &usage)) return 0;
+    /* The driver's figure is up to 100 ms old, and a level load allocates hundreds of MiB in that time: add what Beer
+     * allocated since it changed. */
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static uint64_t seen_usage, seen_budget, at_sample;
+    pthread_mutex_lock(&lock);
+    const uint64_t now = __atomic_load_n(&g_vram_allocated, __ATOMIC_RELAXED);
+    if (usage != seen_usage || budget != seen_budget) { seen_usage = usage; seen_budget = budget; at_sample = now; }
+    usage += now - at_sample;
+    pthread_mutex_unlock(&lock);
+    return usage + size + (uint64_t)reserve > budget && sysmem_fallback_type(device) >= 0;
+}
+
 static BD12Heap *heap_create_impl(BD12Device *device, BD12HeapType type,
                                   VkDeviceSize size, int zero, VkDeviceSize align)
 {
@@ -1453,7 +1520,8 @@ static BD12Heap *heap_create_impl(BD12Device *device, BD12HeapType type,
     heap->align = align;
     int reused = 0;
     uint64_t ct0 = bd12_prof_now();
-    if (size <= SUBALLOC_MAX && suballoc_enabled() && suballoc(heap, &reused)) {
+    const int leaves_vram = texture_leaves_vram(device, type, size);
+    if (!leaves_vram && size <= SUBALLOC_MAX && suballoc_enabled() && suballoc(heap, &reused)) {
         BD12_CPROF_ADD(BD12_C_SUBALLOC, ct0);
         ct0 = bd12_prof_now();
         /* D3D12 heaps start zeroed. A range handed out before is cleared again: on the GPU for DEFAULT heaps (as
@@ -1465,8 +1533,12 @@ static BD12Heap *heap_create_impl(BD12Device *device, BD12HeapType type,
         __atomic_add_fetch(&g_bd12_heap_bytes[type], size, __ATOMIC_RELAXED);
         return heap;
     }
+    const VkMemoryPriorityAllocateInfoEXT priority = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT, .priority = t_heap_priority > 0.0f ? t_heap_priority : BD12_PRIORITY_DEFAULT
+    };
     VkMemoryAllocateFlagsInfo flags = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+        .pNext = beer_vulkan_pageable_memory() ? &priority : NULL,
         .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT
     };
     VkMemoryAllocateInfo allocate = {
@@ -1477,16 +1549,25 @@ static BD12Heap *heap_create_impl(BD12Device *device, BD12HeapType type,
                                                                : device->memory_type[type])
     };
     ct0 = bd12_prof_now();
-    VkResult result = device->vk.AllocateMemory(device->device, &allocate, NULL,
-                                                &heap->memory);
+    VkResult result = leaves_vram ? VK_ERROR_OUT_OF_DEVICE_MEMORY :
+                      device->vk.AllocateMemory(device->device, &allocate, NULL, &heap->memory);
     BD12_CPROF_ADD(BD12_C_DEDICATED, ct0);
-    if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && bd12_as_quarantine_purge_all()) {   /* held AS heaps first */
+    if (!leaves_vram && result == VK_ERROR_OUT_OF_DEVICE_MEMORY && bd12_as_quarantine_purge_all()) {   /* held AS heaps first */
         bd12_heap_reaper_drain();
         result = device->vk.AllocateMemory(device->device, &allocate, NULL, &heap->memory);
     }
-    if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && bd12_heap_reaper_pending()) {
+    if (!leaves_vram && result == VK_ERROR_OUT_OF_DEVICE_MEMORY && bd12_heap_reaper_pending()) {
         bd12_heap_reaper_drain();      /* memory the game already released may still be queued to be freed */
         result = device->vk.AllocateMemory(device->device, &allocate, NULL, &heap->memory);
+    }
+    if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && type == BD12_HEAP_UPLOAD && device->upload_sysmem_type >= 0 &&
+        allocate.memoryTypeIndex != (uint32_t)device->upload_sysmem_type) {
+        /* resizable-BAR video memory is full: upload heaps work from system memory too */
+        allocate.memoryTypeIndex = (uint32_t)device->upload_sysmem_type;
+        result = device->vk.AllocateMemory(device->device, &allocate, NULL, &heap->memory);
+        static int noted;
+        if (!noted++) fprintf(stderr, "[BD12] VRAM full: upload heap of %llu KiB placed in system memory\n",
+                              (unsigned long long)(size >> 10));
     }
     if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && type == BD12_HEAP_DEFAULT) {
         const int32_t fallback = sysmem_fallback_type(device);
@@ -1497,6 +1578,12 @@ static BD12Heap *heap_create_impl(BD12Device *device, BD12HeapType type,
             if (result == VK_SUCCESS) {
                 const uint64_t n = __atomic_add_fetch(&demoted, 1, __ATOMIC_RELAXED);
                 const uint64_t bytes = __atomic_add_fetch(&demoted_bytes, size, __ATOMIC_RELAXED);
+                {   /* BEER_BD12_DEMOTE_LOG=1: what went to system memory. kind = priority the image code asked for */
+                    static int log = -1;
+                    if (log < 0) log = getenv("BEER_BD12_DEMOTE_LOG") != NULL;
+                    if (log) fprintf(stderr, "[DEMOTE] %s %llu KiB\n", t_heap_priority >= 1.0f ? "gpu-written-image" :
+                                     t_heap_priority > 0.0f ? "texture" : "heap-or-buffer", (unsigned long long)(size >> 10));
+                }
                 if (n == 1 || !(n % 100))
                     fprintf(stderr, "[BD12] VRAM full: heap of %llu KiB placed in system memory (type %d; %llu heaps, "
                             "%llu MiB so far)\n", (unsigned long long)(size >> 10), fallback,
@@ -1519,6 +1606,8 @@ static BD12Heap *heap_create_impl(BD12Device *device, BD12HeapType type,
     }
     if (type != BD12_HEAP_DEFAULT) BD12_CPROF_ADD(BD12_C_MAP, ct0);
     if (type == BD12_HEAP_DEFAULT && zero) { ct0 = bd12_prof_now(); heap_zero_fill(heap); BD12_CPROF_ADD(BD12_C_ZERO, ct0); }
+    if (type == BD12_HEAP_DEFAULT && allocate.memoryTypeIndex == (uint32_t)device->memory_type[BD12_HEAP_DEFAULT])
+        __atomic_add_fetch(&g_vram_allocated, size, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_bd12_dedicated_bytes[type], size, __ATOMIC_RELAXED);
     if (type == BD12_HEAP_UPLOAD && allocate.memoryTypeIndex == (uint32_t)device->memory_type[BD12_HEAP_UPLOAD] &&
         device->memory_type[BD12_HEAP_UPLOAD] != device->upload_sysmem_type) {
@@ -1528,6 +1617,19 @@ static BD12Heap *heap_create_impl(BD12Device *device, BD12HeapType type,
     __atomic_add_fetch(&g_bd12_heap_live[type], 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_bd12_heap_bytes[type], size, __ATOMIC_RELAXED);
     return heap;
+}
+
+void beer_vulkan_set_memory_priority(VkDeviceMemory memory, float priority);
+void bd12_heap_residency(BD12Heap *heap, int evict, uint32_t priority)
+{
+    if (!heap || heap->block || heap->type != BD12_HEAP_DEFAULT || !heap->memory) return;
+    if (evict < 0) {        /* D3D12: MINIMUM 0x28000000, NORMAL 0x78000000, MAXIMUM 0xC8000000 */
+        const float p = ((float)priority - (float)0x28000000u) / (float)0xA0000000u;
+        heap->game_priority = p < 0.05f ? 0.05f : p > 1.0f ? 1.0f : p;
+    } else if (evict) __atomic_store_n(&heap->evicted, 1, __ATOMIC_RELAXED);
+    else __atomic_store_n(&heap->evicted, 0, __ATOMIC_RELAXED);
+    beer_vulkan_set_memory_priority(heap->memory, heap->evicted ? 0.0f : heap->high_priority ? 1.0f :
+                                    heap->game_priority > 0.0f ? heap->game_priority : BD12_PRIORITY_DEFAULT);
 }
 
 static void heap_destroy_impl(BD12Heap *heap);

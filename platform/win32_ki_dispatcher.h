@@ -19,7 +19,10 @@
 
 #define BEER_KI_DISPATCHER_ENTRY_SIZE 31u
 #define BEER_KI_DISPATCHER_BODY_SIZE 31u
+#define BEER_KI_CONTEXT_EX_OFFSET 0x4D0u
 #define BEER_KI_EXCEPTION_RECORD_OFFSET 0x4F0u
+#define BEER_KI_MACHINE_FRAME_OFFSET 0x590u
+#define BEER_KI_EXCEPTION_FRAME_SIZE 0x5C0u
 
 static inline void beer_ki_put_rel32(uint8_t *field, const void *target, const uint8_t *next)
 {

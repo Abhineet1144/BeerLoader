@@ -13,6 +13,12 @@
 #define BEER_MEM_MAPPED      UINT32_C(0x00040000)
 #define BEER_MEM_WRITE_WATCH UINT32_C(0x00200000)
 #define BEER_MEM_IMAGE       UINT32_C(0x01000000)
+/* Placeholders (VirtualAlloc2, VirtualFree, MapViewOfFile3, UnmapViewOfFile2). The values overlap other flags; which
+ * meaning applies follows from the call. */
+#define BEER_MEM_COALESCE_PLACEHOLDERS UINT32_C(0x00000001)
+#define BEER_MEM_PRESERVE_PLACEHOLDER  UINT32_C(0x00000002)
+#define BEER_MEM_REPLACE_PLACEHOLDER   UINT32_C(0x00004000)
+#define BEER_MEM_RESERVE_PLACEHOLDER   UINT32_C(0x00040000)
 
 #define BEER_PAGE_NOACCESS          UINT32_C(0x01)
 #define BEER_PAGE_READONLY          UINT32_C(0x02)
@@ -39,10 +45,29 @@ void *beer_virtual_alloc(void *address, size_t size, uint32_t allocation_type,
                          uint32_t protection);
 void *beer_virtual_alloc_aligned(size_t size, size_t alignment, uint32_t allocation_type,
                                  uint32_t protection);
+/* A placeholder is reserved address space that cannot be committed. It can be split, joined with its neighbours, and
+ * replaced as a whole by private memory or a section view without the address range ever becoming free, which is what
+ * concurrent garbage collectors and ring buffers build on. All of these are atomic towards each other.
+ * Contract: Microsoft Learn, VirtualAlloc2 (MEM_RESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER), VirtualFree. */
+void *beer_placeholder_reserve(void *address, size_t size, size_t alignment);
+/* Turns exactly one whole placeholder into an ordinary private allocation. */
+void *beer_placeholder_allocate(void *address, size_t size, uint32_t allocation_type, uint32_t protection);
+/* VirtualFree(MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER): splits a range off a larger placeholder, or turns a private
+ * allocation back into a placeholder. */
+int beer_placeholder_split(void *address, size_t size);
+/* VirtualFree(MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS): joins the adjacent placeholders that exactly fill the range. */
+int beer_placeholder_coalesce(void *address, size_t size);
+/* For section views: take gives up one exact placeholder whose pages stay mapped inaccessible, so the caller can map
+ * over them; put makes such a range a placeholder again (its pages must already be mapped inaccessible). */
+int beer_placeholder_take(void *address, size_t size);
+int beer_placeholder_put(void *address, size_t size);
 int beer_virtual_free(void *address, size_t size, uint32_t free_type);
 /* NT reservation-only surface: no legacy Win32 host-heap decommit fallback.
- * Ownership validation and decommit execute under the same allocation lock. */
-int beer_virtual_free_tracked(void *address, size_t size, uint32_t free_type);
+ * Ownership validation and decommit execute under the same allocation lock.
+ * On decommit success, optionally report the actual page-aligned size. */
+int beer_virtual_free_tracked(void *address, size_t size, uint32_t free_type, size_t *decommitted);
+/* Diagnostic snapshot: 1 = tracked (outputs set), 0 = absent, -1 = busy. */
+int beer_virtual_try_tracked_range(uintptr_t address, uintptr_t *base, size_t *size);
 /* Return 0 on success or an errno value. A NULL pages array resets the entire range. */
 int beer_virtual_write_watch(void *address, size_t size, int reset,
                              void **pages, size_t *count, uint32_t *granularity);

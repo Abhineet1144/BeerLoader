@@ -264,8 +264,8 @@ static u64 __attribute__((ms_abi)) gdk_trace_QueryApiImpl(const u8 *provider, co
     char provider_text[40], iid_text[40];
     gdk_guid_text(provider, provider_text, sizeof(provider_text));
     gdk_guid_text(iid, iid_text, sizeof(iid_text));
-    const u64 hr = call_guest_nested((GuestNtCall)(uintptr_t)g_gdk_query_real, (u64)(uintptr_t)provider,
-                                     (u64)(uintptr_t)iid, (u64)(uintptr_t)api, 0, 0, 0, 0, 0, 0, 0, 0);
+    const u64 hr = call_guest_runtime_callback3(g_gdk_query_real, (u64)(uintptr_t)provider,
+                                                (u64)(uintptr_t)iid, (u64)(uintptr_t)api);
     u64 hr_out = hr;
     if (beer_xnet_provide(provider, iid, api, &hr_out, caller, caller_rsp)) return hr_out;
     u64 object = api ? *api : 0;

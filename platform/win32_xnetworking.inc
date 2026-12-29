@@ -207,9 +207,9 @@ static void __attribute__((ms_abi)) xnet_fire(XNetFire *fire, u8 canceled)
         if (fire->connectivity) {
             XNetConnectivityHint hint;
             xnet_connectivity(&hint);
-            call_guest_nested((GuestNtCall)(uintptr_t)fire->callback, fire->context, (u64)(uintptr_t)&hint, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+            call_guest_runtime_callback3(fire->callback, fire->context, (u64)(uintptr_t)&hint, 0);
         } else {
-            call_guest_nested((GuestNtCall)(uintptr_t)fire->callback, fire->context, XNET_PREFERRED_UDP_PORT, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+            call_guest_runtime_callback3(fire->callback, fire->context, XNET_PREFERRED_UDP_PORT, 0);
         }
         xnet_log(fire->connectivity ? "connectivity hint delivered" : "preferred port delivered", 0);
     }

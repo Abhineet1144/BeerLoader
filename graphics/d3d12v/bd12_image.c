@@ -10,6 +10,15 @@
 
 /* Formats ------------------------------------------------------------------- */
 
+int beer_vulkan_pageable_memory(void);
+void beer_vulkan_set_memory_priority(VkDeviceMemory memory, float priority);
+extern _Thread_local float t_heap_priority;     /* bd12_device.c */
+static int image_gpu_written(VkImageUsageFlags usage)
+{
+    return (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                     VK_IMAGE_USAGE_STORAGE_BIT)) != 0;
+}
+
 static VkImageAspectFlags format_aspect(VkFormat f)
 {
     switch (f) {
@@ -347,6 +356,10 @@ static BD12Image *image_create(BD12Device *device, BD12Heap *heap,
         if ((offset % requirements.alignment) ||
             offset + requirements.size > heap->size)
             goto fail;
+        if (!heap->block && !heap->high_priority && beer_vulkan_pageable_memory() && image_gpu_written(image->usage)) {
+            heap->high_priority = 1;
+            beer_vulkan_set_memory_priority(heap->memory, 1.0f);
+        }
     } else {
         /* D3D12 zero-initializes committed resources. Games lean on it (accumulation
          * buffers, partially redrawn atlases), and recycled device memory otherwise shows
@@ -362,7 +375,11 @@ static BD12Image *image_create(BD12Device *device, BD12Heap *heap,
             heap = zero ? bd12_heap_create(device, BD12_HEAP_DEFAULT, size)
                         : bd12_heap_create_unzeroed(device, BD12_HEAP_DEFAULT, size);
         } else
+        {   /* what the GPU writes stays in video memory; plain textures go to system memory first */
+            t_heap_priority = image_gpu_written(image->usage) ? 1.0f : 0.25f;
             heap = bd12_heap_create_for_image(device, requirements.size, requirements.alignment, zero);
+            t_heap_priority = 0.0f;
+        }
         if (!heap) goto fail;
         image->heap = heap;
         image->owns_heap = 1;

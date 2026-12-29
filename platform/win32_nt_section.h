@@ -23,6 +23,8 @@ uint32_t beer_nt_section_map(uint64_t handle, void **base_address,
                              size_t *view_size, uint32_t inherit_disposition,
                              uint32_t allocation_type, uint32_t protection);
 uint32_t beer_nt_section_unmap(void *base_address);
+/* UnmapViewOfFile2(MEM_PRESERVE_PLACEHOLDER): the range of a view that replaced a placeholder becomes one again. */
+uint32_t beer_nt_section_unmap_to_placeholder(void *base_address);
 /* Recommit pages of an existing, eagerly mapped non-image section without
  * replacing its shared backing. Returns 1 on success, -1 on a recognized view
  * with invalid bounds/protection, or 0 if the address is not a section view.

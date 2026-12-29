@@ -705,6 +705,7 @@ static int list_start(ComList *l, ComAllocator *a, ComPso *pso)
     }
     l->cur = c;
     if (!bd12_cmd_list_begin(c)) { l->cur = NULL; return 0; }
+    c->empty = 1;
     if (call_log_on()) call_note(c, "reset");
     l->open = 1;
     if (pso) list_set_pso(l, pso);
@@ -775,17 +776,21 @@ BD12CmdList *com_list_finish(ComObj *obj)
 
 /* Every command-list method first records the queued acceleration-structure builds (bd12_as_batch_flush), except
  * BuildRaytracingAccelerationStructure itself (LIST_CUR_BUILD), so consecutive builds become one Vulkan call. */
-#define LIST_CUR_BUILD(l) bd12_canary_check(__func__); BD12CmdList *c = (l)->open ? (l)->cur : NULL; if (!c) return
+#define LIST_CUR_BUILD(l) bd12_canary_check(__func__); BD12CmdList *c = (l)->open ? (l)->cur : NULL; if (!c) return; \
+    c->empty = 0
 #define LIST_CUR(l) LIST_CUR_BUILD(l); bd12_as_batch_flush(c)
+/* Methods that only set state: a list with nothing else in it does nothing (state ends with the list). */
+#define LIST_CUR_STATE(l) bd12_canary_check(__func__); BD12CmdList *c = (l)->open ? (l)->cur : NULL; if (!c) return; \
+    if (!c->empty) bd12_as_batch_flush(c)
 #define LIST_CUR_V(l, v) bd12_canary_check(__func__); BD12CmdList *c = (l)->open ? (l)->cur : NULL; if (!c) return (v); \
-    bd12_as_batch_flush(c)
+    c->empty = 0; bd12_as_batch_flush(c)
 
 /* The commands being recorded by an open ID3D12GraphicsCommandList, for NVAPI's CUDA launches; NULL when closed. */
 BD12CmdList *com_list_open_commands(ComObj *list)
 {
     if (!list || list->kind != COM_LIST) return NULL;
     ComList *l = (ComList *)list;
-    if (l->open && l->cur) bd12_as_batch_flush(l->cur);   /* a CUDA launch is recorded next */
+    if (l->open && l->cur) { l->cur->empty = 0; bd12_as_batch_flush(l->cur); }   /* a CUDA launch is recorded next */
     return l->open ? l->cur : NULL;
 }
 
@@ -1104,10 +1109,10 @@ static void MS cl_copy_resource(ComList *l, ComResource *dst, ComResource *src)
     uint32_t subs = src->mips * src->depth_or_layers * src->planes;
     if (src->dimension == 4) subs = src->mips * src->planes;
     /* Depth-stencil to the same format: both planes of each mip/layer in one copy instead of one full-image copy per
-     * plane (RE8 copies its 3328x1871 depth-stencil buffer twice a frame: four copies become two). Opt-in:
-     * BEER_BD12_DS_COPY_MERGE=1. */
+     * plane (RE8 copies its 3328x1871 depth-stencil buffer twice a frame: four copies become two, about
+     * +2% fps). BEER_BD12_DS_COPY_MERGE=0 copies the planes separately. */
     static int ds_merge = -1;
-    if (ds_merge < 0) { const char *v = getenv("BEER_BD12_DS_COPY_MERGE"); ds_merge = v && *v && strcmp(v, "0"); }
+    if (ds_merge < 0) { const char *v = getenv("BEER_BD12_DS_COPY_MERGE"); ds_merge = !(v && !strcmp(v, "0")); }
     const int merge = ds_merge && src->planes == 2 && dst->planes == 2 && src->image->desc.format == dst->image->desc.format &&
                       src->image->desc.samples == dst->image->desc.samples;
     if (merge) subs /= 2;                       /* plane 0's subresources; each copy carries plane 1 with it */
@@ -1208,20 +1213,20 @@ static void MS cl_resolve_region(ComList *l, ComResource *dst, uint32_t dsub, ui
 
 static void MS cl_set_topology(ComList *l, uint32_t topology)
 {
-    LIST_CUR(l);
+    LIST_CUR_STATE(l);
     bd12_cmd_set_d3d_topology(c, topology);
 }
 
 static void MS cl_set_viewports(ComList *l, uint32_t n, const VkViewport *v)
 {
-    LIST_CUR(l);
+    LIST_CUR_STATE(l);
     if (n > BD12_MAX_VIEWPORTS) n = BD12_MAX_VIEWPORTS;
     bd12_cmd_set_viewports(c, v, n);
 }
 
 static void MS cl_set_scissors(ComList *l, uint32_t n, const int32_t *rects)
 {
-    LIST_CUR(l);
+    LIST_CUR_STATE(l);
     if (n > BD12_MAX_VIEWPORTS) n = BD12_MAX_VIEWPORTS;
     VkRect2D out[BD12_MAX_VIEWPORTS];
     for (uint32_t i = 0; i < n; ++i) {
@@ -1238,7 +1243,7 @@ static void MS cl_set_scissors(ComList *l, uint32_t n, const int32_t *rects)
 
 static void MS cl_set_blend_factor(ComList *l, const float *rgba)
 {
-    LIST_CUR(l);
+    LIST_CUR_STATE(l);
     static const float ones[4] = { 1, 1, 1, 1 };
     bd12_cmd_set_blend_constants(c, rgba ? rgba : ones);
 }
@@ -1247,7 +1252,7 @@ static void MS cl_set_blend_factor(ComList *l, const float *rgba)
 static void MS cl_set_depth_bounds(ComList *l, float min, float max)
 {
     if (!bd12_depth_bounds_enabled()) return;
-    LIST_CUR(l);
+    LIST_CUR_STATE(l);
     static int logged;
     if (!logged++) fprintf(stderr, "[BD12] OMSetDepthBounds in use (first: %g..%g)\n", (double)min, (double)max);
     bd12_cmd_set_depth_bounds(c, min, max);
@@ -1255,7 +1260,7 @@ static void MS cl_set_depth_bounds(ComList *l, float min, float max)
 
 static void MS cl_set_stencil_ref(ComList *l, uint32_t ref)
 {
-    LIST_CUR(l);
+    LIST_CUR_STATE(l);
     bd12_cmd_set_stencil_ref(c, ref);
 }
 
@@ -1280,7 +1285,7 @@ static void MS cl_dispatch_mesh(ComList *l, uint32_t x, uint32_t y, uint32_t z)
 
 static void MS cl_set_pso(ComList *l, ComPso *p)
 {
-    LIST_CUR(l);
+    LIST_CUR_STATE(l);
     list_set_pso(l, p);
 }
 
@@ -1495,7 +1500,7 @@ static void MS cl_barrier7(ComList *l, uint32_t group_count, const uint8_t *grou
 
 static void MS cl_set_descriptor_heaps(ComList *l, uint32_t n, ComDescHeap *const *heaps)
 {
-    LIST_CUR(l);
+    LIST_CUR_STATE(l);
     BD12DescriptorHeap *cbv = NULL, *sampler = NULL;
     for (uint32_t i = 0; i < n; ++i) {
         if (!heaps[i]) continue;
@@ -1507,64 +1512,64 @@ static void MS cl_set_descriptor_heaps(ComList *l, uint32_t n, ComDescHeap *cons
 
 static void MS cl_set_compute_rs(ComList *l, ComRootSig *rs)
 {
-    LIST_CUR(l);
+    LIST_CUR_STATE(l);
     if (call_log_on()) call_note(c, "compute rs %p", (void *)(rs ? rs->rs : NULL));
     bd12_cmd_set_compute_root_signature(c, rs ? rs->rs : NULL);
 }
 static void MS cl_set_graphics_rs(ComList *l, ComRootSig *rs)
 {
-    LIST_CUR(l);
+    LIST_CUR_STATE(l);
     bd12_cmd_set_graphics_root_signature(c, rs ? rs->rs : NULL);
 }
 static void MS cl_set_compute_table(ComList *l, uint32_t i, uint64_t h)
 {
-    LIST_CUR(l);
+    LIST_CUR_STATE(l);
     if (call_log_on()) call_note(c, "compute table %u = 0x%llx", i, (unsigned long long)h);
     bd12_cmd_set_compute_root_table(c, i, h);
 }
 static void MS cl_set_graphics_table(ComList *l, uint32_t i, uint64_t h)
 {
-    LIST_CUR(l);
+    LIST_CUR_STATE(l);
     bd12_cmd_set_graphics_root_table(c, i, h);
 }
 static void MS cl_set_compute_const(ComList *l, uint32_t i, uint32_t v, uint32_t off)
 {
-    LIST_CUR(l);
+    LIST_CUR_STATE(l);
     if (call_log_on()) call_note(c, "compute const %u [%u] = 0x%x", i, off, v);
     bd12_cmd_set_compute_root_constants(c, i, &v, 1, off);
 }
 static void MS cl_set_graphics_const(ComList *l, uint32_t i, uint32_t v, uint32_t off)
 {
-    LIST_CUR(l);
+    LIST_CUR_STATE(l);
     bd12_cmd_set_graphics_root_constants(c, i, &v, 1, off);
 }
 static void MS cl_set_compute_consts(ComList *l, uint32_t i, uint32_t n,
                                      const uint32_t *d, uint32_t off)
 {
-    LIST_CUR(l);
+    LIST_CUR_STATE(l);
     if (call_log_on()) call_note(c, "compute consts %u [%u..+%u] = 0x%x 0x%x", i, off, n, n > 0 ? d[0] : 0, n > 1 ? d[1] : 0);
     bd12_cmd_set_compute_root_constants(c, i, d, n, off);
 }
 static void MS cl_set_graphics_consts(ComList *l, uint32_t i, uint32_t n,
                                       const uint32_t *d, uint32_t off)
 {
-    LIST_CUR(l);
+    LIST_CUR_STATE(l);
     bd12_cmd_set_graphics_root_constants(c, i, d, n, off);
 }
 static void MS cl_set_compute_va(ComList *l, uint32_t i, uint64_t va)
 {
-    LIST_CUR(l);
+    LIST_CUR_STATE(l);
     bd12_cmd_set_compute_root_va(c, i, va);
 }
 static void MS cl_set_graphics_va(ComList *l, uint32_t i, uint64_t va)
 {
-    LIST_CUR(l);
+    LIST_CUR_STATE(l);
     bd12_cmd_set_graphics_root_va(c, i, va);
 }
 
 static void MS cl_set_index_buffer(ComList *l, const uint8_t *view)
 {
-    LIST_CUR(l);
+    LIST_CUR_STATE(l);
     if (!view) {
         bd12_cmd_set_index_buffer(c, 0, 0, VK_INDEX_TYPE_UINT16);
         return;
@@ -1577,7 +1582,7 @@ static void MS cl_set_index_buffer(ComList *l, const uint8_t *view)
 static void MS cl_set_vertex_buffers(ComList *l, uint32_t start, uint32_t n,
                                      const uint8_t *views)
 {
-    LIST_CUR(l);
+    LIST_CUR_STATE(l);
     if (start >= BD12_MAX_VERTEX_BUFFERS) return;
     if (n > BD12_MAX_VERTEX_BUFFERS - start) n = BD12_MAX_VERTEX_BUFFERS - start;
     uint64_t va[BD12_MAX_VERTEX_BUFFERS] = { 0 };
@@ -2040,6 +2045,7 @@ int bd12_debug_dump(void *list_iface, void *resource_iface, const char *name)
     ComResource *r = resource_iface;
     if (!list || !r || list->obj.kind != COM_LIST || r->obj.kind != COM_RESOURCE || !list->open || !list->cur || !r->image)
         return 0;
+    list->cur->empty = 0;
     bd12_capture_image(list->cur, r->image, name);
     return 1;
 }
@@ -2052,6 +2058,7 @@ int bd12_debug_stretch(void *list_iface, void *source_iface, uint32_t x, uint32_
     if (!list || !source || !target || list->obj.kind != COM_LIST || source->obj.kind != COM_RESOURCE ||
         target->obj.kind != COM_RESOURCE || !list->open || !list->cur || !source->image || !target->image)
         return 0;
+    list->cur->empty = 0;
     BD12Image *src = source->image, *dst = target->image;
     if (!(src->aspect & VK_IMAGE_ASPECT_COLOR_BIT) || !(dst->aspect & VK_IMAGE_ASPECT_COLOR_BIT) ||
         src->desc.samples > 1 || dst->desc.samples > 1)

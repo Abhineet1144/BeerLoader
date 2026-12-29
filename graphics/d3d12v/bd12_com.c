@@ -729,17 +729,26 @@ static void *waiter_main(void *arg)
         uint64_t values[MAX_WAIT];
         ComFence *held[MAX_WAIT];
         uint32_t n = 0;
+        int finished = 0;   /* a waiter became ready after the pass above looked at it */
         for (ComWaiter *w = dev->waiters; w && n < MAX_WAIT - 1; w = w->next) {
             const uint32_t fences = w->count ? w->count : 1;
-            for (uint32_t i = 0; i < fences && n < MAX_WAIT - 1; ++i) {
+            uint32_t i = 0, done = 0;
+            for (; i < fences && n < MAX_WAIT - 1; ++i) {
                 ComFence *f = (ComFence *)(w->count ? w->fences[i] : w->fence);
                 const uint64_t v = w->count ? w->values[i] : w->value;
-                if (bd12_fence_completed(f->fence) >= v) continue;
+                if (bd12_fence_completed(f->fence) >= v) { ++done; continue; }
                 com_add_ref(&f->obj);
                 held[n] = f;
                 semaphores[n] = f->fence->semaphore;
                 values[n++] = v;
             }
+            if (done == fences || (done && w->count && w->any)) finished = 1;
+        }
+        if (finished) {   /* its fence is not in the list, so nothing would end the wait: the event came 100 ms late */
+            pthread_mutex_unlock(&dev->wait_lock);
+            for (uint32_t i = 0; i < n; ++i) com_release(&held[i]->obj);
+            pthread_mutex_lock(&dev->wait_lock);
+            continue;
         }
         const uint32_t fence_count = n;
         n += kept_wait_list(dev, semaphores + n, values + n, MAX_WAIT - 1 - n);   /* lanes of kept Signals */
@@ -938,10 +947,46 @@ static HR MS fence_signal(ComFence *f, uint64_t value)
 /* ID3D12Device3::EnqueueMakeResident(flags, count, objects, fence, value). BD12 never evicts, so every object is
  * already resident and the fence is signalled at once. Returning S_OK without signalling left a game's GPU wait on
  * that fence pending forever, and with every queue sharing one Vulkan queue that stalled all rendering (RE9). */
+/* MakeResident / Evict / SetResidencyPriority: what the game says it needs. Beer never evicts by itself; with pageable
+ * video memory the driver moves the least important memory out when the card is full, so an evicted object drops to
+ * priority 0 and gets its own priority back when it is made resident (as vkd3d-proton does). Memory shared by several
+ * objects (sub-allocated blocks) is left alone. BEER_BD12_RESIDENCY=0 ignores the calls again. */
+enum { RESIDENCY_MAKE, RESIDENCY_EVICT, RESIDENCY_PRIORITY };
+static void com_residency(int op, uint32_t count, void *const *objects, const uint32_t *priorities)
+{
+    static int off = -1;
+    if (off < 0) { const char *v = getenv("BEER_BD12_RESIDENCY"); off = v && !strcmp(v, "0"); }
+    static uint64_t calls[3], seen[3];
+    const uint64_t n = __atomic_add_fetch(&calls[op], 1, __ATOMIC_RELAXED);
+    const uint64_t total = __atomic_add_fetch(&seen[op], count, __ATOMIC_RELAXED);
+    if (!(n & (n - 1)))
+        fprintf(stderr, "[BD12] residency: %s call %llu, %llu objects so far\n", op == RESIDENCY_EVICT ? "Evict" :
+                op == RESIDENCY_MAKE ? "MakeResident" : "SetResidencyPriority", (unsigned long long)n, (unsigned long long)total);
+    if (off || !objects || !beer_vulkan_pageable_memory()) return;
+    for (uint32_t i = 0; i < count; ++i) {
+        const ComObj *o = objects[i];
+        if (!o) continue;
+        BD12Heap *h = NULL;
+        if (o->kind == COM_HEAP) h = ((const ComHeap *)o)->heap;
+        else if (o->kind == COM_RESOURCE && !((const ComResource *)o)->heap && !((const ComResource *)o)->reserved) {
+            const ComResource *r = (const ComResource *)o;
+            h = r->image && r->image->owns_heap ? r->image->heap : r->buffer && r->buffer->owns_heap ? r->buffer->heap : NULL;
+        }
+        if (h) bd12_heap_residency(h, op == RESIDENCY_EVICT ? 1 : op == RESIDENCY_MAKE ? 0 : -1, priorities ? priorities[i] : 0);
+    }
+}
+static HR MS dev_make_resident(void *self, uint32_t count, void *const *objects)
+{ (void)self; com_residency(RESIDENCY_MAKE, count, objects, NULL); return HR_OK; }
+static HR MS dev_evict(void *self, uint32_t count, void *const *objects)
+{ (void)self; com_residency(RESIDENCY_EVICT, count, objects, NULL); return HR_OK; }
+static HR MS dev_set_residency_priority(void *self, uint32_t count, void *const *objects, const uint32_t *priorities)
+{ (void)self; if (priorities) com_residency(RESIDENCY_PRIORITY, count, objects, priorities); return HR_OK; }
+
 static HR MS dev_enqueue_make_resident(void *self, uint32_t flags, uint32_t count, void *const *objects,
                                        ComFence *fence, uint64_t value)
 {
-    (void)self; (void)flags; (void)count; (void)objects;
+    (void)self; (void)flags;
+    com_residency(RESIDENCY_MAKE, count, objects, NULL);
     return fence ? fence_signal(fence, value) : HR_E_INVALIDARG;
 }
 static void *fence_vtable[11] = {
@@ -1404,6 +1449,20 @@ static HR queue_push(ComQueue *q, QueueOp *op)
     kept_service(dev, 1);   /* held work may be waiting for a Signal kept since the check above */
     return HR_OK;
 }
+/* Lists without a single command are not submitted (BEER_BD12_SKIP_EMPTY=0 submits them). RE8 executes three such
+ * compute lists and one copy list every frame, and submissions on a second queue stalled the main queue's work for
+ * ~0.15 ms per frame on NVIDIA: 159.3 -> 163.9 fps. Fences stay in order: Signals and Waits are queued as before. */
+static int skip_empty_lists(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("BEER_BD12_SKIP_EMPTY"), *prof = getenv("BEER_BD12_GPU_PROF");
+        /* The GPU profiler writes timestamps into every list; in list barrier mode every list carries a barrier. */
+        on = !(v && !strcmp(v, "0")) && !prof && bd12_list_barrier_mode() != BD12_LIST_BARRIER_LIST;
+    }
+    return on;
+}
+
 static void MS queue_execute(ComQueue *q, uint32_t count, ComObj *const *lists)
 {
     BD12_PROF_BEGIN();
@@ -1421,6 +1480,7 @@ static void MS queue_execute(ComQueue *q, uint32_t count, ComObj *const *lists)
         const uint64_t t_finish = bd12_prof_now();
         BD12CmdList *recorded = lists[i] ? com_list_finish(lists[i]) : NULL;
         BD12_PROF_ADD(BD12_PROF_LIST_FINISH, t_finish);
+        if (recorded && recorded->empty && skip_empty_lists()) continue;
         if (recorded) { bd12_rp_trace_submit(recorded); op.lists[op.count++] = recorded; }
     }
     if (bd12_trace_active()) {   /* submission order of the traced frame (recording order is in the dispatch lines) */
@@ -2125,9 +2185,14 @@ static void resource_parse(ComResource *r, const uint8_t *desc)
                                   r->feedback_region[0], r->feedback_region[1]);
     }
     r->flags = rd32(desc + 48);
-    if (r->dimension != 1 && !r->mips)
+    if (r->dimension != 1 && !r->mips) {
         r->mips = full_mip_count(r->width, r->height,
                                  r->dimension == 4 ? r->depth_or_layers : 1);
+        /* GetDesc reports the levels the texture really has, never the 0 it was created with. FH6 sizes its per-mip
+         * view lists from it, and 0 made that size negative ("vector too long" while loading the world). */
+        mips = (uint16_t)r->mips;
+        memcpy(r->desc + 30, &mips, 2);
+    }
     if (!r->height) r->height = 1;
 }
 
@@ -3093,6 +3158,22 @@ static HR dev_check_feature_impl(ComDevice *self, uint32_t feature, void *data, 
             return HR_OK;
         }
         return HR_E_INVALIDARG;
+    case 5: {                                       /* FORMAT_INFO: DXGI_FORMAT + UINT8 PlaneCount + padding */
+        if (size != 8) return HR_E_INVALIDARG;
+        const uint32_t format = rd32(data);
+        const VkFormat vk = bd12_dxgi_to_vk(format);
+        const uint8_t planes = !format || is_feedback_format(format) ? 1 :
+            vk == VK_FORMAT_UNDEFINED ? 0 :
+            vk == VK_FORMAT_D32_SFLOAT_S8_UINT ? 2 : 1;
+        if (getenv("BEER_BD12_FORMAT_LOG")) {
+            static unsigned logged;
+            if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 32)
+                fprintf(stderr, "[BD12] FORMAT_INFO format=%u planes=%u\n", format, planes);
+        }
+        if (!planes) return HR_E_INVALIDARG;
+        ((uint8_t *)data)[4] = planes;
+        return HR_OK;
+    }
     case 6:                                         /* GPU_VIRTUAL_ADDRESS_SUPPORT: bits per resource / per process */
         if (size >= 8) {
             ((uint32_t *)data)[0] = 40;
@@ -3140,6 +3221,18 @@ static HR dev_check_feature_impl(ComDevice *self, uint32_t feature, void *data, 
         memset(data, 0, size);                      /* culled-primitive stats FALSE, no relaxed format casting */
         ((uint32_t *)data)[1] = 1;                  /* EnhancedBarriersSupported */
         return HR_OK;
+    case 48: {                                      /* OPTIONS19 */
+        if (size != 10 * sizeof(uint32_t)) return HR_E_INVALIDARG;
+        uint32_t *f = data;
+        memset(data, 0, size);
+        /* BD12's bindless layout has 2,048 sampler slots and 2^20 view slots.
+         * Static samplers are in a separate set, so they don't reduce heap capacity.
+         * Report the standard D3D12 view heap limit, not the rounded backend size. */
+        f[6] = 2048;                                /* MaxSamplerDescriptorHeapSize */
+        f[7] = f[6];                                /* MaxSamplerDescriptorHeapSizeWithStaticSamplers */
+        f[8] = 1000000;                             /* MaxViewDescriptorHeapSize */
+        return HR_OK;
+    }
     default:
         /* Every other defined D3D12_FEATURE answers "not supported" (all-zero data) with success, as a driver
          * does; E_NOTIMPL is fatal to callers such as DirectStorage that probe EXISTING_HEAPS, SERIALIZATION,
@@ -4612,7 +4705,7 @@ static HR MS dev_open_shared_handle_by_name(ComDevice *self, const uint16_t *nam
 static HR MS dev_create_pipeline_library(ComDevice *self, const void *blob, uint64_t size, const uint8_t *riid,
                                          void **out) { return com_create_pipeline_library(self, blob, (size_t)size, riid, out); }
 
-static void *device_vtable[79] = {
+static void *device_vtable[79] __attribute__((used)) = {
     [0] = dev_query, [1] = dev_add_ref, [2] = dev_release,
     [3] = com_obj_get_private, [4] = com_obj_set_private, [5] = com_obj_set_private_iface,
     [6] = com_obj_set_name, [7] = dev_node_count, [8] = dev_create_queue,
@@ -4626,12 +4719,12 @@ static void *device_vtable[79] = {
     [25] = dev_get_allocation_info, [26] = dev_get_custom_heap_props,
     [27] = dev_create_committed, [28] = dev_create_heap,
     [29] = dev_create_placed, [30] = dev_create_reserved, [31] = dev_create_shared_handle,
-    [32] = dev_open_shared_handle, [33] = dev_open_shared_handle_by_name, [34] = obj_ok, [35] = obj_ok,
+    [32] = dev_open_shared_handle, [33] = dev_open_shared_handle_by_name, [34] = dev_make_resident, [35] = dev_evict,
     [36] = dev_create_fence, [37] = dev_removed_reason,
     [38] = dev_get_footprints, [39] = dev_create_query_heap, [40] = obj_ok,
     [41] = dev_create_command_signature, [42] = dev_get_resource_tiling,
     [43] = dev_get_luid, [44] = dev_create_pipeline_library, [45] = dev_set_event_multiple,
-    [46] = obj_ok, [47] = dev_create_pso,
+    [46] = dev_set_residency_priority, [47] = dev_create_pso,
     /* Device3 */ [48] = obj_notimpl, [49] = obj_notimpl, [50] = dev_enqueue_make_resident,
     /* Device4 */ [51] = dev_create_list1, [52] = obj_notimpl,
     [53] = dev_create_committed1, [54] = dev_create_heap1,
@@ -4648,6 +4741,60 @@ static void *device_vtable[79] = {
     /* Device10 */ [76] = dev_create_committed3, [77] = dev_create_placed2, [78] = dev_create_reserved2,
 };
 
+/* Diagnostics (BEER_API_RING=1): the device's vtable with every method reported to the loader's per-thread call ring
+ * before and after it runs. Used only when the loader installs the callbacks. */
+static void (*g_call_enter)(uint32_t slot, const uint64_t *r9_r8_rdx_rcx, uint64_t from);
+static void (*g_call_leave)(uint32_t slot, uint64_t result);
+void bd12_com_set_call_ring(void (*enter)(uint32_t, const uint64_t *, uint64_t), void (*leave)(uint32_t, uint64_t))
+{ g_call_enter = enter; g_call_leave = leave; }
+static void MS __attribute__((used)) bd12_ring_enter(uint32_t slot, const uint64_t *saved, uint64_t from)
+{ g_call_enter(slot, saved, from); }
+static void MS __attribute__((used)) bd12_ring_leave(uint32_t slot, uint64_t result) { g_call_leave(slot, result); }
+static void *traced_device_vtable[79];
+extern const char bd12_ring_thunks[];
+#define BD12_RING_THUNK_SIZE 16
+__asm__(
+    ".text\n.balign 16\nbd12_ring_thunks:\n"
+    ".set bd12_ring_slot,0\n"
+    ".rept 79\n"
+    "  .balign 16\n"
+    "  mov $bd12_ring_slot,%eax\n"
+    "  jmp bd12_ring_common\n"
+    "  .set bd12_ring_slot,bd12_ring_slot+1\n"
+    ".endr\n"
+    ".balign 16\nbd12_ring_common:\n"
+    "  push %rcx\n  push %rdx\n  push %r8\n  push %r9\n"
+    "  sub $0x28,%rsp\n"
+    "  mov %rax,0x20(%rsp)\n"
+    "  mov %eax,%ecx\n"
+    "  lea 0x28(%rsp),%rdx\n"
+    "  mov 0x48(%rsp),%r8\n"
+    "  call bd12_ring_enter\n"
+    "  mov 0x20(%rsp),%rax\n"
+    "  add $0x28,%rsp\n"
+    "  pop %r9\n  pop %r8\n  pop %rdx\n  pop %rcx\n"
+    "  sub $0x98,%rsp\n"
+    "  mov %rax,0x80(%rsp)\n"
+    ".irp off,0,8,16,24,32,40,48,56,64,72,80,88\n"
+    "  mov 0xc0+\\off(%rsp),%r10\n"
+    "  mov %r10,0x20+\\off(%rsp)\n"
+    ".endr\n"
+    "  lea device_vtable(%rip),%r11\n"
+    "  call *(%r11,%rax,8)\n"
+    "  mov %rax,0x88(%rsp)\n"
+    "  mov 0x80(%rsp),%rcx\n"
+    "  mov %rax,%rdx\n"
+    "  call bd12_ring_leave\n"
+    "  mov 0x88(%rsp),%rax\n"
+    "  add $0x98,%rsp\n"
+    "  ret\n");
+static void *const *device_vtable_in_use(void)
+{
+    if (!g_call_enter || !g_call_leave) return device_vtable;
+    for (uint32_t i = 0; i < 79; ++i)
+        traced_device_vtable[i] = (void *)(uintptr_t)(bd12_ring_thunks + i * BD12_RING_THUNK_SIZE);
+    return traced_device_vtable;
+}
 
 /* DXGI swap chain (IDXGISwapChain1-4) over BD12 textures ---------------------------------------------------- */
 static const uint8_t iid_dxgi_object[16] = IID(0xb8, 0x2f, 0xc2, 0xae, 0xf3, 0x76, 0x39, 0x46, 0x9b, 0xe0, 0x28, 0xeb, 0x43, 0xa6, 0x7a, 0x2e);
@@ -5124,7 +5271,7 @@ uint64_t MS beer_bd12_create_device(const uint8_t *riid, void **out)
                     fprintf(stderr, "[LOCKS] com device: submit=%p defer=%p grave=%p wait=%p\n", (void *)&dev->submit_lock,
                             (void *)&dev->defer_lock, (void *)&dev->grave_lock, (void *)&dev->wait_lock);
                 pthread_cond_init(&dev->wait_cond, NULL);
-                com_obj_init(&dev->obj, COM_DEVICE, device_vtable, dev, NULL);
+                com_obj_init(&dev->obj, COM_DEVICE, (void **)device_vtable_in_use(), dev, NULL);
                 g_com_device = dev;
                 fprintf(stderr, "[BD12] device ready (%s)\n", dev->bd->device_name);
             }

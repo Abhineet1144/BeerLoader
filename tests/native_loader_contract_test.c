@@ -7,6 +7,7 @@
 #include "pe_version_fixture.h"
 #include "wow32_dll_contract.inc"
 #include "wic_bitmap_contract.inc"
+#include "native_fiber_contract.inc"
 
 static int native_veh_calls;
 static void crypt_binary_to_string_contract_test(void)
@@ -219,6 +220,49 @@ static void current_thread_stack_limits_contract_test(void)
     g_dispatch_incoming_rsp = rsp;
     g_teb_guest_stack_limit = saved_low;
     g_teb_guest_stack_base = saved_high;
+    assert(!syscall(SYS_arch_prctl, ARCH_SET_GS, old_gs));
+}
+
+static __attribute__((ms_abi)) u64 dispatch_stack_bounds_probe(const WinTEB *teb)
+{
+    u64 rsp;
+    __asm__ volatile("mov %%rsp, %0" : "=r"(rsp));
+    assert(is_current_host_call_stack_rsp(rsp));
+    assert(teb->StackLimit == 0x10000 && teb->StackBase == 0x20000);
+    return 0x1234;
+}
+
+static void dispatch_stack_bounds_contract_test(void)
+{
+    WinTEB teb = {.StackLimit = 0x10000, .StackBase = 0x20000};
+    unsigned long old_gs;
+    assert(!syscall(SYS_arch_prctl, ARCH_GET_GS, &old_gs));
+    assert(!syscall(SYS_arch_prctl, ARCH_SET_GS, &teb));
+    const u64 old_host_base = g_host_call_stack_base, old_host_top = g_host_call_stack_top;
+    const u64 old_real_top = g_host_call_stack_real_top;
+    const u64 old_guest_base = g_teb_guest_stack_base, old_guest_limit = g_teb_guest_stack_limit;
+    const u64 old_guest_rsp = g_saved_guest_rsp;
+    const unsigned char old_selector = beer_win32_syscall_selector;
+    const int slot = MAX_STUBS - 1;
+    assert(!g_impl_targets[slot] && !g_impl_real[slot]);
+    g_host_call_stack_base = 0;
+    host_stack_init_thread();
+    emit_impl_thunk(slot, (u64)dispatch_stack_bounds_probe);
+    typedef u64 (__attribute__((ms_abi)) *Probe)(const WinTEB *, ...);
+    Probe probe = (Probe)(g_tramp + slot * THUNK_SZ);
+    assert(probe(&teb, 0ull, 0ull, 0ull, 0ull, 0ull, 0ull, 0ull, 0ull, 0ull, 0ull,
+                 0ull, 0ull, 0ull, 0ull, 0ull) == 0x1234);
+    beer_win32_syscall_selector = old_selector;
+    assert(teb.StackLimit == 0x10000 && teb.StackBase == 0x20000);
+    assert(!munmap((void *)(uintptr_t)g_host_call_stack_base, HOST_CALL_STACK_SIZE));
+    g_host_call_stack_base = old_host_base;
+    g_host_call_stack_top = old_host_top;
+    g_host_call_stack_real_top = old_real_top;
+    g_teb_guest_stack_base = old_guest_base;
+    g_teb_guest_stack_limit = old_guest_limit;
+    g_saved_guest_rsp = old_guest_rsp;
+    g_impl_targets[slot] = g_impl_real[slot] = 0;
+    memset(g_tramp + slot * THUNK_SZ, 0, THUNK_SZ);
     assert(!syscall(SYS_arch_prctl, ARCH_SET_GS, old_gs));
 }
 
@@ -892,6 +936,77 @@ static u64 __attribute__((ms_abi)) monitor_host_entry(void)
     return impl_EnumDisplayMonitors(0, NULL, monitor_stack_probe, 0x1234567887654321ull);
 }
 
+static unsigned winhttp_stack_visits;
+static u64 winhttp_test_import;
+static int winhttp_expect_lowered_top;
+static void BEER_MSABI winhttp_stack_probe(void *handle, uint64_t context, uint32_t status,
+                                          void *info, uint32_t length)
+{
+    u64 rsp;
+    WinTEB *teb;
+    __asm__ volatile("mov %%rsp, %0; mov %%gs:0x30, %1" : "=r"(rsp), "=r"(teb));
+    assert(rsp >= teb->StackLimit && rsp < teb->StackBase);
+    assert(teb->StackLimit == callback_test_low && teb->StackBase == callback_test_high);
+    assert(handle && !context && status == BEER_WINHTTP_STATUS_HANDLE_CREATED);
+    assert(length == sizeof(void *) && *(void **)info == handle);
+    assert(((u64 (__attribute__((ms_abi)) *)(void))(uintptr_t)callback_test_import)()
+           == 0x8765432112345678ull);
+    ++winhttp_stack_visits;
+}
+
+static u64 __attribute__((ms_abi)) winhttp_host_entry(void)
+{
+    if (winhttp_expect_lowered_top) {
+        u64 rsp;
+        __asm__ volatile("mov %%rsp, %0" : "=r"(rsp));
+        assert(rsp > g_host_call_stack_top && rsp < g_host_call_stack_real_top);
+    }
+    const uint16_t server[] = { 'l', 'o', 'c', 'a', 'l', 0 };
+    void *session = beer_WinHttpOpen(NULL, 0, NULL, NULL, 0);
+    assert(session);
+    assert(!beer_WinHttpSetStatusCallback(session, winhttp_stack_probe,
+                                         BEER_WINHTTP_STATUS_HANDLE_CREATED, 0));
+    void *connection = beer_WinHttpConnect(session, server, 80, 0);
+    assert(connection);
+    assert(beer_WinHttpCloseHandle(connection));
+    assert(beer_WinHttpCloseHandle(session));
+    return 1;
+}
+
+static u64 __attribute__((ms_abi)) winhttp_nested_host_entry(void)
+{
+    /* Direct guest calls keep their host stack frame above the temporary
+     * dispatch cursor. A WinHTTP import entered from there is still on it. */
+    return call_guest_nested((GuestNtCall)(uintptr_t)winhttp_test_import,
+                             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+}
+
+static u64 __attribute__((ms_abi)) gdk_query_stack_probe(const u8 *provider, const u8 *iid, u64 *out)
+{
+    u64 rsp;
+    WinTEB *teb;
+    __asm__ volatile("mov %%rsp, %0; mov %%gs:0x30, %1" : "=r"(rsp), "=r"(teb));
+    assert(rsp >= teb->StackLimit && rsp < teb->StackBase);
+    assert(teb->StackLimit == callback_test_low && teb->StackBase == callback_test_high);
+    assert(provider && provider[0] == 17 && iid && iid[0] == 23 && out && *out == 0);
+    assert(beer_win32_syscall_selector == 1);
+    assert(((u64 (__attribute__((ms_abi)) *)(void))(uintptr_t)callback_test_import)()
+           == 0x8765432112345678ull);
+    return 0x80004002u; /* E_NOINTERFACE */
+}
+
+static unsigned xnet_stack_visits;
+static void __attribute__((ms_abi)) xnet_port_stack_probe(u64 context, u16 port)
+{
+    u64 rsp;
+    WinTEB *teb;
+    __asm__ volatile("mov %%rsp, %0; mov %%gs:0x30, %1" : "=r"(rsp), "=r"(teb));
+    assert(rsp >= teb->StackLimit && rsp < teb->StackBase);
+    assert(context == 0x1234567887654321ull && port == XNET_PREFERRED_UDP_PORT);
+    assert(beer_win32_syscall_selector == 1);
+    ++xnet_stack_visits;
+}
+
 static void window_callback_stack_test(void)
 {
     u64 old_gs;
@@ -925,6 +1040,49 @@ static void window_callback_stack_test(void)
                                        0, 0, 0, 0, 0, 0, top - 256) == 1);
     assert(g_host_call_stack_top == top && g_saved_guest_rsp == saved);
     assert(teb.StackLimit == g_host_call_stack_base && teb.StackBase == top + 256);
+    int http_slot = g_nstubs++;
+    g_snames[http_slot] = strdup("callback-test!winhttp");
+    emit_impl_thunk(http_slot, (u64)(uintptr_t)winhttp_host_entry);
+    winhttp_test_import = (u64)(uintptr_t)(g_tramp + http_slot * THUNK_SZ);
+    assert(!winhttp_stack_visits);
+    teb.StackLimit = callback_test_low;
+    teb.StackBase = callback_test_high;
+    beer_winhttp_set_callback_invoker(winhttp_invoke_status_callback);
+    assert(call_guest_callback_on_stack(winhttp_test_import,
+                                        0, 0, 0, 0, 0, 0, saved - 256) == 1);
+    assert(winhttp_stack_visits == 1);
+    int nested_slot = g_nstubs++;
+    g_snames[nested_slot] = strdup("callback-test!nested-winhttp");
+    emit_impl_thunk(nested_slot, (u64)(uintptr_t)winhttp_nested_host_entry);
+    winhttp_expect_lowered_top = 1;
+    assert(call_guest_callback_on_stack((u64)(uintptr_t)(g_tramp + nested_slot * THUNK_SZ),
+                                        0, 0, 0, 0, 0, 0, saved - 256) == 1);
+    winhttp_expect_lowered_top = 0;
+    beer_winhttp_set_callback_invoker(NULL);
+    assert(winhttp_stack_visits == 2);
+    int gdk_slot = g_nstubs++;
+    g_snames[gdk_slot] = strdup("callback-test!gdk-query");
+    emit_impl_thunk(gdk_slot, (u64)(uintptr_t)gdk_trace_QueryApiImpl);
+    const u64 saved_query = g_gdk_query_real;
+    g_gdk_query_real = (u64)(uintptr_t)gdk_query_stack_probe;
+    const u8 provider[16] = {17}, iid[16] = {23};
+    u64 api = 0;
+    assert(call_guest_callback_on_stack((u64)(uintptr_t)(g_tramp + gdk_slot * THUNK_SZ),
+                                        (u64)(uintptr_t)provider, (u64)(uintptr_t)iid,
+                                        (u64)(uintptr_t)&api, 0, 0, 0, saved - 256) == 0x80004002u);
+    g_gdk_query_real = saved_query;
+    assert(!api);
+    int xnet_slot = g_nstubs++;
+    g_snames[xnet_slot] = strdup("callback-test!xnet-fire");
+    emit_impl_thunk(xnet_slot, (u64)(uintptr_t)xnet_fire);
+    XNetFire *fire = malloc(sizeof(*fire));
+    assert(fire);
+    *fire = (XNetFire){(u64)(uintptr_t)xnet_port_stack_probe, 0x1234567887654321ull, 0};
+    call_guest_callback_on_stack((u64)(uintptr_t)(g_tramp + xnet_slot * THUNK_SZ),
+                                 (u64)(uintptr_t)fire, 0, 0, 0, 0, 0, saved - 256);
+    assert(xnet_stack_visits == 1);
+    assert(g_host_call_stack_top == top && !g_saved_guest_rsp);
+    assert(teb.StackLimit == callback_test_low && teb.StackBase == callback_test_high);
     assert(!syscall(SYS_arch_prctl, ARCH_SET_GS, old_gs));
     g_host_call_stack_base = g_host_call_stack_top = g_host_call_stack_real_top = 0;
     g_saved_guest_rsp = g_teb_guest_stack_limit = g_teb_guest_stack_base = 0;
@@ -1939,6 +2097,35 @@ static void evict_file(const char *host)
     posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
     close(fd);
 }
+static void read_trace_reused_handle_test(void)
+{
+    char temp[] = "/tmp/beer-read-trace-XXXXXX";
+    int trace = mkstemp(temp);
+    assert(trace >= 0 && !unlink(temp));
+    const int previous = g_read_trace_fd;
+    g_read_trace_fd = trace;
+    u64 first = 0;
+    const char *const names[] = {"first-test.ini", "second-test.asset"};
+    for (unsigned i = 0; i < 2; ++i) {
+        int fd = open("/dev/zero", O_RDONLY | O_CLOEXEC);
+        assert(fd >= 0);
+        const u64 handle = fh_alloc(fd, names[i], names[i]);
+        assert(handle != INVALID_HANDLE_VALUE64);
+        if (!i) first = handle;
+        else assert(handle == first);
+        u8 byte = 0xff;
+        u32 got = 0;
+        assert(impl_ReadFile(handle, &byte, 1, &got, NULL) && got == 1 && !byte);
+        assert(impl_CloseHandle(handle));
+    }
+    g_read_trace_fd = previous;
+    char log[1024] = {0};
+    ssize_t n = pread(trace, log, sizeof(log) - 1, 0);
+    assert(n > 0 && !close(trace));
+    const char *first_line = strstr(log, " first-test.ini\n");
+    assert(first_line && strstr(first_line, " second-test.asset\n"));
+}
+
 static void async_file_read_contract_test(void)
 {
     char host[] = "/tmp/beer-async-read-XXXXXX";
@@ -2434,6 +2621,169 @@ static void native_file_basic_information_contract_test(void)
     assert(output[5] == 0xa5a5a5a5a5a5a5a5ull);
     assert(fh_close(handle));
     assert(query(handle, iosb, (u8 *)output, 40, 4) == 0xC0000008u);
+}
+
+static void native_file_create_disposition_contract_test(void)
+{
+    char dir[] = "/tmp/beer-native-create-XXXXXX";
+    assert(mkdtemp(dir));
+    char host[sizeof(dir) + 8], path[sizeof(host) + 6];
+    snprintf(host, sizeof(host), "%s/file", dir);
+    const int len = snprintf(path, sizeof(path), "\\??\\Z:%s", host);
+    assert(len > 0 && len < (int)sizeof(path));
+    u16 wide[sizeof(path)];
+    for (int i = 0; i <= len; ++i) wide[i] = path[i] == '/' ? '\\' : (u8)path[i];
+    const struct { u16 length, maximum; u32 padding; const u16 *buffer; } unicode = {
+        len * 2, (len + 1) * 2, 0, wide
+    };
+    const struct { u32 length, padding; u64 root; const void *name; u32 flags; u32 pad; u64 sd, qos; }
+        attrs = { 48, 0, 0, &unicode, 0x40, 0, 0, 0 };
+    static const struct { u32 disposition, status, action; off_t size; } cases[] = {
+        {1, 0xc0000034u, 0, 0}, /* FILE_OPEN: missing */
+        {4, 0xc0000034u, 0, 0}, /* FILE_OVERWRITE: missing */
+        {3, 0, 2, 0},           /* FILE_OPEN_IF: create */
+        {2, 0xc0000035u, 0, 0}, /* FILE_CREATE: collision */
+        {3, 0, 1, 7},           /* FILE_OPEN_IF: preserve data */
+        {1, 0, 1, 7},           /* FILE_OPEN: preserve data */
+        {4, 0, 3, 0},           /* FILE_OVERWRITE: truncate */
+        {5, 0, 3, 0},           /* FILE_OVERWRITE_IF: truncate */
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        BeerIoStatus iosb = {UINT64_MAX, UINT64_MAX};
+        u64 h = UINT64_MAX;
+        assert(beer_NtCreateFile(&h, 0xc0000000u, (const u8 *)&attrs, &iosb, NULL, 0, 7,
+                                 cases[i].disposition) == cases[i].status);
+        if (cases[i].status) {
+            assert(h == UINT64_MAX);
+            continue;
+        }
+        assert(!iosb.status && iosb.information == cases[i].action);
+        struct stat st;
+        const int fd = fh_get(h);
+        assert(fd >= 0 && !fstat(fd, &st) && st.st_size == cases[i].size);
+        assert(pwrite(fd, "payload", 7, 0) == 7 && fh_close(h));
+    }
+    assert(!unlink(host));
+    BeerIoStatus iosb = {UINT64_MAX, UINT64_MAX};
+    u64 h = 0;
+    assert(!beer_NtCreateFile(&h, 0xc0000000u, (const u8 *)&attrs, &iosb, NULL, 0, 7, 5));
+    assert(!iosb.status && iosb.information == 2 && fh_close(h));
+    assert(!unlink(host));
+
+    /* Both the regular and overlapped branches must set the success error. */
+    for (u32 creation = 2; creation <= 4; creation += 2) {
+        const u32 flags = creation == 4 ? 0x40000000u : 0;
+        g_last_error = 123;
+        h = impl_CreateFileW(wide + 4, 0xc0000000u, 7, 0, creation, flags, 0);
+        assert(h != INVALID_HANDLE_VALUE64 && !g_last_error);
+        assert(write(fh_get(h), "payload", 7) == 7 && fh_close(h));
+        g_last_error = 123;
+        h = impl_CreateFileW(wide + 4, 0xc0000000u, 7, 0, creation, flags, 0);
+        assert(h != INVALID_HANDLE_VALUE64 && g_last_error == 183);
+        struct stat st;
+        assert(!fstat(fh_get(h), &st) && st.st_size == (creation == 4 ? 7 : 0));
+        assert(fh_close(h) && !unlink(host));
+    }
+    assert(!rmdir(dir));
+}
+
+static void native_file_standard_information_contract_test(void)
+{
+    char dir[] = "/tmp/beer-native-file-standard-XXXXXX";
+    assert(mkdtemp(dir));
+    char path[sizeof(dir) + 8], alias[sizeof(dir) + 8];
+    snprintf(path, sizeof(path), "%s/file", dir);
+    snprintf(alias, sizeof(alias), "%s/link", dir);
+    int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    assert(fd >= 0 && !link(path, alias));
+    assert(write(fd, "payload", 7) == 7);
+    assert(!fallocate(fd, FALLOC_FL_KEEP_SIZE, 0, 128 * 1024));
+    struct stat st;
+    assert(!fstat(fd, &st) && st.st_size == 7 && st.st_blocks * 512 >= 128 * 1024);
+    u64 handle = fh_alloc(fd, "fixture", path);
+    assert(handle != INVALID_HANDLE_VALUE64);
+
+    BeerIoStatus iosb = {UINT64_MAX, UINT64_MAX};
+    struct {
+        s64 allocation, eof;
+        u32 links;
+        u8 delete_pending, directory, padding[2];
+        u64 canary;
+    } info;
+    memset(&info, 0xa5, sizeof(info));
+    assert(!beer_NtQueryInformationFile(handle, &iosb, (u8 *)&info, 24, 5));
+    assert(info.allocation == st.st_blocks * 512 && info.eof == 7);
+    assert(info.links == 2 && !info.delete_pending && !info.directory);
+    assert(iosb.status == 0 && iosb.information == 24 && info.canary == 0xa5a5a5a5a5a5a5a5ull);
+    assert(beer_NtQueryInformationFile(handle, &iosb, (u8 *)&info, 23, 5) == 0xC0000004u);
+    assert(beer_NtQueryInformationFile(handle, &iosb, NULL, 24, 5) == 0xC0000005u);
+    assert(fh_close(handle));
+
+    fd = open(dir, O_RDONLY | O_DIRECTORY);
+    assert(fd >= 0);
+    handle = fh_alloc(fd, "fixture directory", dir);
+    assert(handle != INVALID_HANDLE_VALUE64);
+    assert(!beer_NtQueryInformationFile(handle, &iosb, (u8 *)&info, 24, 5));
+    assert(!info.allocation && !info.eof && info.links == 1 && info.directory);
+    assert(fh_close(handle));
+    assert(!unlink(alias) && !unlink(path) && !rmdir(dir));
+}
+
+/* The caller supplies a disposable ntfs-3g streams_interface=windows mount
+ * containing fixture.bin:sample and a reference payload larger than 64 KiB. */
+static void native_ntfs_stream_contract_test(const char *mount, const char *payload, int writable)
+{
+    char path[1024];
+    const int len = snprintf(path, sizeof(path), "\\??\\GLOBALROOT\\Device\\HarddiskVolume2%s/fixture.bin:sample", mount);
+    assert(mount[0] == '/' && len > 0 && len < (int)sizeof(path));
+    u16 name[1024];
+    for (int i = 0; i < len; ++i) name[i] = path[i] == '/' ? '\\' : (u8)path[i];
+    const struct { u16 length, maximum; u32 padding; const u16 *buffer; } unicode = {
+        len * 2, len * 2, 0, name
+    };
+    const struct { u32 length, padding; u64 root; const void *name; u32 flags; u32 pad; u64 sd, qos; }
+        attrs = { 48, 0, 0, &unicode, 0x40, 0, 0, 0 };
+
+    const int reference = open(payload, O_RDONLY | O_CLOEXEC);
+    struct stat st;
+    assert(reference >= 0 && !fstat(reference, &st) && st.st_size > 65536);
+    const size_t bytes = (size_t)st.st_size;
+    void *expected = mmap(NULL, bytes, PROT_READ, MAP_PRIVATE, reference, 0);
+    assert(expected != MAP_FAILED);
+    assert(!close(reference));
+
+    u64 file = 0, section = 0;
+    BeerIoStatus iosb = {0};
+    const u32 protection = writable ? 4 : 2; /* PAGE_READWRITE / PAGE_READONLY */
+    const u32 access = writable ? 0xc0100080u : 0x80100080u;
+    /* FILE_OPEN_IF must reopen the named stream, including on a read-only mount. */
+    assert(!beer_NtCreateFile(&file, access, (const u8 *)&attrs, &iosb, NULL, 0, 7, 3));
+    assert(file && !iosb.status && iosb.information == 1);
+    u64 standard[3] = {0};
+    assert(!beer_NtQueryInformationFile(file, &iosb, (u8 *)standard, sizeof(standard), 5));
+    assert(standard[1] == bytes);
+    assert(!impl_NtCreateSection(&section, writable ? 6 : 4, NULL, NULL, protection, 0x08000000u, file));
+    assert(fh_close(file));
+
+    void *view = NULL;
+    size_t view_size = 0;
+    assert(!impl_NtMapViewOfSection(section, UINT64_MAX, &view, 0, 0, NULL, &view_size, 2, 0, protection));
+    assert(view_size >= bytes && !memcmp(view, expected, bytes));
+    if (writable) {
+        u8 *mapped = view;
+        const u8 original = mapped[bytes - 1];
+        mapped[bytes - 1] ^= 0xff;
+        assert(!msync(view, bytes, MS_SYNC));
+        assert(!beer_NtCreateFile(&file, 0x80100080u, (const u8 *)&attrs, &iosb, NULL, 0, 7, 1));
+        u8 actual = 0;
+        assert(pread(fh_get(file), &actual, 1, (off_t)bytes - 1) == 1 && actual == mapped[bytes - 1]);
+        assert(fh_close(file));
+        mapped[bytes - 1] = original;
+        assert(!msync(view, bytes, MS_SYNC));
+    }
+    assert(!impl_NtUnmapViewOfSection(UINT64_MAX, view));
+    assert(beer_nt_section_close(section));
+    assert(!munmap(expected, bytes));
 }
 
 static void native_volume_enumeration_contract_test(void)
@@ -3051,6 +3401,8 @@ static void native_startup_contract_tests(void)
     native_cpu_sets_and_create_file2_contract_test();
     native_signal_fp_context_contract_test();
     native_file_basic_information_contract_test();
+    native_file_create_disposition_contract_test();
+    native_file_standard_information_contract_test();
 }
 
 static void dll_thread_notification_header_contract_test(void)
@@ -3085,8 +3437,255 @@ static void dll_thread_notification_header_contract_test(void)
     assert(munmap(image, page * 2) == 0);
 }
 
+static void lazy_java_registry_contract_test(void)
+{
+    char base[] = "/tmp/beer-java.XXXXXX";
+    assert(mkdtemp(base));
+    char home[64], release[128], expected[128];
+    snprintf(home, sizeof(home), "%s/jdk-22", base);
+    assert(!mkdir(home, 0700));
+    snprintf(release, sizeof(release), "%s/release", home);
+    FILE *f = fopen(release, "w");
+    assert(f && fputs("JAVA_VERSION=\"22.0.2\"\n", f) >= 0);
+    assert(!fclose(f));
+    assert(!setenv("BEER_WINDOWS_JAVA_HOME", home, 1));
+
+    u64 software, java, kit, version, unrelated;
+    assert(!impl_RegOpenKeyExA(0x80000002u, "SOFTWARE", 0, 0, &software));
+    assert(impl_RegOpenKeyExA(software, "JavaSoftExtra", 0, 0, &unrelated) == 2);
+    for (int i = 0; i < g_reg_value_count; ++i)
+        assert(strncmp(g_reg_values[i].path, "hklm\\software\\javasoft\\", 23));
+
+    assert(!impl_RegOpenKeyExA(software, "WOW6432Node/JavaSoft", 0, 0, &java));
+    assert(!impl_RegOpenKeyExA(java, "Java Development Kit", 0, 0, &kit));
+    char value[160];
+    u32 size = sizeof(value), type;
+    assert(!impl_RegQueryValueExA(kit, "CurrentVersion", NULL, &type, value, &size));
+    assert(type == 1 && size == sizeof("22") && !strcmp(value, "22"));
+    assert(!impl_RegOpenKeyExA(kit, "22.0.2", 0, 0, &version));
+    size = sizeof(value);
+    assert(!impl_RegQueryValueExA(version, "JavaHome", NULL, &type, value, &size));
+    snprintf(expected, sizeof(expected), "Z:%s", home);
+    for (char *c = expected; *c; ++c) if (*c == '/') *c = '\\';
+    assert(type == 1 && size == strlen(expected) + 1 && !strcmp(value, expected));
+    assert(!reg_close(version) && !reg_close(kit) && !reg_close(java) && !reg_close(software));
+    assert(!unlink(release) && !rmdir(home) && !rmdir(base));
+}
+
+static void fault_snapshot_contract_test(void)
+{
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    u8 *const memory = mmap(NULL, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(memory != MAP_FAILED);
+    memory[page - 1] = 0x5a;
+    assert(!mprotect(memory + page, page, PROT_NONE));
+    u8 bytes[2] = {0};
+    assert(beer_read_fault_snapshot((u64)(uintptr_t)(memory + page - 1), bytes, 1) && bytes[0] == 0x5a);
+    assert(!beer_read_fault_snapshot((u64)(uintptr_t)(memory + page), bytes, 1));
+    assert(!beer_read_fault_snapshot((u64)(uintptr_t)(memory + page - 1), bytes, sizeof(bytes)));
+    assert(!munmap(memory, page * 2));
+}
+
+static void native_ki_exception_frame_test(void)
+{
+    _Alignas(16) u8 image[4096] = {0}, stack[4096], entry[31] = {0};
+    u64 prepare = 0;
+    u8 *saved_img = g_img, *saved_stub = g_ki_dispatcher_stub;
+    volatile u64 *saved_prepare = g_ki_wow64_prepare;
+    const u64 saved_size = g_img_size;
+    const u64 saved_low = g_current_guest_stack_low, saved_high = g_current_guest_stack_high;
+    ((DosHdr *)image)->lfanew = 0x80;
+    NtHdrs64 *nt = (NtHdrs64 *)(image + 0x80);
+    nt->file.nsections = 1;
+    nt->file.opthdr_sz = sizeof(nt->opt);
+    SecHdr *sec = (SecHdr *)((u8 *)&nt->opt + nt->file.opthdr_sz);
+    sec->vrva = 0x800;
+    sec->vsz = 0x100;
+    sec->chars = SCN_EXEC;
+    g_img = image;
+    g_img_size = sizeof(image);
+    g_current_guest_stack_low = (uintptr_t)stack;
+    g_current_guest_stack_high = (uintptr_t)stack + sizeof(stack);
+    g_ki_dispatcher_stub = entry;
+    g_ki_wow64_prepare = &prepare;
+    entry[0] = g_ki_dispatcher_original[0] ^ 1u;
+
+    memset(stack, 0xa5, sizeof(stack));
+    const u64 ip = (uintptr_t)image + 0x820, sp = (uintptr_t)stack + 0xf08;
+    siginfo_t info = {.si_signo = SIGILL, .si_code = ILL_ILLOPN};
+    ucontext_t uc = {0};
+    uc.uc_mcontext.gregs[REG_RIP] = ip;
+    uc.uc_mcontext.gregs[REG_RSP] = sp;
+    uc.uc_mcontext.gregs[REG_EFL] = 0x202;
+    uc.uc_mcontext.gregs[REG_RCX] = 3;
+    assert(beer_dispatch_signal_to_ki_hook(SIGILL, &info, &uc));
+    assert(uc.uc_mcontext.gregs[REG_RIP] == (greg_t)(uintptr_t)entry);
+    const u8 *frame = (const u8 *)(uintptr_t)uc.uc_mcontext.gregs[REG_RSP];
+    assert(!((uintptr_t)frame & 15));
+    const BeerExceptionRecord64 *rec = (const void *)(frame + 0x4f0);
+    assert(rec->code == 0xc000001d && rec->address == ip);
+    assert(!rec->flags && !rec->nested_record && !rec->parameter_count);
+    assert(*(const u64 *)(frame + 0x80) == 3);
+    assert(*(const u64 *)(frame + 0x98) == sp && *(const u64 *)(frame + 0xf8) == ip);
+    const s32 *chunks = (const void *)(frame + 0x4d0);
+    assert(chunks[0] == -0x4d0 && chunks[1] == 0x4e8);
+    assert(chunks[2] == -0x4d0 && chunks[3] == 0x4d0);
+    assert(chunks[4] == 0 && chunks[5] == 25);
+    const u64 *machine = (const void *)(frame + 0x590);
+    assert(machine[0] == ip && machine[1] == 0x33 && machine[2] == 0x202);
+    assert(machine[3] == sp && machine[4] == 0x2b);
+    assert(frame[-1] == 0xa5 && frame[0x5c0] == 0xa5);
+
+    g_img = saved_img;
+    g_img_size = saved_size;
+    g_current_guest_stack_low = saved_low;
+    g_current_guest_stack_high = saved_high;
+    g_ki_dispatcher_stub = saved_stub;
+    g_ki_wow64_prepare = saved_prepare;
+}
+
+static void native_continue_context_roundtrip_test(void)
+{
+    ucontext_t fault = {0}, resumed = {0};
+    _Alignas(16) u8 context[0x4d0];
+    const int integer[] = {REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RBP, REG_RSI,
+                           REG_RDI, REG_R8, REG_R9, REG_R10, REG_R11, REG_R12,
+                           REG_R13, REG_R14, REG_R15};
+    fault.uc_mcontext.fpregs = &fault.__fpregs_mem;
+    resumed.uc_mcontext.fpregs = &resumed.__fpregs_mem;
+    for (size_t i = 0; i < sizeof(integer) / sizeof(integer[0]); ++i)
+        fault.uc_mcontext.gregs[integer[i]] = 0x1020304050607080ull + i;
+    fault.uc_mcontext.gregs[REG_RSP] = 0x9400000;
+    fault.uc_mcontext.gregs[REG_RIP] = 0x140001000;
+    fault.uc_mcontext.gregs[REG_EFL] = 0x202;
+    u8 *const fault_fp = (u8 *)&fault.__fpregs_mem;
+    for (size_t i = 0; i < 416; ++i) fault_fp[i] = (u8)(i ^ (i >> 8));
+    memset(&resumed.__fpregs_mem, 0xa5, sizeof(resumed.__fpregs_mem));
+    beer_context_from_ucontext(context, &fault);
+
+    const u64 redirected_rip = 0x140002000, redirected_rcx = 3;
+    memcpy(context + 0xf8, &redirected_rip, sizeof(redirected_rip));
+    memcpy(context + 0x80, &redirected_rcx, sizeof(redirected_rcx));
+    assert(beer_nt_continue_syscall(&resumed, (uintptr_t)context, 0) == 0);
+    assert(resumed.uc_mcontext.gregs[REG_RIP] == (greg_t)redirected_rip);
+    assert(resumed.uc_mcontext.gregs[REG_RSP] == fault.uc_mcontext.gregs[REG_RSP]);
+    assert(resumed.uc_mcontext.gregs[REG_EFL] == fault.uc_mcontext.gregs[REG_EFL]);
+    for (size_t i = 0; i < sizeof(integer) / sizeof(integer[0]); ++i) {
+        const int reg = integer[i];
+        assert(resumed.uc_mcontext.gregs[reg] == (reg == REG_RCX ?
+               (greg_t)redirected_rcx : fault.uc_mcontext.gregs[reg]));
+    }
+    assert(!memcmp(&fault.__fpregs_mem, &resumed.__fpregs_mem, 416));
+    const u8 *const fp = (const u8 *)&resumed.__fpregs_mem;
+    for (size_t i = 416; i < sizeof(resumed.__fpregs_mem); ++i) assert(fp[i] == 0xa5);
+
+    const u32 control_only = 0x00100001u;
+    memcpy(context + 0x30, &control_only, sizeof(control_only));
+    resumed.uc_mcontext.gregs[REG_RCX] = 0x77;
+    resumed.uc_mcontext.gregs[REG_RIP] = 0;
+    memset(&resumed.__fpregs_mem, 0xa5, sizeof(resumed.__fpregs_mem));
+    assert(beer_nt_continue_syscall(&resumed, (uintptr_t)context, 0) == 0);
+    assert(resumed.uc_mcontext.gregs[REG_RIP] == (greg_t)redirected_rip);
+    assert(resumed.uc_mcontext.gregs[REG_RCX] == 0x77);
+    for (size_t i = 0; i < sizeof(resumed.__fpregs_mem); ++i) assert(fp[i] == 0xa5);
+}
+
+static void native_mapped_filename_output_test(void)
+{
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    u8 *const output = mmap(NULL, page * 2, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(output != MAP_FAILED);
+    assert(!mprotect(output + page, page, PROT_NONE));
+    static u8 image[4096];
+    u8 *const saved_img = g_img;
+    const u64 saved_size = g_img_size;
+    const char *const saved_path = g_exe_path;
+    g_img = image;
+    g_img_size = sizeof(image);
+    g_exe_path = "C:\\Example\\fixture.exe";
+
+    u64 size = 0;
+    assert(impl_NtQueryVirtualMemory(UINT64_MAX, image + 32, 2, NULL, 0, &size) == 0x80000005u);
+    assert(size > 16 && size < page);
+    memset(output, 0xA5, page);
+    assert(impl_NtQueryVirtualMemory(UINT64_MAX, image + 32, 2, output, size - 1, &size) == 0x80000005u);
+    assert(output[0] == 0xA5);
+    assert(impl_NtQueryVirtualMemory(UINT64_MAX, image + 32, 2, output, size, &size) == 0);
+    const u16 *const text = (const u16 *)(output + 16);
+    assert(*(const u16 *)output + 18u == size && *(const u16 *)(output + 2) + 16u == size);
+    assert(*(const u64 *)(output + 8) == (u64)(uintptr_t)text);
+    const char suffix[] = "\\Example\\fixture.exe";
+    const size_t chars = (size - 18) / 2;
+    assert(chars >= sizeof(suffix) - 1 && text[chars] == 0 && output[size] == 0xA5);
+    for (size_t i = 0; i < sizeof(suffix) - 1; ++i)
+        assert(text[chars - (sizeof(suffix) - 1) + i] == (u16)suffix[i]);
+
+    /* Reopen exactly the name that the mapped-file query supplied. */
+    char drive[] = "/tmp/beer-native-mapped-name-XXXXXX";
+    assert(mkdtemp(drive));
+    char directory[sizeof(drive) + sizeof("/Example")];
+    char file[sizeof(directory) + sizeof("/fixture.exe")];
+    snprintf(directory, sizeof(directory), "%s/Example", drive);
+    snprintf(file, sizeof(file), "%s/fixture.exe", directory);
+    assert(!mkdir(directory, 0700));
+    char saved_drive[sizeof(g_drive_c_path)];
+    memcpy(saved_drive, g_drive_c_path, sizeof(saved_drive));
+    snprintf(g_drive_c_path, sizeof(g_drive_c_path), "%s", drive);
+    u16 native_name[128];
+    const char prefix[] = "\\??\\GLOBALROOT";
+    const size_t prefix_chars = sizeof(prefix) - 1;
+    assert(prefix_chars + chars + 1 <= sizeof(native_name) / sizeof(*native_name));
+    for (size_t i = 0; i < prefix_chars; ++i) native_name[i] = (u8)prefix[i];
+    memcpy(native_name + prefix_chars, text, (chars + 1) * sizeof(*text));
+    const struct { u16 length, maximum; u32 padding; const u16 *buffer; } unicode = {
+        (prefix_chars + chars) * 2, (prefix_chars + chars + 1) * 2, 0, native_name
+    };
+    const struct { u32 length, padding; u64 root; const void *name; u32 flags; u32 pad; u64 sd, qos; }
+        attrs = { 48, 0, 0, &unicode, 0x40, 0, 0, 0 };
+    BeerIoStatus iosb = {0};
+    u64 handle = 0;
+    assert(beer_NtCreateFile(&handle, 0x80100080u, (const u8 *)&attrs, &iosb, NULL, 0, 7, 1)
+           == 0xC0000034u);
+    int fd = open(file, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    assert(fd >= 0 && write(fd, "fixture", 7) == 7 && !close(fd));
+    assert(!beer_NtCreateFile(&handle, 0x80100080u, (const u8 *)&attrs, &iosb, NULL, 0, 7, 1));
+    char data[7];
+    assert(read(fh_get(handle), data, sizeof(data)) == sizeof(data) && !memcmp(data, "fixture", 7));
+    assert(fh_close(handle));
+    memcpy(g_drive_c_path, saved_drive, sizeof(g_drive_c_path));
+    assert(!unlink(file) && !rmdir(directory) && !rmdir(drive));
+
+    assert(impl_NtQueryVirtualMemory(UINT64_MAX, image + 32, 2, output + page - 16, size, &size) == 0xC0000005u);
+    assert(output[page - 16] == 0xA5);
+    assert(impl_NtQueryVirtualMemory(UINT64_MAX, image + 32, 2, output, size,
+                                     (u64 *)(output + page)) == 0xC0000005u);
+    assert(!mprotect(output, page, PROT_READ));
+    assert(impl_NtQueryVirtualMemory(UINT64_MAX, image + 32, 2, output, size, &size) == 0xC0000005u);
+    g_exe_path = saved_path;
+    g_img_size = saved_size;
+    g_img = saved_img;
+    assert(!munmap(output, page * 2));
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "--fiber-contract")) {
+        native_fiber_contract_test();
+        puts("native fiber contract: PASS");
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--java-registry-contract")) {
+        lazy_java_registry_contract_test();
+        puts("lazy Java registry contract: PASS");
+        return 0;
+    }
+    if (argc == 4 && (!strcmp(argv[1], "--ntfs-stream-contract") ||
+                      !strcmp(argv[1], "--ntfs-stream-write-contract"))) {
+        native_ntfs_stream_contract_test(argv[2], argv[3], !strcmp(argv[1], "--ntfs-stream-write-contract"));
+        puts("native NTFS stream mapping contract: PASS");
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "--dll-notification-contract")) {
         dll_thread_notification_header_contract_test();
         puts("DLL thread notification contract: PASS");
@@ -3108,6 +3707,10 @@ int main(int argc, char **argv)
         return 0;
     }
     static_import_search_contract_test();
+    fault_snapshot_contract_test();
+    native_ki_exception_frame_test();
+    native_continue_context_roundtrip_test();
+    native_mapped_filename_output_test();
     native_startup_contract_tests();
     dll_thread_notification_header_contract_test();
     if (argc == 2 && !strcmp(argv[1], "--startup-contracts")) {
@@ -3129,6 +3732,7 @@ int main(int argc, char **argv)
     winrt_string_empty_contract_test();
     package_path_contract_test();
     veh_guest_stack_contract_test();
+    read_trace_reused_handle_test();
     async_file_read_contract_test();
     steam_auth_callback_contract_test();
     typedef u64 (__attribute__((ms_abi)) *SetConsoleAttributes)(u64, u16);
@@ -3317,6 +3921,20 @@ int main(int argc, char **argv)
                                         BEER_MEM_COMMIT, BEER_PAGE_READWRITE));
     assert(!*(u8 *)mapping);
     assert(impl_NtFreeVirtualMemory(UINT64_MAX, &mapping, &region, BEER_MEM_RELEASE) == 0xC000000Du);
+    memset(saved, 0x5a, saved_size);
+    mapping = (u8 *)saved + 1;
+    region = 0;
+    assert(impl_NtFreeVirtualMemory(UINT64_MAX, &mapping, &region, BEER_MEM_DECOMMIT));
+    assert(mapping == (u8 *)saved + 1 && !region && *(u8 *)saved == 0x5a);
+    mapping = saved;
+    assert(!impl_NtFreeVirtualMemory(UINT64_MAX, &mapping, &region, BEER_MEM_DECOMMIT));
+    assert(mapping == saved && region == 65536);
+    BeerMemoryBasicInformation whole_reservation;
+    assert(beer_virtual_query(mapping, &whole_reservation, sizeof(whole_reservation)) == sizeof(whole_reservation));
+    assert(whole_reservation.state == BEER_MEM_RESERVE && whole_reservation.region_size == region);
+    assert(!impl_NtAllocateVirtualMemory(UINT64_MAX, &mapping, 0, &region,
+                                        BEER_MEM_COMMIT, BEER_PAGE_READWRITE));
+    for (u64 i = 0; i < saved_size; ++i) assert(!((u8 *)mapping)[i]);
     region = 0;
     assert(!impl_NtFreeVirtualMemory(UINT64_MAX, &mapping, &region, BEER_MEM_RELEASE));
     assert(!mapping && !region);
@@ -3373,6 +3991,7 @@ int main(int argc, char **argv)
     process_desktop_contract_test();
     process_token_lifetime_contract_test();
     current_thread_stack_limits_contract_test();
+    dispatch_stack_bounds_contract_test();
     security_descriptor_contract_test();
     processor_package_contract_test();
     optional_com_failure_contract_test();

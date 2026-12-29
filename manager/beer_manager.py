@@ -60,28 +60,22 @@ STEAM_API_MODES = [
 ]
 PRESENTERS = ["Default", "auto", "vulkan", "x11"]
 PRESENT_MODES = ["Default", "fifo", "mailbox", "immediate"]
-# Every launch option the loader understands, as switches: (key, label, environment variable, value, description).
+# Launch options as switches: (key, label, environment variable, value, description). Replaced paths kept for testing
+# (BEER_D3D11_LEGACY, BEER_BD12_ROOT_PUSH=0, BEER_BD12_SSBO=0, ...) are set in the environment field instead.
 LAUNCH_FLAGS = [
-    ("renderer_vulkan", "--renderer=vulkan", None, None, "Select the Vulkan renderer explicitly (the only one today)"),
     ("no_rt", "Disable ray tracing", "BEER_NO_RT", "1", "Never enable the Vulkan ray tracing extensions"),
     ("no_post", "Disable final-image passes", "BEER_NO_POST", "1", "No effects, overlay blending or screenshots; the overlay falls back to opaque boxes"),
-    ("legacy_d3d11", "Use the legacy D3D11 path", "BEER_D3D11_LEGACY", "1", "Old D3D11 renderer instead of BD11 (the default)"),
     ("d3d12_sm51", "Limit D3D12 to shader model 5.1", "BEER_D3D12_SHADER_MODEL", "5.1", "Games that also ship DXBC shaders use them instead of SM 6.6 (DXIL): less memory, no bindless heap mirror. Games that need SM 6 refuse to start"),
     ("hide_steam_registry", "Hide the fake Steam registry keys", "BEER_FAKE_STEAM_REGISTRY", "0", "For games that behave differently when Steam looks installed"),
     ("steam_client_process", "Show the Steam client process", "BEER_STEAM_CLIENT_PROCESS", "1",
      "For wrappers that refuse to start without Steam running (Unsteam): process lists show steam.exe while Beer's Steam service is signed in"),
-    ("known_patches", "Enable known guest-code patches", "BEER_ENABLE_KNOWN_TARGET_PATCHES", "1", ""),
-    ("transaction_patches", "Enable transaction patches", "BEER_ENABLE_TRANSACTION_PATCHES", "1", ""),
+    ("steam_inherit_launch_env", "Preserve inherited Steam launch environment", "BEER_STEAM_INHERIT_LAUNCH_ENV", "1",
+     "Do not fill in missing SteamAppId or SteamGameId. Use with a real Steam launch; this does not start Steam or establish ownership."),
     ("cpu_staging", "Force CPU staging in the presenter", "BEER_PRESENTER_CPU_STAGING", "1", "Slower, but a useful correctness check"),
     ("fps_log", "Print FPS to the log", "BEER_BD12_FPS", "1", "One line every 120 frames in the log"),
-    ("allow_180_base", "Allow guest DLLs at 0x180000000", "BEER_ALLOW_180_BASE", "1", ""),
     ("mangohud", "Allow MangoHud", "MANGOHUD", "1", "Off by default: the MangoHud Vulkan layer hooks the swapchain and crashed RE8 (Beer has its own overlay)"),
     ("dxr_probe", "Log ray tracing requests", "BEER_DXR_PROBE", "1", "Log what the game asks of D3D12 ray tracing (diagnostic)"),
     # D3D12 (BD12)
-    ("bd12_no_root_push", "Per-draw D3D12 binding (old path)", "BEER_BD12_ROOT_PUSH", "0",
-     "Build descriptor sets per draw instead of the default root push + descriptor buffers. Much slower in SM 6 games (RE8: 148 -> 67 fps); for comparison when a game renders wrongly"),
-    ("bd12_no_ssbo", "Texel-buffer descriptors (old path)", "BEER_BD12_SSBO", "0",
-     "Raw/structured buffers as texel buffers instead of the default storage buffers (no UAV counters or 64-bit loads)"),
     ("pipeline_cache", "Persistent pipeline cache", "BEER_BD12_PIPELINE_CACHE", "1",
      "Keep Beer's own pipeline cache file: repeat pipeline builds ~4x faster than from the driver's cache (fewer stutters "
      "when turning; Onimusha 2.0 -> 0.5 ms per build), at the cost of RAM for the cache (+0.6 GB Onimusha, more in RE9)"),
@@ -103,9 +97,7 @@ LAUNCH_FLAGS = [
     ("no_pipeline_cache", "Ignore the saved pipeline cache", "BEER_NO_PIPELINE_CACHE", "1", "Start without the Vulkan pipeline cache file (it is still written)"),
     # Window, media and I/O
     ("hide_fullscreen_cursor", "Hide the cursor in fullscreen", "BEER_HIDE_FULLSCREEN_CURSOR", "1", "Always hide the host cursor while the game is fullscreen"),
-    ("single_window", "Single native window", "BEER_SINGLE_WINDOW", "1", "Give child windows no surface of their own (older behaviour)"),
     ("dstorage_cpu", "DirectStorage: decompress on the CPU", "BEER_DSTORAGE_CPU", "1", "Sets DirectStorage's own override that disables GPU decompression"),
-    ("mf_composite", "Videos: direct blit", "BEER_MF_COMPOSITE", "1", "Old direct blit of decoded video frames"),
     # Xbox (GDK) games
     ("xbox_services", "Xbox services and sign-in (GDK games, e.g. Forza Horizon 6)", None, None,
      "Runs the GDK runtime's services in the game, gives it real network access (WinHTTP) and shows the Xbox sign-in "
@@ -1121,7 +1113,7 @@ class GameDialog(Adw.Dialog):
         for row in (self.guard_on, self.guard_free, self.guard_margin, self.guard_auto):
             guard_group.add(row)
         page.add(guard_group)
-        options = Adw.PreferencesGroup(title="Loader options", description="Every launch option the loader supports. Leave them off unless a game needs one.")
+        options = Adw.PreferencesGroup(title="Loader options", description="Leave them off unless a game needs one.")
         self.presenter = Adw.ComboRow(title="Presenter", subtitle="--presenter=…", model=Gtk.StringList.new(PRESENTERS))
         presenter = game.get("presenter", "Default")
         self.presenter.set_selected(PRESENTERS.index(presenter) if presenter in PRESENTERS else 0)
@@ -1782,8 +1774,10 @@ class Manager(Adw.Application):
             self.toast("Game exe not found — is the drive mounted?")
             return
         env = dict(os.environ)
+        extra_env = dict(item.split("=", 1) for item in shlex.split(game.get("env", "")) if "=" in item)
         appid = game.get("appid") if game.get("source") == "steam" else game.get("steam_appid")
-        if appid:
+        if (appid and not game.get("flags", {}).get("steam_inherit_launch_env") and
+            extra_env.get("BEER_STEAM_INHERIT_LAUNCH_ENV", env.get("BEER_STEAM_INHERIT_LAUNCH_ENV")) != "1"):
             # As Steam does for the games it launches.
             env["SteamAppId"] = env["SteamGameId"] = str(appid)
         if game.get("steam_workdir"):
@@ -1825,10 +1819,7 @@ class Manager(Adw.Application):
         if not game.get("flags", {}).get("mangohud"):
             env["MANGOHUD"] = "0"
             env["DISABLE_MANGOHUD"] = "1"
-        for item in shlex.split(game.get("env", "")):
-            if "=" in item:
-                key, value = item.split("=", 1)
-                env[key] = value
+        env.update(extra_env)
         env.update(spoof_environment(game))
         env["BEER_OVERLAY_JSON"] = json.dumps(flat_message(load_overlay_config(), starting=True))
         env["BEER_POST_JSON"] = json.dumps(post_message(load_display_config()))
@@ -1841,8 +1832,6 @@ class Manager(Adw.Application):
                 continue
             if variable:
                 env[variable] = value
-            elif key == "renderer_vulkan":
-                cmd.append("--renderer=vulkan")
             elif key == "xbox_services":
                 env.update(XBOX_SERVICES_ENV)
         values = game.get("values", {})
